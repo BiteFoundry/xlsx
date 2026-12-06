@@ -1,0 +1,20 @@
+{
+  "name": "@bitefoundry/xlsx-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt xlsx binary for macOS arm64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/xlsx.git",
+    "directory": "npm/xlsx-darwin-arm64"
+  },
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ]
+}

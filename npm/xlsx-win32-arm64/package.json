@@ -1,0 +1,20 @@
+{
+  "name": "@bitefoundry/xlsx-win32-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt xlsx binary for Windows arm64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/xlsx.git",
+    "directory": "npm/xlsx-win32-arm64"
+  },
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ]
+}
