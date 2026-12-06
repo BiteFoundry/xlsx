@@ -1,0 +1,60 @@
+[package]
+name = "xlsx-cli"
+version = "0.1.0"
+edition = "2021"
+description = "ISO/IEC 29500 (.xlsx/.xlsm) terminal spreadsheet workspace & AI agent toolkit — lossless surgical edits, IronCalc formula recalc, CLI, TUI, HTTP API & MCP"
+license = "MIT"
+repository = "https://github.com/BiteFoundry/xlsx"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/xlsx-{ version }-{ target }.{ archive-format }"
+pkg-fmt = "tgz"
+bin-dir = "xlsx{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[lib]
+name = "xlsx_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xlsx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false, features = ["cli"] }
+bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", features = ["mcp"] }
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
+bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
+bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.1.0", features = ["calc", "serde", "tui"] }
+clap = { version = "4", features = ["derive"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
+tower = { version = "0.5", features = ["util"] }
+
+[profile.ci]
+inherits = "dev"
+opt-level = 0
+debug = 0
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

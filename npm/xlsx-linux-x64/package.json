@@ -1,0 +1,23 @@
+{
+  "name": "@bitefoundry/xlsx-linux-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt xlsx binary for Linux x64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/xlsx.git",
+    "directory": "npm/xlsx-linux-x64"
+  },
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin"
+  ]
+}

@@ -1,0 +1,7 @@
+/target
+/.cargo-home
+node_modules/
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
