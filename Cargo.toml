@@ -1,6 +1,6 @@
 [package]
 name = "xlsx-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "ISO/IEC 29500 (.xlsx/.xlsm) terminal spreadsheet workspace & AI agent toolkit — lossless surgical edits, IronCalc formula recalc, CLI, TUI, HTTP API & MCP"
 license = "MIT"

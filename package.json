@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/xlsx",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "mcpName": "io.github.BiteFoundry/xlsx",
   "description": "ISO/IEC 29500 (.xlsx/.xlsm) terminal spreadsheet workspace — lossless cell edits with formula recalculation via CLI, TUI, HTTP API & MCP",
   "repository": {
@@ -38,11 +38,11 @@
     "sync-version": "node scripts/sync-version.mjs"
   },
   "optionalDependencies": {
-    "@bitefoundry/xlsx-win32-x64": "0.1.0",
-    "@bitefoundry/xlsx-win32-arm64": "0.1.0",
-    "@bitefoundry/xlsx-darwin-x64": "0.1.0",
-    "@bitefoundry/xlsx-darwin-arm64": "0.1.0",
-    "@bitefoundry/xlsx-linux-x64": "0.1.0",
-    "@bitefoundry/xlsx-linux-arm64": "0.1.0"
+    "@bitefoundry/xlsx-win32-x64": "0.1.1",
+    "@bitefoundry/xlsx-win32-arm64": "0.1.1",
+    "@bitefoundry/xlsx-darwin-x64": "0.1.1",
+    "@bitefoundry/xlsx-darwin-arm64": "0.1.1",
+    "@bitefoundry/xlsx-linux-x64": "0.1.1",
+    "@bitefoundry/xlsx-linux-arm64": "0.1.1"
   }
 }
