@@ -14,6 +14,7 @@
   },
   "files": [
     "bin/xlsx.js",
+    "scripts/postinstall.mjs",
     "README.md"
   ],
   "engines": {
@@ -32,6 +33,8 @@
     "mcp"
   ],
   "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "build:npm": "node scripts/build-npm.mjs",
     "sync-version": "node scripts/sync-version.mjs"
   },
   "optionalDependencies": {
