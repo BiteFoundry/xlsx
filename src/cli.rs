@@ -252,18 +252,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 bail!("interactive mode requires a TTY on stdin and stdout. Use info, list-sheets, get, set, edit, new --no-open, mcp or serve");
             }
-            // Stage 2C replaces the path-only loop with the Studio launcher.
-            let file = match launch {
-                InteractiveLaunch::Blank { .. } => bail!(
-                    "this build requires a workbook path. Use xlsx new FILE or xlsx open FILE"
-                ),
-                InteractiveLaunch::OpenFile { path, .. } => scope.resolve_path(&path)?,
-                InteractiveLaunch::CreateAndOpen { path, .. } => {
-                    ops::new_workbook(&scope.write_target(&path)?)?;
-                    path
-                }
-            };
-            return tui::run(&file);
+            return tui::run_studio(launch);
         }
         LaunchPlan::Create { path, json } => {
             let result = ops::new_workbook(&scope.write_target(&path)?)?;

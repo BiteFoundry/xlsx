@@ -13,6 +13,7 @@ use bitefoundry_tui_mouse::{HorizontalScrollbarGeom, ScrollbarGeom};
 use bitefoundry_xlsx::{CellCoord, CellRange, CellValue, SheetGridData, SheetViewMeta};
 use ratatui::layout::Rect;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 pub const A1: CellCoord = CellCoord { row: 1, col: 1 };
 
@@ -375,6 +376,8 @@ pub struct StudioUiState {
     pub keytips: Option<KeyTipView>,
     pub hangul: bool,
     pub mouse_captured: bool,
+    pub files_dir: PathBuf,
+    pub file_entries: Vec<PathBuf>,
     pub visible_sheets: Vec<SheetTabInfo>,
     pub array_ranges: Vec<(CellCoord, CellRange, bool)>,
 }
@@ -397,6 +400,8 @@ impl Default for StudioUiState {
             keytips: None,
             hangul: false,
             mouse_captured: true,
+            files_dir: ".".into(),
+            file_entries: vec!["..".into()],
             visible_sheets: Vec::new(),
             array_ranges: Vec::new(),
         }
@@ -429,6 +434,7 @@ impl StudioUiState {
 pub struct StudioFrameView<'a> {
     pub grid: &'a SheetGridData,
     pub active_sheet_id: u32,
+    pub file_entries: &'a [PathBuf],
     pub visible_sheets: &'a [SheetTabInfo],
     pub array_ranges: &'a [(CellCoord, CellRange, bool)],
     pub view: &'a SheetViewState,
@@ -475,6 +481,7 @@ impl<'a> StudioFrameView<'a> {
         Self {
             grid,
             active_sheet_id: id,
+            file_entries: &ui.file_entries,
             visible_sheets: &ui.visible_sheets,
             array_ranges: &ui.array_ranges,
             view: &ui.view,

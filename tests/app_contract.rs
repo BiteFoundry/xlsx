@@ -12,12 +12,12 @@ use axum::{
 use bitefoundry_mcp::{handle_json_line, validate_schema_additional_properties, McpHandler};
 use bitefoundry_serve::{harden_router, HardenedServeConfig, ServeOptions};
 use bitefoundry_theme::{editorial_dark, SemanticStyles};
-use bitefoundry_xlsx::CellCoord;
+use bitefoundry_xlsx::{CellCoord, CellValue};
 use clap::Parser;
 use http_body_util::BodyExt;
 use ratatui::{
     backend::TestBackend,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     Terminal,
 };
 use serde_json::{json, Value};
@@ -25,9 +25,11 @@ use tower::ServiceExt;
 use xlsx_cli::{
     cli::{Cli, Command},
     mcp::{self, XlsxMcp},
+    ops,
     ops::PathScope,
     serve,
-    tui::App,
+    studio::geom::{EditMode, ModalView},
+    tui::StudioApp,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/budget_kr.xlsx");
@@ -696,48 +698,317 @@ fn screen(terminal: &Terminal<TestBackend>) -> String {
     out
 }
 
+fn ctrl(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::CONTROL)
+}
+fn type_in(app: &mut StudioApp, s: &str) {
+    for c in s.chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+}
+fn enter(app: &mut StudioApp, s: &str) {
+    type_in(app, s);
+    app.handle_key(key(KeyCode::Enter));
+}
+fn go(app: &mut StudioApp, address: &str) {
+    app.handle_key(ctrl(KeyCode::Char('g')));
+    enter(app, address);
+}
+fn submit(app: &mut StudioApp, path: &Path) {
+    assert!(matches!(app.ui.modal, Some(ModalView::PathInput(_))));
+    app.handle_event(Event::Paste(path.to_str().unwrap().into()));
+    app.handle_key(key(KeyCode::Enter));
+}
+fn studio_screen(app: &mut StudioApp) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    screen(&terminal)
+}
+fn cell(app: &StudioApp, row: u32, col: u32) -> &bitefoundry_xlsx::CellData {
+    &app.session
+        .active_grid(app.session.position.active_sheet_id)
+        .unwrap()
+        .cells[&(row, col)]
+}
+
 #[test]
 fn tui_edits_cell_with_live_recalc_and_switches_sheets() {
+    use KeyCode::*;
     let (_dir, book) = workbook();
-    let mut app = App::open(&book, SemanticStyles::new(editorial_dark())).unwrap();
-    let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-    terminal.draw(|f| app.draw(f)).unwrap();
-    // Wide Hangul glyphs leave a blank trailing cell in the test buffer.
-    let text = screen(&terminal).replace(' ', "");
-    assert!(text.contains("A1fx항목"), "{text}");
+    let mut app = StudioApp::open(&book, SemanticStyles::new(editorial_dark())).unwrap();
+    let text = studio_screen(&mut app).replace(' ', "");
+    assert!(text.contains("A1[×][✓]fx항목"), "{text}");
     assert!(text.contains("예산") && text.contains("요약"), "{text}");
-
-    app.state.cursor = CellCoord { row: 2, col: 2 };
-    app.handle_key(key(KeyCode::Enter));
+    go(&mut app, "B2");
+    app.handle_key(key(F(2)));
     assert!(app.is_editing());
+    assert_eq!(app.ui.draft, "1000");
+    app.handle_key(key(Enter));
+    assert!(app.session.undo_label().is_none() && !app.session.is_dirty());
+    app.handle_key(key(Up));
+    app.handle_key(key(F(2)));
     for _ in 0..4 {
-        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(Backspace));
     }
-    for ch in "1500".chars() {
-        app.handle_key(key(KeyCode::Char(ch)));
-    }
-    app.handle_key(key(KeyCode::Enter));
+    enter(&mut app, "1500");
     assert!(!app.is_editing(), "{:?}", app.toasts.current());
-    let b11 = &app.grid.cells[&(11, 2)];
-    assert_eq!(b11.value, bitefoundry_xlsx::CellValue::Number(4500.0));
-
-    app.handle_key(key(KeyCode::Char('f')));
-    assert!(app.state.show_formulas);
-    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.ui.view.selection.active, CellCoord { row: 3, col: 2 });
+    assert_eq!(cell(&app, 11, 2).value, CellValue::Number(4500.0));
+    app.handle_key(key(F(2)));
+    app.handle_key(key(Tab));
+    assert_eq!(app.ui.view.selection.active, CellCoord { row: 3, col: 3 });
+    app.handle_key(ctrl(Char('`')));
+    assert!(app.ui.show_formulas);
+    app.handle_key(ctrl(PageDown));
     assert_eq!(app.sheet_name(), "요약");
-    assert!(app.state.show_formulas);
-    app.handle_key(key(KeyCode::BackTab));
+    assert!(app.ui.show_formulas);
+    go(&mut app, "B2");
+    assert_eq!(app.sheet_name(), "요약");
+    assert_eq!(app.ui.view.selection.active, CellCoord { row: 2, col: 2 });
+    app.handle_key(ctrl(PageUp));
     assert_eq!(app.sheet_name(), "예산");
 
-    app.handle_key(key(KeyCode::Char('?')));
-    assert!(app.help);
-    terminal.draw(|f| app.draw(f)).unwrap();
-    app.handle_key(key(KeyCode::Esc));
-    assert!(!app.help && !app.quit);
-
-    // Korean 2-beolsik: ㅂ is the q key.
-    app.handle_key(key(KeyCode::Char('ㅂ')));
+    app.handle_key(key(F(1)));
+    type_in(&mut app, "w?");
+    assert!(matches!(app.ui.modal, Some(ModalView::Help(_))));
+    assert!(studio_screen(&mut app).contains("Keyboard Shortcuts"));
+    app.handle_key(key(Esc));
+    assert!(app.ui.modal.is_none() && !app.quit);
+    for c in ['q', 'f', '?', 'ㅂ'] {
+        app.handle_key(key(Char(c)));
+        assert!(matches!(app.ui.mode, EditMode::Enter { .. }));
+        assert_eq!(app.ui.draft, c.to_string());
+        app.handle_key(key(Esc));
+    }
+    app.handle_key(ctrl(Char('q')));
+    assert!(!app.quit && matches!(app.ui.modal, Some(ModalView::Confirm(_))));
+    app.handle_key(key(Char('d')));
     assert!(app.quit);
+    assert_eq!(
+        ops::open(&book).unwrap().read_sheet("예산").unwrap().cells[&(2, 2)].value,
+        CellValue::Number(1000.)
+    );
+}
+
+#[test]
+fn u1_scenario_a_blank_recalc_history_and_save_as() {
+    use KeyCode::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sum.xlsx");
+    let mut app = StudioApp::blank().unwrap();
+    assert!(app.session.is_untitled());
+    assert_eq!(app.sheet_name(), "Sheet1");
+    for s in ["10", "20", "=SUM(A1:A2)"] {
+        enter(&mut app, s);
+    }
+    assert_eq!(cell(&app, 3, 1).value, CellValue::Number(30.));
+    app.handle_key(key(Up));
+    app.handle_key(key(F(2)));
+    assert_eq!(app.ui.draft, "=SUM(A1:A2)");
+    enter(&mut app, "+1");
+    assert_eq!(cell(&app, 3, 1).value, CellValue::Number(31.));
+    app.handle_key(ctrl(Char('z')));
+    assert_eq!(cell(&app, 3, 1).formula.as_deref(), Some("SUM(A1:A2)"));
+    app.handle_key(ctrl(Char('y')));
+    assert_eq!(cell(&app, 3, 1).value, CellValue::Number(31.));
+    app.handle_key(ctrl(Char('z')));
+    assert_eq!(cell(&app, 3, 1).value, CellValue::Number(30.));
+    app.handle_key(ctrl(Char('s')));
+    submit(&mut app, &path);
+    assert!(!app.session.is_dirty());
+    let sheet = ops::open(&path).unwrap().read_sheet("Sheet1").unwrap();
+    assert_eq!(sheet.cells[&(3, 1)].formula.as_deref(), Some("SUM(A1:A2)"));
+    assert_eq!(sheet.cells[&(3, 1)].value, CellValue::Number(30.));
+}
+
+#[test]
+fn u2_bounded_history_dirty_marker_and_save_on_quit() {
+    use KeyCode::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.xlsx");
+    let mut app = StudioApp::blank().unwrap();
+    enter(&mut app, "1");
+    app.handle_key(ctrl(Char('s')));
+    submit(&mut app, &path);
+    enter(&mut app, "2");
+    assert!(studio_screen(&mut app)
+        .lines()
+        .next()
+        .unwrap()
+        .contains('*'));
+    app.handle_key(ctrl(Char('z')));
+    assert!(!app.session.is_dirty());
+    assert!(!studio_screen(&mut app)
+        .lines()
+        .next()
+        .unwrap()
+        .contains('*'));
+    app.handle_key(ctrl(Char('y')));
+    app.handle_key(ctrl(Char('s')));
+    app.handle_key(ctrl(Char('z')));
+    enter(&mut app, "3");
+    assert!(app.session.is_dirty() && app.session.redo_label().is_none());
+    assert!(studio_screen(&mut app)
+        .lines()
+        .next()
+        .unwrap()
+        .contains('*'));
+    for _ in 0..ops::MAX_UNDO_STEPS {
+        enter(&mut app, "4");
+    }
+    let mut n = 0;
+    while app.session.undo_label().is_some() {
+        app.handle_key(ctrl(Char('z')));
+        n += 1;
+        assert!(n <= 200);
+    }
+    assert_eq!(n, 200);
+    app.handle_key(ctrl(Char('q')));
+    assert!(!app.quit);
+    app.handle_key(key(Enter));
+    assert!(app.quit && !app.session.is_dirty());
+    assert_eq!(
+        ops::open(&path)
+            .unwrap()
+            .read_sheet("Sheet1")
+            .unwrap()
+            .cells[&(2, 1)]
+            .value,
+        CellValue::Number(3.)
+    );
+}
+
+#[test]
+fn u3_draft_mode_ime_and_external_paste() {
+    use KeyCode::*;
+    let mut app = StudioApp::blank().unwrap();
+    enter(&mut app, "10");
+    app.handle_key(key(F(8)));
+    type_in(&mut app, "ㅎㅏㄴ");
+    assert_eq!(app.ui.draft, "한");
+    app.handle_key(key(F(6)));
+    assert!(app.text_ui && app.session.is_dirty());
+    assert!(studio_screen(&mut app).contains("한"));
+    app.handle_key(KeyEvent::new(Enter, KeyModifiers::ALT));
+    assert_eq!(app.ui.draft, "한\n");
+    app.handle_key(ctrl(Char('z')));
+    assert_eq!(app.ui.draft, "한");
+    app.handle_key(ctrl(Char('y')));
+    app.handle_key(key(F(6)));
+    assert!(!app.text_ui && app.is_editing());
+    assert_eq!(app.ui.draft, "한\n");
+    app.handle_key(key(Esc));
+    app.handle_key(ctrl(Char('z')));
+    assert!(!app.session.is_dirty());
+    app.handle_key(key(F(8)));
+    app.handle_event(Event::Paste("=1+2".into()));
+    app.handle_key(key(Enter));
+    assert_eq!(cell(&app, 1, 1).value, CellValue::Text("=1+2".into()));
+    assert!(cell(&app, 1, 1).formula.is_none());
+    for k in [
+        Char('='),
+        Char('1'),
+        Char('+'),
+        Char('2'),
+        Tab,
+        Char('b'),
+        Enter,
+        Char('c'),
+    ] {
+        app.handle_event(Event::Key(key(k)));
+        app.handle_event(Event::Key(KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key(k)
+        }));
+    }
+    app.tick(std::time::Instant::now() + std::time::Duration::from_millis(20));
+    assert_eq!(app.ui.draft, "=1+2\tb\nc");
+    app.handle_event(Event::Key(key(Tab)));
+    app.handle_event(Event::FocusGained);
+    assert_eq!(cell(&app, 2, 1).value, CellValue::Text("=1+2\tb\nc".into()));
+    assert_eq!(app.ui.view.selection.active, CellCoord { row: 2, col: 2 });
+    enter(&mut app, "'=1+2");
+    assert_eq!(cell(&app, 2, 2).value, CellValue::Text("=1+2".into()));
+    // 2-key rollover (`=` + `S` within 16ms) must still commit as a formula, not literal paste.
+    app.handle_event(Event::Key(key(Char('='))));
+    app.handle_event(Event::Key(key(Char('1'))));
+    app.tick(std::time::Instant::now() + std::time::Duration::from_millis(20));
+    enter(&mut app, "+2");
+    assert_eq!(cell(&app, 3, 2).formula.as_deref(), Some("1+2"));
+    assert_eq!(cell(&app, 3, 2).value, CellValue::Number(3.));
+    // 3+ char single-line unframed ConPTY burst (`=1+2`) stays literal text.
+    for ch in ['=', '1', '+', '2'] {
+        app.handle_event(Event::Key(key(Char(ch))));
+    }
+    app.tick(std::time::Instant::now() + std::time::Duration::from_millis(20));
+    app.handle_key(key(Enter));
+    assert_eq!(cell(&app, 4, 2).value, CellValue::Text("=1+2".into()));
+    assert!(cell(&app, 4, 2).formula.is_none());
+}
+
+#[test]
+fn scenario_b_external_change_save_as_rescue_and_reload() {
+    use KeyCode::*;
+    let (dir, book) = workbook();
+    let copy = dir.path().join("rescue.xlsx");
+    let mut app = StudioApp::open(&book, SemanticStyles::new(editorial_dark())).unwrap();
+    assert_eq!(cell(&app, 11, 2).value, CellValue::Number(4000.));
+    assert!(cell(&app, 11, 2).formula.as_ref().unwrap().contains("SUM"));
+    go(&mut app, "B2");
+    enter(&mut app, "1500");
+    assert_eq!(cell(&app, 11, 2).value, CellValue::Number(4500.));
+    app.handle_key(ctrl(PageDown));
+    assert!(matches!(cell(&app,2,2).value,CellValue::Number(n) if (n-4950.).abs()<1e-6));
+    assert!(xlsx(&["set", book.to_str().unwrap(), "예산!B2", "700"])
+        .status
+        .success());
+    let external = fs::read(&book).unwrap();
+    app.handle_event(Event::FocusGained);
+    assert!(studio_screen(&mut app).contains("Modified"));
+    app.handle_key(ctrl(Char('s')));
+    assert!(matches!(app.ui.modal, Some(ModalView::List(_))));
+    app.handle_key(key(Enter));
+    submit(&mut app, &copy);
+    assert_eq!(fs::read(&book).unwrap(), external);
+    assert_eq!(
+        ops::open(&copy).unwrap().read_sheet("예산").unwrap().cells[&(2, 2)].value,
+        CellValue::Number(1500.)
+    );
+    app.handle_key(ctrl(PageUp));
+    go(&mut app, "B2");
+    enter(&mut app, "3000");
+    app.handle_key(key(F(10)));
+    assert!(matches!(app.ui.modal, Some(ModalView::Confirm(_))));
+    app.handle_key(key(Char('d')));
+    assert_eq!(cell(&app, 2, 2).value, CellValue::Number(1500.));
+}
+
+#[test]
+fn u4_panic_teardown_child() {
+    const CHILD: &str = "XLSX_STUDIO_PANIC_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        bitefoundry_tui_chrome::install_panic_hook();
+        bitefoundry_tui_chrome::register_panic_cleanup(|| eprintln!("studio cleanup ran"));
+        panic!("isolated studio panic");
+    }
+    let result = Process::new(std::env::current_exe().unwrap())
+        .args(["--exact", "u4_panic_teardown_child", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        err.contains("studio cleanup ran") && err.contains("isolated studio panic"),
+        "{err}"
+    );
+    let out = String::from_utf8_lossy(&result.stdout);
+    assert!(out.contains("\x1b[?1006l"), "{out:?}");
+    for code in ["?25h", "?2004l", "?1049l", "?2026l"] {
+        assert!(out.contains(code), "{out:?}");
+    }
+    let launch = xlsx(&["--text-ui"]);
+    assert!(!launch.status.success() && String::from_utf8_lossy(&launch.stderr).contains("TTY"));
 }
 
 fn number(address: &str, value: i32) -> Value {
@@ -1091,4 +1362,180 @@ async fn s2_api_and_mcp_share_a_write_lock() {
     )
     .await;
     assert_eq!(body["cells"][0]["value"]["value"], 1.0, "{body}");
+}
+
+#[test]
+fn studio_save_guards_overwrite_and_deferred_edits() {
+    use KeyCode::*;
+    let (dir, book) = workbook();
+    let original = fs::read(&book).unwrap();
+    let mut app = StudioApp::blank().unwrap();
+    enter(&mut app, "=UNKNOWN_CUSTOM_FUNC(B2)");
+    assert!(matches!(app.ui.modal, Some(ModalView::Confirm(_))));
+    app.handle_key(key(Esc));
+    assert!(!app.session.is_dirty() && app.is_editing());
+    app.handle_key(key(Enter));
+    app.handle_key(key(Char('y')));
+    assert!(app.session.deferred_recalc() && !app.is_editing());
+    for k in [
+        ctrl(Char('n')),
+        ctrl(Char('o')),
+        ctrl(Char('q')),
+        key(F(10)),
+    ] {
+        app.handle_key(k);
+        assert!(matches!(app.ui.modal, Some(ModalView::Confirm(_))));
+        app.handle_key(key(Esc));
+        assert!(app.session.is_dirty() && !app.quit);
+    }
+    app.handle_key(ctrl(Char('q')));
+    app.handle_key(key(Enter));
+    submit(&mut app, &book);
+    assert!(matches!(app.ui.modal, Some(ModalView::Confirm(_))));
+    app.handle_key(key(Esc));
+    assert_eq!(fs::read(&book).unwrap(), original);
+    app.handle_key(key(F(12)));
+    submit(&mut app, &book);
+    app.handle_key(key(Enter));
+    assert!(!app.quit && !app.session.is_dirty());
+    assert_ne!(fs::read(&book).unwrap(), original);
+    let target = dir.path().join("blank.xlsx");
+    app.handle_key(ctrl(Char('n')));
+    enter(&mut app, "7");
+    app.handle_key(ctrl(Char('q')));
+    app.handle_key(key(Enter));
+    assert!(!app.quit);
+    submit(&mut app, &target);
+    assert!(app.quit && target.exists());
+}
+
+fn mouse(
+    app: &mut StudioApp,
+    x: u16,
+    y: u16,
+    kind: ratatui::crossterm::event::MouseEventKind,
+    modifiers: KeyModifiers,
+) {
+    app.handle_event(Event::Mouse(ratatui::crossterm::event::MouseEvent {
+        column: x,
+        row: y,
+        kind,
+        modifiers,
+    }));
+}
+
+#[test]
+fn studio_mouse_selection_batch_delete_scroll_and_menu() {
+    use ratatui::crossterm::event::{MouseButton::*, MouseEventKind::*};
+    use xlsx_cli::studio::geom::StudioHit;
+    let (_dir, book) = workbook();
+    let mut app = StudioApp::open(&book, SemanticStyles::new(editorial_dark())).unwrap();
+    studio_screen(&mut app);
+    let pos = |r, c| {
+        app.hits
+            .find_rect(|h| *h == StudioHit::Cell(CellCoord { row: r, col: c }))
+            .unwrap()
+    };
+    let (b2, b3, b4) = (pos(2, 2), pos(3, 2), pos(4, 2));
+    let none = KeyModifiers::NONE;
+    mouse(&mut app, b2.x, b2.y, Down(Left), none);
+    mouse(&mut app, b3.x, b3.y, Drag(Left), none);
+    mouse(&mut app, b3.x, b3.y, Up(Left), none);
+    mouse(&mut app, b4.x, b4.y, Down(Left), KeyModifiers::CONTROL);
+    assert_eq!(app.ui.view.selection.additional[0].cell_count(), 2);
+    let prev = cell(&app, 4, 2).value.clone();
+    app.handle_key(key(KeyCode::Delete));
+    let grid = app
+        .session
+        .active_grid(app.session.position.active_sheet_id)
+        .unwrap();
+    for row in [2, 3, 4] {
+        assert!(grid
+            .cells
+            .get(&(row, 2))
+            .is_none_or(|c| c.value == CellValue::Empty));
+    }
+    app.handle_key(ctrl(KeyCode::Char('z')));
+    assert_eq!(cell(&app, 4, 2).value, prev);
+    assert!(!app.session.is_dirty());
+    let active = app.ui.view.selection.active;
+    mouse(&mut app, b2.x, b2.y, ScrollDown, none);
+    assert_eq!(app.ui.view.top_row, 4);
+    assert_eq!(app.ui.view.selection.active, active);
+    studio_screen(&mut app);
+    let bar = app.geom.vertical.unwrap();
+    mouse(&mut app, bar.track.x, bar.thumb_top, Down(Left), none);
+    mouse(
+        &mut app,
+        bar.track.x,
+        bar.track.bottom() - 1,
+        Drag(Left),
+        none,
+    );
+    mouse(
+        &mut app,
+        bar.track.x,
+        bar.track.bottom() - 1,
+        Up(Left),
+        none,
+    );
+    assert!(app.ui.view.top_row > 4);
+    assert_eq!(app.ui.view.selection.active, active);
+    app.handle_key(ctrl(KeyCode::Home));
+    studio_screen(&mut app);
+    mouse(&mut app, b2.x, b2.y, Down(Right), none);
+    assert!(matches!(app.ui.modal, Some(ModalView::ContextMenu(_))));
+    studio_screen(&mut app);
+    mouse(&mut app, 0, 0, Down(Left), none);
+    assert!(app.ui.modal.is_none());
+    app.handle_key(ctrl(KeyCode::Char(' ')));
+    assert_eq!(app.ui.view.selection.range.cell_count(), 1048576);
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT));
+    assert_eq!(app.ui.view.selection.range.cell_count(), 16384);
+    app.handle_key(ctrl(KeyCode::Char('a')));
+    assert_eq!(app.ui.view.selection.range.cell_count(), 17179869184);
+}
+
+#[test]
+fn studio_files_cached_until_focus_and_nested_open() {
+    use ratatui::crossterm::event::{MouseButton::Left, MouseEventKind::Down};
+    use xlsx_cli::studio::{actions::ActionId::*, geom::StudioHit};
+    let (dir, book) = workbook();
+    let folder = dir.path().join("books");
+    fs::create_dir(&folder).unwrap();
+    fs::write(dir.path().join("skip.txt"), "skip").unwrap();
+    let mut app = StudioApp::blank().unwrap();
+    app.ui.files_dir = dir.path().to_owned();
+    app.execute(ViewToggleFilesDrawer);
+    assert_eq!(app.ui.file_entries.len(), 3);
+    let click = |app: &mut StudioApp, i| {
+        studio_screen(app);
+        let r = app
+            .hits
+            .find_rect(|&h| h == StudioHit::DrawerItem(i))
+            .unwrap();
+        mouse(app, r.x, r.y, Down(Left), KeyModifiers::NONE);
+    };
+    click(&mut app, 1);
+    assert_eq!(app.ui.file_entries, vec![PathBuf::from("..")]);
+    fs::copy(&book, folder.join("example.XLSX")).unwrap();
+    assert!(!studio_screen(&mut app).contains("example.XLSX"));
+    app.handle_event(Event::FocusGained);
+    assert!(studio_screen(&mut app).contains("example.XLSX"));
+    click(&mut app, 0);
+    assert_eq!(app.ui.file_entries.len(), 3);
+    click(&mut app, 1);
+    click(&mut app, 1);
+    assert_eq!(app.sheet_name(), "예산");
+    app.execute(ViewToggleSheetsDrawer);
+    click(&mut app, 1);
+    assert_eq!(app.sheet_name(), "요약");
+    app.handle_key(KeyEvent::new(
+        KeyCode::Char('P'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    app.handle_event(Event::Paste("Show formulas".into()));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.ui.show_formulas);
 }

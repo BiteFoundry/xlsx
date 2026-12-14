@@ -21,6 +21,23 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
+pub fn modal_rect(area: Rect, modal: &ModalView) -> Rect {
+    // Chrome centers its cards with two columns and one row of breathing room.
+    match modal {
+        ModalView::ContextMenu(menu) => menu.popup_rect(area),
+        ModalView::Help(_) => centered_modal_rect(area, 128, 28),
+        ModalView::Palette(_) => centered_modal_rect(area, 76, 22),
+        ModalView::List(s) => centered_modal_rect(area, 82, s.items.len().clamp(1, 16) as u16 + 6),
+        ModalView::PathInput(s) => {
+            centered_modal_rect(area, 82, if s.show_caption { 11 } else { 8 })
+        }
+        ModalView::Confirm(s) => {
+            let lines = wrap_plain_text(&s.summary, 62).len() + s.blast_radius.len();
+            centered_modal_rect(area, 76, (lines + 8).min(area.height as usize) as u16)
+        }
+    }
+}
+
 pub fn render_text(
     buf: &mut Buffer,
     area: Rect,
@@ -46,22 +63,7 @@ pub fn render_text(
     frame.tabs(view);
     frame.status(view);
     if let Some(modal) = view.modal {
-        // Chrome centers its cards with two columns and one row of breathing room.
-        let rect = match modal {
-            ModalView::ContextMenu(menu) => menu.popup_rect(area),
-            ModalView::Help(_) => centered_modal_rect(area, 128, 28),
-            ModalView::Palette(_) => centered_modal_rect(area, 76, 22),
-            ModalView::List(s) => {
-                centered_modal_rect(area, 82, s.items.len().clamp(1, 16) as u16 + 6)
-            }
-            ModalView::PathInput(s) => {
-                centered_modal_rect(area, 82, if s.show_caption { 11 } else { 8 })
-            }
-            ModalView::Confirm(s) => {
-                let lines = wrap_plain_text(&s.summary, 62).len() + s.blast_radius.len();
-                centered_modal_rect(area, 76, (lines + 8).min(area.height as usize) as u16)
-            }
-        };
+        let rect = modal_rect(area, modal);
         return render_modal(buf, rect, view, editor, hits);
     }
     editor.cursor
@@ -510,14 +512,8 @@ impl TextFrame<'_> {
         );
         for (i, r) in (drawer.offset..).zip(lines) {
             let label = match drawer.kind {
-                DrawerKind::Files => v
-                    .actions
-                    .all()
-                    .iter()
-                    .filter(|a| a.group == "File")
-                    .nth(i)
-                    .map(|a| a.label),
-                DrawerKind::Sheets => v.visible_sheets.get(i).map(|s| s.name.as_str()),
+                DrawerKind::Files => v.file_entries.get(i).map(|p| p.to_string_lossy()),
+                DrawerKind::Sheets => v.visible_sheets.get(i).map(|s| s.name.as_str().into()),
             };
             let Some(label) = label else { break };
             let selected = i == drawer.selected;

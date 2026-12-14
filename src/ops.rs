@@ -125,6 +125,34 @@ pub fn info(path: &Path) -> Result<WorkbookInfo> {
     Ok(open(path)?.info().clone())
 }
 
+/// DrawerItem indices are relative to this listing, including the parent at zero.
+pub fn list_workbook_dir(dir: &Path) -> Result<Vec<PathBuf>> {
+    let root = PathScope::default().resolve_path(dir)?;
+    let mut folders = Vec::new();
+    let mut books = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let mut name = PathBuf::from(entry.file_name());
+        if kind.is_dir() {
+            name.push("");
+            folders.push(name);
+        } else if kind.is_file()
+            && name.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("xlsx") || ext.eq_ignore_ascii_case("xlsm")
+            })
+        {
+            books.push(name);
+        }
+    }
+    folders.sort();
+    books.sort();
+    let mut entries = vec![PathBuf::from("..")];
+    entries.extend(folders);
+    entries.extend(books);
+    Ok(entries)
+}
+
 pub fn list_sheets(path: &Path) -> Result<Vec<String>> {
     Ok(open(path)?
         .sheet_names()

@@ -1,4 +1,4 @@
-//! Captures real `ratatui::TestBackend` frames (120x34) from `xlsx_cli::tui::App`
+//! Captures real `ratatui::TestBackend` frames (120x34) from `xlsx_cli::tui::StudioApp`
 //! using a freshly generated 100% English 3-sheet `.xlsx` workbook (`Budget`, `Summary`, `Headcount`)
 //! with real Excel formulas evaluated live by IronCalc.
 //!
@@ -7,11 +7,9 @@
 //!   DEMO_THEME_MODE=light DEMO_FRAMES_OUT=frames-light.json cargo run --example demo_capture
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles, ThemeTokens};
-use bitefoundry_xlsx::CellCoord;
 use ratatui::{
     backend::TestBackend,
     buffer::Buffer,
@@ -20,7 +18,8 @@ use ratatui::{
     Terminal,
 };
 use serde_json::{json, Value};
-use xlsx_cli::tui::App;
+use xlsx_cli::studio::actions::ActionId;
+use xlsx_cli::tui::StudioApp;
 
 const DEFAULT_WIDTH: u16 = 120;
 const DEFAULT_HEIGHT: u16 = 34;
@@ -959,7 +958,7 @@ fn tokens_palette(tokens: &ThemeTokens) -> ([u8; 3], [u8; 3]) {
     )
 }
 
-fn render_and_capture(app: &mut App, tokens: &ThemeTokens, duration_ms: u32) -> Value {
+fn render_and_capture(app: &mut StudioApp, tokens: &ThemeTokens, duration_ms: u32) -> Value {
     let backend = TestBackend::new(demo_cols(), demo_rows());
     let mut terminal = Terminal::new(backend).expect("terminal init");
     terminal.draw(|f| app.draw(f)).expect("ratatui draw failed");
@@ -971,43 +970,21 @@ fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
-/// Set column widths to fit all columns cleanly in `cols - 5` cells (row gutter = 5) with zero clipping.
-fn apply_budget_widths(app: &mut App, cols: u16) {
-    let mut widths: [u16; 8] = if cols == 140 {
-        // (25+1)+(13+1)+(16+1)+(12+1)+(17+1)+(17+1)+(15+1)+13 = 135 (= 140 - 5)
-        [25, 13, 16, 12, 17, 17, 15, 13]
-    } else {
-        // (23+1)+(11+1)+(12+1)+(9+1)+(15+1)+(14+1)+(14+1)+10 = 115 (= 120 - 5)
-        [23, 11, 12, 9, 15, 14, 14, 10]
-    };
-    if cols > 120 && cols != 140 {
-        let extra = usize::from(cols - 120);
-        for i in 0..extra {
-            widths[i % widths.len()] += 1;
-        }
-    }
-    for (idx, w) in widths.into_iter().enumerate() {
-        app.state.set_col_width((idx + 1) as u32, w);
+fn widths(app: &mut StudioApp, sizes: &[u16]) {
+    let extra = demo_cols().saturating_sub(120) as usize;
+    for (i, &width) in sizes.iter().enumerate() {
+        let bonus = (extra + i) / sizes.len();
+        app.ui
+            .view
+            .col_widths
+            .insert(i as u32 + 1, f64::from(width) + bonus as f64);
     }
 }
-
-fn apply_summary_widths(app: &mut App, cols: u16) {
-    let mut widths: [u16; 6] = if cols == 140 {
-        // (28+1)+(21+1)+(21+1)+(18+1)+(16+1)+26 = 135 (= 140 - 5)
-        [28, 21, 21, 18, 16, 26]
-    } else {
-        // (26+1)+(16+1)+(16+1)+(15+1)+(14+1)+23 = 115 (= 120 - 5)
-        [26, 16, 16, 15, 14, 23]
-    };
-    if cols > 120 && cols != 140 {
-        let extra = usize::from(cols - 120);
-        for i in 0..extra {
-            widths[i % widths.len()] += 1;
-        }
-    }
-    for (idx, w) in widths.into_iter().enumerate() {
-        app.state.set_col_width((idx + 1) as u32, w);
-    }
+fn go(app: &mut StudioApp, address: &str) {
+    app.execute(ActionId::EditFocusNameBox);
+    app.paste(address);
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.ui.view.selection.active.to_a1(), address);
 }
 
 fn main() -> Result<()> {
@@ -1023,24 +1000,24 @@ fn main() -> Result<()> {
     write_demo_workbook(&book_path)?;
 
     let cols = demo_cols();
-    let mut app = App::open(&book_path, SemanticStyles::new(tokens.clone()))?;
-    apply_budget_widths(&mut app, cols);
+    let mut app = StudioApp::open(&book_path, SemanticStyles::new(tokens.clone()))?;
+    widths(&mut app, &[23, 11, 12, 9, 15, 14, 14, 11]);
 
     let mut frames = Vec::new();
 
     // Frame 1: Budget values view with cursor on E9 (`=SUM(E2:E8)` -> $143,100)
-    app.state.cursor = CellCoord { row: 9, col: 5 };
+    go(&mut app, "E9");
     frames.push(render_and_capture(&mut app, &tokens, 2300));
 
-    // Frame 2: Formula view toggled (`f`) showing raw formulas across the grid, cursor on E2 (`=C2*D2`)
-    app.handle_key(key(KeyCode::Char('f')));
-    app.state.cursor = CellCoord { row: 2, col: 5 };
+    // Frame 2: Formula view toggled (`Ctrl+grave`) showing raw formulas across the grid, cursor on E2 (`=C2*D2`)
+    app.execute(ActionId::FormulaToggleShow);
+    go(&mut app, "E2");
     frames.push(render_and_capture(&mut app, &tokens, 2100));
 
     // Frame 3: Back to values view, inline edit on C4 (CI/CD Build Runners Unit Cost: 1450 -> 1250)
-    app.handle_key(key(KeyCode::Char('f')));
-    app.state.cursor = CellCoord { row: 4, col: 3 };
-    app.handle_key(key(KeyCode::Enter));
+    app.execute(ActionId::FormulaToggleShow);
+    go(&mut app, "C4");
+    app.handle_key(key(KeyCode::F(2)));
     for _ in 0..4 {
         app.handle_key(key(KeyCode::Backspace));
     }
@@ -1049,25 +1026,25 @@ fn main() -> Result<()> {
     }
     frames.push(render_and_capture(&mut app, &tokens, 1900));
 
-    // Frame 4: Commit edit (`Enter`) — live IronCalc recalculation updates E4, G4, E9, G9, H2:H8, E12, E13 + toast
+    // Frame 4: Commit edit (`Enter`) — live IronCalc recalculation updates E4, G4, E9, G9, H2:H8, E12, E13
     app.handle_key(key(KeyCode::Enter));
     assert!(
         !app.is_editing(),
         "edit commit failed: {:?}",
         app.toasts.current()
     );
-    app.state.cursor = CellCoord { row: 9, col: 5 };
+    go(&mut app, "E9");
     frames.push(render_and_capture(&mut app, &tokens, 2200));
 
-    // Frame 5: Switch to `Summary` sheet (`Tab`) showing live-updated cross-sheet rollups
-    app.toasts.tick(Instant::now() + Duration::from_secs(30));
-    app.handle_key(key(KeyCode::Tab));
-    apply_summary_widths(&mut app, cols);
-    app.state.cursor = CellCoord { row: 2, col: 2 }; // B2 = `=Budget!E9` ($141,100!)
+    // Frame 5: Switch to `Summary` sheet (`Ctrl+PageDown`) showing live-updated cross-sheet rollups
+    app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL));
+    assert_eq!(app.sheet_name(), "Summary");
+    widths(&mut app, &[25, 16, 16, 15, 14, 23]);
+    go(&mut app, "B2"); // B2 = `=Budget!E9` ($141,100!)
     frames.push(render_and_capture(&mut app, &tokens, 2100));
 
-    // Frame 6: Help modal overlay (`?`) showing keybindings
-    app.handle_key(key(KeyCode::Char('?')));
+    // Frame 6: Help modal overlay (`F1 W ?`) showing keybindings
+    app.execute(ActionId::ViewHelp);
     frames.push(render_and_capture(&mut app, &tokens, 2000));
 
     let (spec_bg, spec_fg) = tokens_palette(&tokens);

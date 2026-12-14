@@ -1,33 +1,8 @@
 use super::*;
 use std::path::PathBuf;
 
-/// DrawerItem indices are relative to this listing, including the parent at zero.
-/// The frozen frame carries a display name only, so browse the launch directory.
 pub fn file_drawer_entries() -> Result<Vec<PathBuf>, ops::OpsError> {
-    let root = ops::PathScope::default().resolve(".")?;
-    let mut folders = Vec::new();
-    let mut books = Vec::new();
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let mut name = PathBuf::from(entry.file_name());
-        if kind.is_dir() {
-            name.push("");
-            folders.push(name);
-        } else if kind.is_file()
-            && name.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("xlsx") || ext.eq_ignore_ascii_case("xlsm")
-            })
-        {
-            books.push(name);
-        }
-    }
-    folders.sort();
-    books.sort();
-    let mut entries = vec![PathBuf::from("..")];
-    entries.extend(folders);
-    entries.extend(books);
-    Ok(entries)
+    ops::list_workbook_dir(std::path::Path::new("."))
 }
 
 impl Chrome<'_, '_> {
@@ -69,23 +44,12 @@ impl Chrome<'_, '_> {
         self.line(header, false);
         let files = drawer.kind == DrawerKind::Files;
         self.label(header, if files { "Files" } else { "Sheets" }, p.ink);
-        let listing = if files {
-            match file_drawer_entries() {
-                Ok(items) => items,
-                Err(err) => {
-                    self.label(rows(&mut area, 1), &err.to_string(), p.badge_amber);
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        };
         for index in drawer.offset.. {
             if area.is_empty() {
                 break;
             }
             let (label, active) = if files {
-                let Some(item) = listing.get(index) else {
+                let Some(item) = view.file_entries.get(index) else {
                     break;
                 };
                 (item.to_string_lossy(), false)
