@@ -1,6 +1,6 @@
 # `@bitefoundry/xlsx`
 
-**ISO/IEC 29500 (`.xlsx` / `.xlsm`) terminal spreadsheet workspace** — open a blank workbook on zero-arg launch or edit existing workbooks losslessly in a 5-region HiDPI pixel studio (with lossless `F6` `--text-ui` parity), live IronCalc recalculation, CLI, HTTP API, and MCP. One engine ([`bitefoundry-xlsx`](https://github.com/BiteFoundry/bitefoundry-ooxml)) behind four interfaces.
+**ISO/IEC 29500 (`.xlsx` / `.xlsm`) terminal spreadsheet studio & AI agent toolkit** — open a blank workbook on zero-arg launch or edit existing workbooks losslessly in an 8-tab HiDPI pixel studio (with lossless `F6` `--text-ui` parity), live IronCalc recalculation, charts & sparklines, conditional formatting & validation, review threads, vector PDF/PNG/CSV/Markdown export, SQLite FTS5 cross-workbook search, and a unified 43-tool CLI, HTTP API, and MCP surface. One engine ([`bitefoundry-xlsx`](https://github.com/BiteFoundry/bitefoundry-ooxml)) behind four interfaces.
 
 ## Install
 
@@ -19,11 +19,12 @@ The npm package ships a prebuilt binary for Windows, macOS and Linux (x64 / arm6
 | `xlsx new [file] [--no-open] [--json]` | Create a blank workbook without overwriting existing files |
 | `xlsx info <file> [--json]` | Sheets, dimensions, formula counts, date1904 and signature status |
 | `xlsx list-sheets <file> [--json]` | List worksheet names in tab order |
-| `xlsx get <file> <address> [--values\|--formulas] [--json]` | Read one cell or a range |
+| `xlsx get <file> <address> [--values\|--formulas] [--max-output-chars N] [--json]` | Read one cell or a range (with budget pagination) |
 | `xlsx set <file> <address> <value> [-o <output>] [--json]` | Edit one cell, recalculate, save atomically |
-| `xlsx edit <file> <json\|-> [-o <output>] [--strip-signatures] [--force-unprotect] [--json]` | Apply a validated batch of set/clear operations |
-| `xlsx mcp [--read-only] [--root <dir>]` | MCP server on stdio |
-| `xlsx serve [--host 127.0.0.1] [--port 0] [--read-only] [--root <dir>]` | HTTP API + `/mcp` |
+| `xlsx edit <file> <json\|-> [-o <output>] [--strip-signatures] [--force-unprotect] [--confirm] [--json]` | Apply a validated atomic batch of workbook edits |
+| `xlsx <tool> ... [--json]` | Invoke any of the 43 read/write operations (charts, rules, review, export, search, etc.) |
+| `xlsx mcp [--read-only] [--root <dir>] [--max-output-chars N]` | MCP server on stdio (43 tools; 14 read-only with `--read-only`) |
+| `xlsx serve [--host 127.0.0.1] [--port 0] [--read-only] [--root <dir>] [--max-output-chars N]` | Loopback HTTP API (`/api/*`) + Streamable HTTP `/mcp` |
 
 Addresses: `"/예산/A1:C11"`, `"예산!B2"`, or `"B11"` (first sheet).
 Values: a number, `TRUE` / `FALSE`, or text.
@@ -43,26 +44,29 @@ Every failure exits `1`. With `--json`, errors are printed to stdout as
 
 ## Studio TUI
 
-Five-region HiDPI pixel studio (Title/Ribbon/Formula Bar, Left Rail & Files/Sheets/Find/Names Drawer, Virtualized Grid with 4-quadrant Freeze Panes, Sheet Tabs, Status Bar) with automatic SSH/tmux passthrough and lossless `F6` text-mode switching.
+Five-region, 8-tab HiDPI pixel studio (Title/Ribbon/Formula Bar, Left Rail & Files/Sheets/Find/Names/Review Drawers, Virtualized Grid with 4-quadrant Freeze Panes & Page Break Preview, Sheet Tabs, Status Bar) with automatic SSH/tmux passthrough and lossless `F6` text-mode switching.
 
 | Key | Action |
 | :--- | :--- |
 | Type directly / `F2` | Enter or edit the active cell (`Enter` down, `Tab` right, `Esc` unwinds one layer) |
 | `=…` / `Tab` / `Arrows` / `F4` | 497-function autocomplete, mouse & keyboard Point mode (cross-sheet), reference cycling |
-| `Ctrl+1` / `Ctrl+B` `I` `U` | 6-tab Format Inspector / Quick bold, italic, underline (+ Format Painter & popovers) |
+| `Ctrl+1` / `Ctrl+B` `I` `U` | 6-tab Format Inspector / Quick bold, italic, underline (+ Format Painter & CF Rules Manager) |
 | `Ctrl+C` / `X` / `V` / `Ctrl+Alt+V` | 2D HTML/TSV/OSC-52 clipboard, Cut/Move, Paste Special (`Values`/`Formulas`/`Formats`/`Transpose`) |
 | `Ctrl+D` / `Ctrl+R` | Fill Down / Fill Right (+ AutoFill drag handle with series & post-fill option swap) |
-| `Ctrl+Shift+L` / `Alt+↓` | Toggle AutoFilter / Column filter popover (+ multi-key Sort modal) |
+| `Alt+F1` / `Ctrl+K` | Insert 2D Chart (6 families + 8-handle move/resize + sparklines) / Insert or edit Hyperlink |
+| `Shift+F2` / `Ctrl+Shift+F2` | Insert or edit Cell Note / Start Threaded Comment (+ Review drawer) |
+| `Ctrl+Shift+L` / `Alt+↓` | Toggle AutoFilter / Data Validation dropdown or Column filter popover (+ multi-key Sort modal) |
 | `Ctrl+F` / `F3` / `Ctrl+F3` | Find & Replace drawer / Next match / Name Manager |
-| `Ctrl+Z` / `Ctrl+Y` | 200-step lossless undo / redo (including styles, structure, sheets, sort & filter) |
-| `Ctrl+S` / `F12` / `F10` | Save / Save As / Reload from disk |
-| `Ctrl+N` / `Ctrl+O` / `Ctrl+Q` | New blank workbook / Open / Quit (with unsaved-change prompt) |
+| `Ctrl+P` | Print Preview & Page Setup (vector PDF, single/multi-page PNG, OWASP-safe CSV/TSV, GFM Markdown) |
+| `Ctrl+Z` / `Ctrl+Y` | 200-step lossless undo / redo (styles, structure, sheets, charts, rules, review, sort & filter) |
+| `Ctrl+S` / `F12` / `F10` | Save (with `.xlsm` macro-loss guard) / Save As / Reload from disk |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+Q` | New blank workbook / Quick Open (SQLite FTS5 + fuzzy search) / Quit |
 | `Ctrl+G` / `Ctrl+PgDn` / `Ctrl+PgUp` | Go to cell, range, or defined name / Switch visible sheets |
 | `F9` / ``Ctrl+` `` | Force recalculate all formulas / Toggle formula view (+ Trace Precedents/Dependents & Error Checking) |
 | `F6` / `F8` | Toggle HiDPI pixel vs `--text-ui` / Toggle Korean 2-beolsik IME |
-| `F1` / `Ctrl+Shift+P` | KeyTips leader (`File`/`Home`/`Formulas`/`Data`/`View`) / Command Palette |
+| `F1` / `Ctrl+Shift+P` | KeyTips leader (`File`/`Home`/`Insert`/`Page Layout`/`Formulas`/`Data`/`Review`/`View`) / Command Palette |
 
-Mouse: click/drag/Ctrl+click/Shift+click cells & headers, double-click borders to auto-fit, drag AutoFill handle, `+` & drag-reorder sheet tabs, click filter funnels & status stats to copy, right-click context menus.
+Mouse: click/drag/Ctrl+click/Shift+click cells & headers, double-click borders to auto-fit, drag AutoFill handle & chart 8-handles, `+` & drag-reorder sheet tabs, click hyperlinks, filter funnels & status stats, right-click context menus.
 
 ## MCP
 
@@ -74,31 +78,29 @@ Mouse: click/drag/Ctrl+click/Shift+click cells & headers, double-click borders t
 }
 ```
 
-| Tool | Arguments |
-| :--- | :--- |
-| `xlsx_info` | `path` |
-| `xlsx_list_sheets` | `path` |
-| `xlsx_get` | `path`, `address`, `mode` (`"values"` \| `"formulas"`) |
-| `xlsx_set` | `path`, `address`, `value`, `output_path` (optional) — hidden with `--read-only` |
-| `xlsx_new` | `output_path` — hidden with `--read-only` |
-| `xlsx_edit` | `path`, `edits`, `output_path`?, `strip_signatures`?, `force_unprotect`? — hidden with `--read-only` |
+43 MCP tools (**14 read / 29 write**) sharing one compact schema catalog:
 
-With `--root`, every `path` / `output_path` is resolved inside that directory; symlinks, reparse points, and paths that escape it are refused.
+| Category | Tools (`xlsx_*`) |
+| :--- | :--- |
+| Core read | `info`, `list_sheets`, `get` (`mode`: `"values"` \| `"formulas"`, `@Coord` resume pagination) |
+| Inspect & search (read) | `find`, `inspect`, `list_names`, `list_comments`, `list_charts`, `list_rules`, `trace`, `errors`, `functions`, `page_preview`, `search` |
+| Authoring & structure (write) | `new`, `set`, `edit`, `clear`, `format`, `copy`, `fill`, `rows`, `columns`, `merge`, `freeze`, `sheet`, `name`, `sort`, `filter`, `replace`, `recalc` |
+| Visual, rules & review (write) | `conditional_format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `protection`, `page_setup` |
+| I/O & indexing (write) | `import_csv`, `export` (`pdf`/`png`/`csv`/`tsv`/`markdown`), `print` (`confirm: true`), `index` |
+
+With `--read-only`, all 29 write tools are hidden from `tools/list` and rejected on call. With `--root`, every `path` / `output_path` / `source_path` / `dir` is resolved inside that directory; symlinks, reparse points, and escaping paths are refused. Destructive merges, non-empty sheet deletions, and `xlsx_print` require explicit `confirm: true`.
 
 ## HTTP API
 
 `xlsx serve` binds to loopback and prints its address and bearer token on stderr. Send the token as
 `Authorization: Bearer <token>`.
 
-| Route | Input |
+| Surface | Routes |
 | :--- | :--- |
-| `GET /api/info` | `?path=` |
-| `GET /api/list-sheets` | `?path=` |
-| `GET /api/get` | `?path=&address=&mode=values\|formulas` |
-| `POST /api/new` | JSON `{ "output_path" }` — `403` with `--read-only`, `409` if exists |
-| `POST /api/set` | JSON `{ "path", "address", "value", "output_path"? }` — `403` with `--read-only` |
-| `POST /api/edit` | JSON `{ "path", "edits", "output_path"?, "strip_signatures"?, "force_unprotect"? }` — `403` with `--read-only` |
-| `POST /mcp` | Streamable HTTP MCP, same tools as `xlsx mcp` |
+| `GET /api/*` (10 read routes) | `info`, `list-sheets`, `get`, `inspect`, `list-names`, `list-comments`, `list-charts`, `list-rules`, `errors`, `search` |
+| `POST /api/*` (4 JSON read routes) | `find`, `trace`, `functions`, `page-preview` |
+| `POST /api/*` (29 write routes, `403` with `--read-only`) | `new`, `set`, `edit`, `clear`, `format`, `copy`, `fill`, `rows`, `columns`, `merge`, `freeze`, `sheet`, `name`, `sort`, `filter`, `replace`, `conditional-format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `page-setup`, `protection`, `recalc`, `import-csv`, `export`, `print`, `index` |
+| `POST /mcp` | Streamable HTTP MCP, same 43 tools & `--read-only` / `--root` enforcement as `xlsx mcp` |
 
 ## License
 
