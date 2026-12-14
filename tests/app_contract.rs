@@ -89,6 +89,134 @@ fn tool_failed(reply: &Value) -> bool {
 // ---------------------------------------------------------------- CLI parsing
 
 #[test]
+fn studio_launch_forms() {
+    use clap::CommandFactory;
+    use xlsx_cli::cli::{
+        resolve_launch, InteractiveLaunch::*, LaunchPlan::*, ProtocolArg, UiFlags,
+    };
+    Cli::command().debug_assert();
+    let plan = |args: &[&str]| resolve_launch(&parse(args).unwrap()).unwrap();
+    let ui = UiFlags::default();
+    let text = UiFlags {
+        text_ui: true,
+        ..ui
+    };
+    let path = PathBuf::from("foo.xlsx");
+    for args in [&[][..], &["new"]] {
+        assert_eq!(
+            plan(args),
+            Interactive(Blank {
+                open_files_drawer: false,
+                ui
+            })
+        );
+    }
+    assert_eq!(
+        plan(&["open"]),
+        Interactive(Blank {
+            open_files_drawer: true,
+            ui
+        })
+    );
+    assert_eq!(
+        plan(&["--text-ui"]),
+        Interactive(Blank {
+            open_files_drawer: false,
+            ui: text
+        })
+    );
+    assert_eq!(
+        plan(&["--protocol", "kitty"]),
+        Interactive(Blank {
+            open_files_drawer: false,
+            ui: UiFlags {
+                protocol: ProtocolArg::Kitty,
+                ..ui
+            }
+        })
+    );
+    assert_eq!(
+        plan(&["foo.xlsx"]),
+        Interactive(OpenFile {
+            path: path.clone(),
+            ui
+        })
+    );
+    for args in [
+        &["--text-ui", "foo.xlsx"][..],
+        &["open", "foo.xlsx", "--text-ui"],
+    ] {
+        assert_eq!(
+            plan(args),
+            Interactive(OpenFile {
+                path: path.clone(),
+                ui: text
+            })
+        );
+    }
+    assert_eq!(
+        plan(&["new", "foo.xlsx", "--ko"]),
+        Interactive(CreateAndOpen {
+            path: path.clone(),
+            ui: UiFlags { ko: true, ..ui }
+        })
+    );
+    assert_eq!(
+        plan(&["new", "foo.xlsx", "--no-open", "--json"]),
+        Create { path, json: true }
+    );
+}
+
+#[test]
+fn interactive_tty_required_before_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.xlsx");
+    let file = path.to_str().unwrap();
+    for args in [&[][..], &["open"], &["new", file], &[file]] {
+        let out = xlsx(args);
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8(out.stderr).unwrap();
+        for hint in [
+            "TTY",
+            "info",
+            "list-sheets",
+            "get",
+            "set",
+            "edit",
+            "new --no-open",
+            "mcp",
+            "serve",
+        ] {
+            assert!(err.contains(hint), "{err}");
+        }
+    }
+    assert!(!path.exists());
+    for flag in ["--no-open", "--json"] {
+        let out = xlsx(&["new", flag]);
+        assert_eq!(out.status.code(), Some(1));
+        let msg = if flag == "--json" {
+            stdout_json(&out).to_string()
+        } else {
+            String::from_utf8(out.stderr).unwrap()
+        };
+        assert!(msg.contains("FILE is required with --no-open or --json"));
+    }
+    let out = xlsx(&["new", file, "--json"]);
+    assert!(out.status.success() && path.is_file());
+    assert!(stdout_json(&out)["output"]
+        .as_str()
+        .unwrap()
+        .ends_with("new.xlsx"));
+    assert!(!xlsx(&["new", file, "--no-open"]).status.success());
+    let plain = dir.path().join("plain.xlsx");
+    let out = xlsx(&["new", plain.to_str().unwrap(), "--no-open"]);
+    assert!(out.status.success() && plain.is_file());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("created "));
+}
+
+#[test]
 fn cli_parses_the_v010_command_set() {
     let bare = parse(&["budget.xlsx"]).unwrap();
     assert_eq!(bare.file.as_deref(), Some(Path::new("budget.xlsx")));
@@ -155,7 +283,7 @@ fn cli_parses_the_v010_command_set() {
         other => panic!("unexpected {other:?}"),
     }
 
-    assert!(parse(&[]).is_err());
+    assert!(parse(&[]).is_ok());
     assert!(parse(&["patch", "b.xlsx", "A1"]).is_err());
     assert!(parse(&["get", "b.xlsx", "A1", "--dry-run"]).is_err());
 }
