@@ -187,8 +187,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-mcp"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "serde",
  "serde_json",
@@ -198,8 +198,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.1.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.1.0#1a40921d77ba1ac0b66c032713886e41bee087e1"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.13.0#7de07f27c896d1421b0a6ec0f077e296638d669e"
 dependencies = [
  "quick-xml",
  "zip",
@@ -207,8 +207,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-runtime"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "anyhow",
  "serde",
@@ -220,8 +220,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-serve"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "axum",
  "bitefoundry-mcp",
@@ -236,8 +236,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-theme"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "crossterm",
  "dirs",
@@ -251,8 +251,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
@@ -266,8 +266,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-mouse"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "ratatui-core",
  "unicode-width",
@@ -275,8 +275,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-xlsx"
-version = "0.1.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.1.0#1a40921d77ba1ac0b66c032713886e41bee087e1"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.13.0#7de07f27c896d1421b0a6ec0f077e296638d669e"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -1627,6 +1627,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "same-file"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
+dependencies = [
+ "winapi-util",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2248,6 +2257,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
 
 [[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "winapi-x86_64-pc-windows-gnu"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2441,6 +2459,7 @@ dependencies = [
  "clap",
  "http-body-util",
  "ratatui",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
