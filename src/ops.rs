@@ -1,18 +1,64 @@
 //! The single read/write path shared by the CLI, TUI, MCP and HTTP interfaces.
 
 use std::{
+    collections::HashMap,
     fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 
-use anyhow::{anyhow, bail, Context, Result};
-use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
+use anyhow::Context;
+use bitefoundry_runtime::{
+    canonicalize_existing_ancestor, strip_verbatim_prefix, write_atomic_no_follow, FileStamp,
+};
 use bitefoundry_xlsx::{
-    col_to_letters, CellCoord, CellRange, CellValue, EditValue, SetCellOutcome, SheetInfo,
-    SheetTarget, WorkbookInfo, XlsxWorkbook,
+    col_to_letters, CellCoord, CellRange, CellValue, ClearKind, EditOptions, EditOutcome,
+    EditValue, SetCellOutcome, SheetInfo, SheetTarget, WorkbookInfo, XlsxEdit, XlsxError,
+    XlsxWorkbook,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+type Result<T> = std::result::Result<T, OpsError>;
+
+#[derive(Debug)]
+pub enum OpsError {
+    Forbidden(String),
+    NotFound(String),
+    Conflict(String),
+    BadRequest(String),
+}
+
+impl fmt::Display for OpsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Forbidden(s) | Self::NotFound(s) | Self::Conflict(s) | Self::BadRequest(s) => {
+                f.write_str(s)
+            }
+        }
+    }
+}
+
+impl std::error::Error for OpsError {}
+
+impl From<XlsxError> for OpsError {
+    fn from(e: XlsxError) -> Self {
+        Self::BadRequest(e.to_string())
+    }
+}
+
+impl From<io::Error> for OpsError {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::NotFound => Self::NotFound("workbook not found".into()),
+            io::ErrorKind::AlreadyExists => Self::Conflict("output already exists".into()),
+            io::ErrorKind::PermissionDenied => Self::Forbidden("access denied".into()),
+            _ => Self::BadRequest(e.to_string()),
+        }
+    }
+}
 
 /// What `get` reports for each cell: cached values only, or values plus formulas.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -56,7 +102,10 @@ fn shown(path: &Path) -> String {
 }
 
 pub fn open(path: &Path) -> Result<XlsxWorkbook> {
-    XlsxWorkbook::open(path).with_context(|| format!("cannot open {}", shown(path)))
+    XlsxWorkbook::open(path).map_err(|e| match fs::metadata(path) {
+        Err(io_err) => io_err.into(),
+        Ok(_) => OpsError::BadRequest(format!("cannot open {}: {e}", shown(path))),
+    })
 }
 
 /// Parses `address`, defaulting to the first worksheet when no sheet is named.
@@ -106,29 +155,104 @@ pub fn set(
     value: EditValue,
     output: Option<&Path>,
 ) -> Result<SetResult> {
-    let wb = open(path)?;
-    let target = target(&wb, address)?;
-    if !target.range.is_single() {
-        bail!("set edits a single cell, got range {address:?}");
+    PathScope::default().set(path, address, value, output)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum BatchEditItem {
+    Set {
+        address: String,
+        #[serde(with = "StrictValue")]
+        value: EditValue,
+    },
+    Clear {
+        address: String,
+        kind: ClearKind,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "EditValue",
+    tag = "type",
+    content = "value",
+    deny_unknown_fields
+)]
+enum StrictValue {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    Formula(String),
+    Empty,
+}
+
+impl BatchEditItem {
+    fn resolve(self, wb: &XlsxWorkbook) -> Result<XlsxEdit> {
+        let (Self::Set { address, .. } | Self::Clear { address, .. }) = &self;
+        let SheetTarget { sheet, range } = target(wb, address)?;
+        let sheet_id = wb
+            .info()
+            .sheets
+            .iter()
+            .find(|s| s.name == sheet)
+            .ok_or(XlsxError::SheetNotFound(sheet))?
+            .sheet_id;
+        match self {
+            Self::Set { value, .. } if range.is_single() => Ok(XlsxEdit::Set {
+                sheet_id,
+                coord: range.start,
+                value,
+            }),
+            Self::Set { .. } => Err(OpsError::BadRequest("set requires a single cell".into())),
+            Self::Clear { kind, .. } => Ok(XlsxEdit::Clear {
+                sheet_id,
+                range,
+                kind,
+            }),
+        }
     }
-    let dst = output.unwrap_or(path);
-    let outcome = wb.set_cell_save(dst, &target.sheet, target.range.start, value)?;
-    Ok(SetResult {
-        output: shown(dst),
-        outcome,
-    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchEditResult {
+    pub output: String,
+    #[serde(flatten)]
+    pub outcome: EditOutcome,
+}
+
+pub fn edit(
+    scope: &PathScope,
+    path: &Path,
+    items: Vec<BatchEditItem>,
+    output: Option<&Path>,
+    options: EditOptions,
+) -> Result<BatchEditResult> {
+    let (output, outcome) = scope.update(path, output, |wb| {
+        let edits = items
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| {
+                item.resolve(wb)
+                    .map_err(|e| OpsError::BadRequest(format!("edit {}: {e}", i + 1)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(wb.apply_edits_bytes(&edits, options)?)
+    })?;
+    Ok(BatchEditResult { output, outcome })
 }
 
 /// Converts a JSON `value` (MCP / HTTP) into an edit; strings parse like CLI input.
 pub fn edit_value(raw: &Value) -> Result<EditValue> {
     match raw {
-        Value::Number(n) => n
-            .as_f64()
-            .map(EditValue::Number)
-            .ok_or_else(|| anyhow!("value {n} is not representable as a number")),
+        Value::Number(n) => n.as_f64().map(EditValue::Number).ok_or_else(|| {
+            OpsError::BadRequest(format!("value {n} is not representable as a number"))
+        }),
         Value::Bool(b) => Ok(EditValue::Bool(*b)),
         Value::String(s) => Ok(EditValue::parse_user_input(s)),
-        other => bail!("value must be a string, number or boolean, got {other}"),
+        other => Err(OpsError::BadRequest(format!(
+            "value must be a string, number or boolean, got {other}"
+        ))),
     }
 }
 
@@ -168,48 +292,257 @@ pub fn dimension(sheet: &SheetInfo) -> String {
     }
 }
 
-/// A client path that resolves outside `--root`.
-#[derive(Debug)]
-pub struct OutsideRoot(pub String);
+/// Clones of a scope share the same process-local locks, including HTTP and MCP.
+#[derive(Debug, Default)]
+pub struct FileWriteLocks(Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>);
 
-impl fmt::Display for OutsideRoot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "path {:?} is outside --root", self.0)
-    }
-}
+static LOCKS: LazyLock<Arc<FileWriteLocks>> = LazyLock::new(Arc::default);
 
-impl std::error::Error for OutsideRoot {}
-
-/// Optional `--root` containment for paths received over MCP and HTTP.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PathScope {
     root: Option<PathBuf>,
+    locks: Arc<FileWriteLocks>,
+}
+
+impl Default for PathScope {
+    fn default() -> Self {
+        Self {
+            root: None,
+            locks: Arc::clone(&LOCKS),
+        }
+    }
 }
 
 impl PathScope {
-    pub fn new(root: Option<&Path>) -> Result<Self> {
+    pub fn new(root: Option<&Path>) -> anyhow::Result<Self> {
         let root = root
             .map(|r| {
-                std::fs::canonicalize(r)
+                fs::canonicalize(r)
                     .with_context(|| format!("--root {} is not accessible", r.display()))
             })
             .transpose()?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            ..Self::default()
+        })
     }
 
-    /// Without `--root` the path is used as given. With `--root`, relative paths start at the
-    /// root and the resolved path (symlinks followed) must stay inside it.
-    pub fn resolve(&self, raw: &str) -> Result<PathBuf, OutsideRoot> {
+    pub fn resolve(&self, raw: &str) -> Result<PathBuf> {
+        self.resolve_path(Path::new(raw))
+    }
+
+    fn resolve_path(&self, raw: &Path) -> Result<PathBuf> {
         let Some(root) = &self.root else {
-            return Ok(PathBuf::from(raw));
+            return Ok(raw.to_owned());
         };
         let resolved = canonicalize_existing_ancestor(&root.join(raw));
-        let escapes = resolved
-            .components()
-            .any(|c| matches!(c, Component::ParentDir));
-        if escapes || !resolved.starts_with(root) {
-            return Err(OutsideRoot(raw.to_string()));
+        if resolved.components().any(|c| c == Component::ParentDir) || !resolved.starts_with(root) {
+            return Err(OpsError::Forbidden("path is outside --root".into()));
         }
         Ok(resolved)
     }
+
+    pub fn resolve_write(&self, raw: &str) -> Result<WriteTarget> {
+        self.write_target(Path::new(raw))
+    }
+
+    pub(crate) fn write_target(&self, raw: &Path) -> Result<WriteTarget> {
+        self.resolve_path(raw)?;
+        // Joining a verbatim Windows root can erase a link followed by "..".
+        if self.root.is_some() && raw.components().any(|c| c == Component::ParentDir) {
+            return Err(OpsError::Forbidden(
+                "parent traversal in output path".into(),
+            ));
+        }
+        let raw_path = self
+            .root
+            .as_ref()
+            .map_or_else(|| raw.to_owned(), |r| r.join(raw));
+        let forbidden = || {
+            OpsError::Forbidden(
+                "output requires a regular file and unlinked parent directories".into(),
+            )
+        };
+        let ancestors: Vec<_> = raw_path
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        for part in ancestors.into_iter().rev() {
+            let meta = match fs::symlink_metadata(part) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && part == raw_path => break,
+                Err(_) => return Err(forbidden()),
+            };
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x0400 != 0 {
+                    return Err(forbidden());
+                }
+            }
+            if meta.is_symlink()
+                || (if part == raw_path {
+                    !meta.is_file()
+                } else {
+                    !meta.is_dir()
+                })
+            {
+                return Err(forbidden());
+            }
+        }
+        if raw_path.file_name().is_none() {
+            return Err(forbidden());
+        }
+        let canonical = canonicalize_existing_ancestor(&raw_path);
+        Ok(WriteTarget {
+            raw_path,
+            canonical,
+            scope: self.clone(),
+        })
+    }
+
+    pub fn set(
+        &self,
+        path: &Path,
+        address: &str,
+        value: EditValue,
+        output: Option<&Path>,
+    ) -> Result<SetResult> {
+        let (output, outcome) = self.update(path, output, |wb| {
+            let target = target(wb, address)?;
+            if !target.range.is_single() {
+                return Err(OpsError::BadRequest(format!(
+                    "set edits a single cell, got range {address:?}"
+                )));
+            }
+            Ok(wb.set_cell_bytes(&target.sheet, target.range.start, value)?)
+        })?;
+        Ok(SetResult { output, outcome })
+    }
+
+    fn update<T>(
+        &self,
+        raw: &Path,
+        output: Option<&Path>,
+        apply: impl FnOnce(&XlsxWorkbook) -> Result<(Vec<u8>, T)>,
+    ) -> Result<(String, T)> {
+        let src = self.resolve_path(raw)?;
+        let dst = self.write_target(output.unwrap_or(raw))?;
+        let in_place = output.is_none() || canonicalize_existing_ancestor(&src) == dst.canonical;
+        if in_place && output.is_some() {
+            self.write_target(raw)?;
+        }
+        let stamp = FileStamp::capture(&src);
+        let wb = open(&src)?;
+        let lock = dst.write_lock();
+        let _guard = lock
+            .try_lock()
+            .map_err(|_| OpsError::Conflict("another write is in progress".into()))?;
+        let (bytes, outcome) = apply(&wb)?;
+        dst.recheck()?;
+        if in_place {
+            if stamp.is_none()
+                || stamp != FileStamp::capture(&dst.raw_path)
+                || !matches_source(&dst.raw_path, wb.source_bytes())?
+            {
+                return Err(changed());
+            }
+        } else if dst.raw_path.try_exists()? && same_file::is_same_file(&src, &dst.raw_path)? {
+            return Err(OpsError::Forbidden(
+                "output aliases the input workbook".into(),
+            ));
+        }
+        write_atomic_no_follow(&dst.raw_path, &bytes)?;
+        Ok((shown(&dst.raw_path), outcome))
+    }
+}
+
+fn changed() -> OpsError {
+    OpsError::Conflict("workbook changed on disk, reload or save to another path".into())
+}
+
+fn matches_source(path: &Path, source: &[u8]) -> Result<bool> {
+    let mut file = File::open(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            changed()
+        } else {
+            e.into()
+        }
+    })?;
+    let mut buf = [0u8; 16384];
+    for chunk in source.chunks(buf.len()) {
+        let data = &mut buf[..chunk.len()];
+        if let Err(e) = file.read_exact(data) {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                return Ok(false);
+            }
+            return Err(e.into());
+        }
+        if data != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buf)? == 0)
+}
+
+#[derive(Debug)]
+pub struct WriteTarget {
+    pub raw_path: PathBuf,
+    pub canonical: PathBuf,
+    scope: PathScope,
+}
+
+impl WriteTarget {
+    pub fn write_lock(&self) -> Arc<Mutex<()>> {
+        let mut map = self.scope.locks.0.lock().unwrap();
+        map.retain(|_, lock| lock.strong_count() > 0);
+        let entry = map.entry(self.canonical.clone()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::default();
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    }
+
+    fn recheck(&self) -> Result<()> {
+        if self.scope.write_target(&self.raw_path)?.canonical != self.canonical {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct NewResult {
+    pub output: String,
+}
+
+pub fn new_workbook(dst: &WriteTarget) -> Result<NewResult> {
+    let lock = dst.write_lock();
+    let _guard = lock
+        .try_lock()
+        .map_err(|_| OpsError::Conflict("another write is in progress".into()))?;
+    let wb = XlsxWorkbook::create_blank()?;
+    dst.recheck()?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst.raw_path)?;
+    if let Err(e) = file
+        .write_all(wb.source_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        use same_file::Handle;
+        if let (Ok(created), Ok(current)) =
+            (Handle::from_file(file), Handle::from_path(&dst.raw_path))
+        {
+            if created == current {
+                let _ = fs::remove_file(&dst.raw_path);
+            }
+        }
+        return Err(e.into());
+    }
+    Ok(NewResult {
+        output: shown(&dst.raw_path),
+    })
 }

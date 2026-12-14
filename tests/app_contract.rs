@@ -213,13 +213,37 @@ fn path_scope_keeps_paths_inside_root() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_four_tools_and_read_only_hides_set() {
+async fn mcp_preserves_legacy_contract_and_hides_all_three_writes() {
     let handler = XlsxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
-        names,
+        &names[..4],
         ["xlsx_info", "xlsx_list_sheets", "xlsx_get", "xlsx_set"]
     );
+    assert_eq!(&names[4..], ["xlsx_new", "xlsx_edit"]);
+    let path = json!({"type":"string","description":"Path to a .xlsx or .xlsm workbook"});
+    let address = json!({"type":"string","description":"Cell or range: \"/예산/A1:C11\", \"예산!B2\", \"'My Sheet'!A1\", or \"B11\" (first sheet)"});
+    let schema = |properties: Value, required: Value| {
+        json!({
+            "type":"object","properties":properties,"required":required,"additionalProperties":false
+        })
+    };
+    let path_only = schema(json!({"path":path}), json!(["path"]));
+    let legacy = [
+        path_only.clone(),
+        path_only,
+        schema(
+            json!({"path":path,"address":address,"mode":{"type":"string","enum":["values","formulas"],"default":"values"}}),
+            json!(["path", "address"]),
+        ),
+        schema(
+            json!({"path":path,"address":address,"value":{"type":["string","number","boolean"]},"output_path":{"type":"string","description":"Save the edited workbook here instead of overwriting path"}}),
+            json!(["path", "address", "value"]),
+        ),
+    ];
+    for (tool, expected) in handler.tools().iter().zip(legacy) {
+        assert_eq!(tool.input_schema, expected);
+    }
     for tool in handler.tools() {
         validate_schema_additional_properties(&tool.input_schema).unwrap();
     }
@@ -231,7 +255,7 @@ async fn mcp_exposes_four_tools_and_read_only_hides_set() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 4);
+    assert_eq!(tool_names(&rw), names);
 
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
@@ -253,6 +277,18 @@ async fn mcp_exposes_four_tools_and_read_only_hides_set() {
     )
     .await;
     assert!(tool_failed(&blocked), "{blocked}");
+    let new_path = book.with_file_name("blank.xlsx");
+    for (tool, args) in [
+        ("xlsx_new", json!({"output_path":new_path})),
+        ("xlsx_edit", json!({"path":book,"edits":[number("B2",1)]})),
+    ] {
+        let reply = mcp_call(&handler, true, tool, args).await;
+        assert!(
+            tool_failed(&reply) && reply.to_string().contains("read-only"),
+            "{reply}"
+        );
+    }
+    assert!(!new_path.exists());
     assert_eq!(fs::read(&book).unwrap(), fs::read(FIXTURE).unwrap());
 }
 
@@ -363,7 +399,17 @@ async fn http_routes_enforce_auth_root_and_read_only() {
 
     let (writable, token) = hardened(root.path(), false);
     let (_, body) = send(&writable, request("POST", "/mcp", Some(&token), Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 4);
+    assert_eq!(
+        tool_names(&body),
+        [
+            "xlsx_info",
+            "xlsx_list_sheets",
+            "xlsx_get",
+            "xlsx_set",
+            "xlsx_new",
+            "xlsx_edit"
+        ]
+    );
 
     let (status, _) = send(&writable, request("GET", "/api/query", Some(&token), None)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -564,4 +610,357 @@ fn tui_edits_cell_with_live_recalc_and_switches_sheets() {
     // Korean 2-beolsik: ㅂ is the q key.
     app.handle_key(key(KeyCode::Char('ㅂ')));
     assert!(app.quit);
+}
+
+fn number(address: &str, value: i32) -> Value {
+    json!({"op":"set","address":address,"value":{"type":"Number","value":value}})
+}
+
+fn batch() -> Value {
+    json!([number("A1",1200), {"op":"set","address":"A2","value":{"type":"Formula","value":"=A1*2"}}])
+}
+
+#[test]
+fn cli_creates_lists_edits_and_prints_sparse_grids() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.xlsx");
+    let file = path.to_str().unwrap();
+    let new = ["new", file, "--no-open", "--json"];
+    assert_eq!(stdout_json(&xlsx(&new))["output"], file);
+    let conflict = xlsx(&new);
+    assert_eq!(conflict.status.code(), Some(1));
+    assert_eq!(stdout_json(&conflict)["ok"], false);
+    let sheets = stdout_json(&xlsx(&["list-sheets", file, "--json"]));
+    assert_eq!(sheets["sheets"], json!(["Sheet1"]));
+    assert_eq!(
+        String::from_utf8(xlsx(&["list-sheets", FIXTURE]).stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["예산", "요약"]
+    );
+    let edit = stdout_json(&xlsx(&["edit", file, &batch().to_string(), "--json"]));
+    assert_eq!(edit["output"], file, "{edit}");
+    let cells = stdout_json(&xlsx(&["get", file, "A1:A2", "--formulas", "--json"]));
+    assert_eq!(cells["cells"][1]["value"]["value"], 2400.0, "{cells}");
+    assert!(cells["cells"][1]["formula"]
+        .as_str()
+        .unwrap()
+        .contains("A1*2"));
+    let copy = dir.path().join("copy.xlsx");
+    let copy = copy.to_str().unwrap();
+    let mut child = Process::new(env!("CARGO_BIN_EXE_xlsx"))
+        .args(["edit", file, "-", "-o", copy, "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let items = json!([{"op":"clear","address":"A2:B2","kind":"contents"},number("XFD65",9)]);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(items.to_string().as_bytes())
+        .unwrap();
+    let saved = stdout_json(&child.wait_with_output().unwrap());
+    assert_eq!(saved["output"], copy, "{saved}");
+    let range = "A1:XFD65";
+    let text = xlsx(&["get", copy, range]);
+    assert_eq!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["A1\t1200", "XFD65\t9"]
+    );
+    let sparse = stdout_json(&xlsx(&["get", copy, range, "--json"]));
+    assert_eq!(sparse["cells"][1]["address"], "XFD65");
+    let original = stdout_json(&xlsx(&["get", file, "A2", "--json"]));
+    assert_eq!(original["cells"][0]["value"]["value"], 2400.0);
+    assert!(xlsx(&["set", file, "A1", "=1"]).status.success());
+    let text = stdout_json(&xlsx(&["get", file, "A1", "--formulas", "--json"]));
+    assert_eq!(
+        text["cells"][0]["value"],
+        json!({"type":"Text","value":"=1"})
+    );
+}
+
+#[tokio::test]
+async fn http_validates_the_entire_batch_before_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, token) = hardened(dir.path(), false);
+    let t = Some(token.as_str());
+    let new = json!({"output_path":"demo.xlsx"});
+    let edit = json!({"path":"demo.xlsx","edits":batch()});
+    let (ro, ro_token) = hardened(dir.path(), true);
+    for (uri, body) in [("/api/new", &new), ("/api/edit", &edit)] {
+        assert_eq!(
+            send(
+                &ro,
+                request("POST", uri, Some(&ro_token), Some(body.clone()))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for (uri, expected) in [
+        ("/api/list-sheets?path=demo.xlsx", StatusCode::NOT_FOUND),
+        ("/api/get?path=demo.xlsx", StatusCode::BAD_REQUEST),
+        (
+            "/api/get?path=demo.xlsx&address=A1&mode=raw",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, body) = send(&app, request("GET", uri, t, None)).await;
+        assert_eq!(status, expected);
+        assert_eq!(body["ok"], false, "{body}");
+    }
+    for expected in [StatusCode::OK, StatusCode::CONFLICT] {
+        let (status, body) = send(&app, request("POST", "/api/new", t, Some(new.clone()))).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let (status, body) = send(
+        &app,
+        request("GET", "/api/list-sheets?path=demo.xlsx", t, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"sheets":["Sheet1"]}));
+    let original = fs::read(dir.path().join("demo.xlsx")).unwrap();
+    let (status, body) = send(
+        &app,
+        request("GET", "/api/get?path=demo.xlsx&address=XFE1", t, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "bad_request");
+    let bad = json!({"path":"demo.xlsx","edits":[number("A1",2),number("XFE1",3)]});
+    let (status, body) = send(&app, request("POST", "/api/edit", t, Some(bad))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.to_string().contains("edit 2") && body.to_string().contains("XFE1"),
+        "{body}"
+    );
+    let mut malformed = request("POST", "/api/edit", t, Some(json!({})));
+    *malformed.body_mut() = Body::from("{");
+    assert_eq!(send(&app, malformed).await.0, StatusCode::BAD_REQUEST);
+    for invalid in [
+        json!({"op":"set","address":"A1","value":{"type":"Number","value":true}}),
+        json!({"op":"set","address":"A1","value":{"type":"Text","value":"x","extra":1}}),
+        json!({"op":"set","address":"A1:B2","value":{"type":"Empty"}}),
+        json!({"op":"clear","address":"A1","kind":"invalid"}),
+        json!({"op":"clear","address":"A1","kind":"all","extra":1}),
+        number("missing!A1", 9),
+    ] {
+        let bad = json!({"path":"demo.xlsx","edits":[invalid]});
+        let (status, body) = send(&app, request("POST", "/api/edit", t, Some(bad))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+    assert_eq!(fs::read(dir.path().join("demo.xlsx")).unwrap(), original);
+    let (status, body) = send(&app, request("POST", "/api/edit", t, Some(edit))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = send(
+        &app,
+        request("GET", "/api/get?path=demo.xlsx&address=A2", t, None),
+    )
+    .await;
+    assert_eq!(body["cells"][0]["value"]["value"], 2400.0);
+}
+
+#[tokio::test]
+async fn mcp_creates_and_edits_a_copy_and_rejects_unknown_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = XlsxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let create = json!({"output_path":"demo.xlsx"});
+    let edit = json!({"path":"demo.xlsx","edits":batch(),"output_path":"edited.xlsx","strip_signatures":false,"force_unprotect":false});
+    for (tool, mut args) in [("xlsx_new", create), ("xlsx_edit", edit)] {
+        args["extra"] = json!(1);
+        assert!(tool_failed(
+            &mcp_call(&handler, false, tool, args.clone()).await
+        ));
+        args.as_object_mut().unwrap().remove("extra");
+        let reply = mcp_call(&handler, false, tool, args).await;
+        assert!(!tool_failed(&reply), "{reply}");
+    }
+    let get = mcp_call(
+        &handler,
+        false,
+        "xlsx_get",
+        json!({"path":"edited.xlsx","address":"A2"}),
+    )
+    .await;
+    assert_eq!(
+        get["result"]["structuredContent"]["cells"][0]["value"]["value"],
+        2400.0
+    );
+}
+
+#[tokio::test]
+async fn s1_refuses_linked_or_out_of_scope_write_targets() {
+    let (root, book) = workbook();
+    let (app, token) = hardened(root.path(), false);
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("outside.xlsx");
+    let t = Some(token.as_str());
+    fs::hard_link(&book, root.path().join("alias.xlsx")).unwrap();
+    fs::create_dir(root.path().join("sub")).unwrap();
+    let mut targets = vec![
+        "../outside.xlsx",
+        "sub",
+        "missing/out.xlsx",
+        secret.to_str().unwrap(),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&book, root.path().join("link.xlsx")).unwrap();
+        symlink("absent.xlsx", root.path().join("dangling.xlsx")).unwrap();
+        symlink("sub", root.path().join("linked_dir")).unwrap();
+        targets.extend(["link.xlsx", "dangling.xlsx"]);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_file;
+        // Junctions exercise both live and dangling reparse points without Developer Mode.
+        for (alias, destination) in [("linked_dir", "sub"), ("dangling", "missing")] {
+            let result = Process::new("cmd.exe")
+                .current_dir(root.path())
+                .args(["/D", "/C", "mklink", "/J", alias, destination])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+        targets.push("dangling");
+        match symlink_file(&book, root.path().join("link.xlsx")) {
+            Ok(()) => {
+                symlink_file("absent.xlsx", root.path().join("dangling.xlsx")).unwrap();
+                targets.extend(["link.xlsx", "dangling.xlsx"]);
+            }
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("File symlink creation unavailable ({e}), testing junctions")
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    targets.push("linked_dir/child.xlsx");
+    for path in targets {
+        for (route, body) in [
+            ("/api/new", json!({"output_path":path})),
+            (
+                "/api/set",
+                json!({"path":"budget.xlsx","output_path":path,"address":"A1","value":4}),
+            ),
+            ("/api/edit", json!({"path":path,"edits":[number("A1",7)]})),
+        ] {
+            let (status, body) = send(&app, request("POST", route, t, Some(body))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} {route} {body}");
+            assert!(!body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(secret.to_str().unwrap()));
+        }
+    }
+    let alias = json!({"path":"budget.xlsx","output_path":"alias.xlsx","edits":[number("B2",3)]});
+    assert_eq!(
+        send(&app, request("POST", "/api/edit", t, Some(alias)))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fs::read(&book).unwrap(), fs::read(FIXTURE).unwrap());
+    assert!(!secret.exists() && !root.path().join("sub/child.xlsx").exists());
+}
+
+// Wait until the request has opened the original and started processing a batch.
+// The lock is observed without acquiring it or delaying either request with sleeps.
+async fn start_batch(
+    app: &Router,
+    token: &str,
+    root: &Path,
+    via_mcp: bool,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let scope = PathScope::new(Some(root)).unwrap();
+    let lock = scope.resolve_write("budget.xlsx").unwrap().write_lock();
+    let edits: Vec<_> = (1..=1024).map(|i| number(&format!("C{i}"), i)).collect();
+    let body = json!({"path":"budget.xlsx","output_path":"budget.xlsx","edits":edits});
+    let req = if via_mcp {
+        request(
+            "POST",
+            "/mcp",
+            Some(token),
+            Some(json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xlsx_edit","arguments":body}
+            })),
+        )
+    } else {
+        request("POST", "/api/edit", Some(token), Some(body))
+    };
+    let app = app.clone();
+    let task = tokio::spawn(async move { send(&app, req).await });
+    while std::sync::Arc::strong_count(&lock) == 1 {
+        assert!(
+            !task.is_finished(),
+            "batch finished before acquiring the write lock"
+        );
+        tokio::task::yield_now().await;
+    }
+    task
+}
+
+#[tokio::test]
+async fn s2_external_changes_and_deletion_return_conflict() {
+    for change in ["overwrite", "same_stamp", "delete"] {
+        let (root, book) = workbook();
+        let (app, token) = hardened(root.path(), false);
+        let mut replacement = fs::read(&book).unwrap();
+        let modified = fs::metadata(&book).unwrap().modified().unwrap();
+        let task = start_batch(&app, &token, root.path(), false).await;
+        match change {
+            "delete" => fs::remove_file(&book).unwrap(),
+            "same_stamp" => {
+                replacement[0] ^= 1;
+                fs::write(&book, &replacement).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&book)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+                assert_eq!(fs::metadata(&book).unwrap().modified().unwrap(), modified);
+            }
+            _ => {
+                replacement = b"external content".to_vec();
+                fs::write(&book, &replacement).unwrap();
+            }
+        }
+        let (status, body) = task.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{change} {body}");
+        if change == "delete" {
+            assert!(!book.exists());
+        } else {
+            assert_eq!(fs::read(&book).unwrap(), replacement);
+        }
+    }
+}
+
+#[tokio::test]
+async fn s2_api_and_mcp_share_a_write_lock() {
+    let (root, _book) = workbook();
+    let (app, token) = hardened(root.path(), false);
+    let t = Some(token.as_str());
+    let mcp = start_batch(&app, &token, root.path(), true).await;
+    let edits = json!({"path":"budget.xlsx","edits":[number("C1",77)]});
+    let (status, body) = send(&app, request("POST", "/api/edit", t, Some(edits))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = mcp.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(!tool_failed(&body), "{body}");
+    let (_, body) = send(
+        &app,
+        request("GET", "/api/get?path=budget.xlsx&address=C1", t, None),
+    )
+    .await;
+    assert_eq!(body["cells"][0]["value"]["value"], 1.0, "{body}");
 }

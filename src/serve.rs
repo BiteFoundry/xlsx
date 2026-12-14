@@ -1,37 +1,43 @@
-//! Hardened loopback HTTP API (`/api/info`, `/api/get`, `/api/set`) plus Streamable HTTP `/mcp`.
+//! Hardened loopback HTTP API and Streamable HTTP MCP transport.
 
 use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
 use axum::{
-    extract::{Query, State},
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        Query, State,
+    },
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use bitefoundry_serve::{
     bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
 };
-use bitefoundry_xlsx::WorkbookInfo;
-use serde::Deserialize;
-use serde_json::Value;
+use bitefoundry_xlsx::EditOptions;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::{
     mcp::{XlsxMcp, SERVER_NAME},
-    ops::{self, GetResult, Mode, OutsideRoot, PathScope, SetResult},
+    ops::{self, BatchEditItem, Mode, OpsError, PathScope},
 };
 
 #[derive(Clone)]
 struct AppState {
-    scope: Arc<PathScope>,
+    scope: PathScope,
     read_only: bool,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PathQuery {
     path: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GetQuery {
     path: String,
     address: String,
@@ -40,6 +46,7 @@ struct GetQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SetBody {
     path: String,
     address: String,
@@ -47,12 +54,58 @@ struct SetBody {
     output_path: Option<String>,
 }
 
-fn forbidden(err: OutsideRoot) -> ApiError {
-    ApiError::forbidden(err.to_string())
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewBody {
+    output_path: String,
 }
 
-fn bad_request(err: anyhow::Error) -> ApiError {
-    ApiError::bad_request(format!("{err:#}"))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditBody {
+    path: String,
+    edits: Vec<BatchEditItem>,
+    output_path: Option<String>,
+    #[serde(default)]
+    strip_signatures: bool,
+    #[serde(default)]
+    force_unprotect: bool,
+}
+
+impl From<OpsError> for ApiError {
+    fn from(err: OpsError) -> Self {
+        match err {
+            OpsError::BadRequest(msg) => Self::bad_request(msg),
+            OpsError::Forbidden(msg) => Self::forbidden(msg),
+            OpsError::NotFound(msg) => Self::not_found(msg),
+            OpsError::Conflict(msg) => Self::conflict(msg),
+        }
+    }
+}
+
+type Reply = Result<Response, ApiError>;
+type RequestQuery<T> = Result<Query<T>, QueryRejection>;
+
+fn bad_query(error: QueryRejection) -> ApiError {
+    ApiError::bad_request(error.body_text())
+}
+
+async fn blocking<T: Serialize>(
+    op: impl FnOnce() -> Result<T, OpsError> + Send + 'static,
+) -> Reply {
+    tokio::task::spawn_blocking(move || Ok(Json(op()?).into_response()))
+        .await
+        .map_err(|_| ApiError::internal("workbook task failed"))?
+}
+
+impl AppState {
+    fn write<T>(&self, body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+        if self.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
+        }
+        body.map(|Json(b)| b)
+            .map_err(|e| ApiError::bad_request(e.body_text()))
+    }
 }
 
 /// Unhardened router; [`run`] serves it through `bind_and_serve` (Host, Origin and Bearer guards).
@@ -63,49 +116,76 @@ pub fn router(scope: PathScope, read_only: bool) -> Router {
     );
     Router::new()
         .route("/api/info", get(http_info))
+        .route("/api/list-sheets", get(http_list_sheets))
+        .route("/api/new", post(http_new))
+        .route("/api/edit", post(http_edit))
         .route("/api/get", get(http_get))
         .route("/api/set", post(http_set))
-        .with_state(AppState {
-            scope: Arc::new(scope),
-            read_only,
-        })
+        .with_state(AppState { scope, read_only })
         .merge(mcp)
 }
 
-async fn http_info(
-    State(state): State<AppState>,
-    Query(q): Query<PathQuery>,
-) -> Result<Json<WorkbookInfo>, ApiError> {
-    let path = state.scope.resolve(&q.path).map_err(forbidden)?;
-    Ok(Json(ops::info(&path).map_err(bad_request)?))
+async fn http_info(State(state): State<AppState>, query: RequestQuery<PathQuery>) -> Reply {
+    let Query(q) = query.map_err(bad_query)?;
+    blocking(move || ops::info(&state.scope.resolve(&q.path)?)).await
 }
 
-async fn http_get(
-    State(state): State<AppState>,
-    Query(q): Query<GetQuery>,
-) -> Result<Json<GetResult>, ApiError> {
-    let path = state.scope.resolve(&q.path).map_err(forbidden)?;
-    Ok(Json(
-        ops::get(&path, &q.address, q.mode).map_err(bad_request)?,
-    ))
+async fn http_list_sheets(State(state): State<AppState>, query: RequestQuery<PathQuery>) -> Reply {
+    let Query(q) = query.map_err(bad_query)?;
+    blocking(move || {
+        let sheets = ops::list_sheets(&state.scope.resolve(&q.path)?)?;
+        Ok(json!({"sheets":sheets}))
+    })
+    .await
+}
+
+async fn http_get(State(state): State<AppState>, query: RequestQuery<GetQuery>) -> Reply {
+    let Query(q) = query.map_err(bad_query)?;
+    blocking(move || ops::get(&state.scope.resolve(&q.path)?, &q.address, q.mode)).await
 }
 
 async fn http_set(
     State(state): State<AppState>,
-    Json(body): Json<SetBody>,
-) -> Result<Json<SetResult>, ApiError> {
-    if state.read_only {
-        return Err(ApiError::forbidden("server is running with --read-only"));
-    }
-    let path = state.scope.resolve(&body.path).map_err(forbidden)?;
-    let output = body
-        .output_path
-        .map(|raw| state.scope.resolve(&raw))
-        .transpose()
-        .map_err(forbidden)?;
-    let value = ops::edit_value(&body.value).map_err(bad_request)?;
-    let result = ops::set(&path, &body.address, value, output.as_deref()).map_err(bad_request)?;
-    Ok(Json(result))
+    body: Result<Json<SetBody>, JsonRejection>,
+) -> Reply {
+    let b = state.write(body)?;
+    blocking(move || {
+        state.scope.set(
+            Path::new(&b.path),
+            &b.address,
+            ops::edit_value(&b.value)?,
+            b.output_path.as_deref().map(Path::new),
+        )
+    })
+    .await
+}
+
+async fn http_new(
+    State(state): State<AppState>,
+    body: Result<Json<NewBody>, JsonRejection>,
+) -> Reply {
+    let b = state.write(body)?;
+    blocking(move || ops::new_workbook(&state.scope.resolve_write(&b.output_path)?)).await
+}
+
+async fn http_edit(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody>, JsonRejection>,
+) -> Reply {
+    let b = state.write(body)?;
+    blocking(move || {
+        ops::edit(
+            &state.scope,
+            Path::new(&b.path),
+            b.edits,
+            b.output_path.as_deref().map(Path::new),
+            EditOptions {
+                strip_signatures: b.strip_signatures,
+                force_unprotect: b.force_unprotect,
+            },
+        )
+    })
+    .await
 }
 
 pub async fn run(host: String, port: u16, read_only: bool, root: Option<&Path>) -> Result<()> {

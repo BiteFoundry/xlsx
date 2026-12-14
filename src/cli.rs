@@ -4,13 +4,13 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{bail, Result};
 use bitefoundry_runtime::sanitize_terminal_inline;
-use bitefoundry_xlsx::{CellChange, EditValue};
+use bitefoundry_xlsx::{CellChange, CellCoord, CellRange, EditOptions, EditValue};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use crate::{
     mcp,
-    ops::{self, Mode},
+    ops::{self, Mode, PathScope},
     serve, tui,
 };
 
@@ -36,6 +36,33 @@ pub enum Command {
     /// Show sheets, dimensions, formula counts, date1904 and signature status
     Info {
         file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List worksheet names in tab order
+    ListSheets {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a blank workbook without overwriting an existing file
+    New {
+        file: PathBuf,
+        #[arg(long, required = true)]
+        no_open: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a JSON array of set and clear operations (use - for stdin)
+    Edit {
+        file: PathBuf,
+        edits_json: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        strip_signatures: bool,
+        #[arg(long)]
+        force_unprotect: bool,
         #[arg(long)]
         json: bool,
     },
@@ -67,20 +94,20 @@ pub enum Command {
     },
     /// Run the MCP server on stdio
     Mcp {
-        /// Hide and refuse xlsx_set
+        /// Hide and refuse all writes
         #[arg(long)]
         read_only: bool,
         /// Only allow workbook paths inside this directory
         #[arg(long)]
         root: Option<PathBuf>,
     },
-    /// Run the HTTP API (/api/info, /api/get, /api/set, /mcp)
+    /// Run the HTTP API (/api/*, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 0)]
         port: u16,
-        /// Refuse /api/set and the xlsx_set tool
+        /// Refuse all HTTP and MCP writes
         #[arg(long)]
         read_only: bool,
         /// Only allow workbook paths inside this directory
@@ -96,6 +123,9 @@ impl Cli {
             self.command,
             Some(
                 Command::Info { json: true, .. }
+                    | Command::ListSheets { json: true, .. }
+                    | Command::New { json: true, .. }
+                    | Command::Edit { json: true, .. }
                     | Command::Get { json: true, .. }
                     | Command::Set { json: true, .. }
             )
@@ -107,6 +137,56 @@ pub async fn run(cli: Cli) -> Result<()> {
     match (cli.command, cli.file) {
         (Some(Command::Open { file }), _) | (None, Some(file)) => tui::run(&file),
         (None, None) => bail!("missing <FILE>; run `xlsx --help`"),
+        (Some(Command::ListSheets { file, json }), _) => {
+            let sheets = ops::list_sheets(&file)?;
+            if json {
+                return print_json(&serde_json::json!({"sheets":sheets}));
+            }
+            for sheet in sheets {
+                println!("{}", sanitize_terminal_inline(&sheet));
+            }
+            Ok(())
+        }
+        (Some(Command::New { file, json, .. }), _) => {
+            let result = ops::new_workbook(&PathScope::default().write_target(&file)?)?;
+            if json {
+                return print_json(&result);
+            }
+            println!("created {}", sanitize_terminal_inline(&result.output));
+            Ok(())
+        }
+        (
+            Some(Command::Edit {
+                file,
+                edits_json,
+                output,
+                strip_signatures,
+                force_unprotect,
+                json,
+            }),
+            _,
+        ) => {
+            let input = if edits_json == "-" {
+                bitefoundry_runtime::read_required_text_input(None, Some("-".as_ref()), "edits")?
+            } else {
+                edits_json
+            };
+            let result = ops::edit(
+                &PathScope::default(),
+                &file,
+                serde_json::from_str(&input)?,
+                output.as_deref(),
+                EditOptions {
+                    strip_signatures,
+                    force_unprotect,
+                },
+            )?;
+            if json {
+                return print_json(&result);
+            }
+            println!("saved {}", sanitize_terminal_inline(&result.output));
+            Ok(())
+        }
         (Some(Command::Info { file, json }), _) => {
             let info = ops::info(&file)?;
             if json {
@@ -227,16 +307,24 @@ fn print_grid(result: &ops::GetResult) {
         }
         return;
     }
+    let start = result.bounds.start;
+    let end = result.cells.iter().fold(start, |end, c| CellCoord {
+        row: end.row.max(c.coord.row),
+        col: end.col.max(c.coord.col),
+    });
+    if CellRange::new(start, end).cell_count() > 1_000_000 {
+        for cell in &result.cells {
+            println!("{}\t{}", cell.address, text(cell));
+        }
+        return;
+    }
     let cells: BTreeMap<(u32, u32), String> = result
         .cells
         .iter()
         .map(|c| ((c.coord.row, c.coord.col), text(c)))
         .collect();
-    let start = result.bounds.start;
-    let last_row = result.cells.iter().map(|c| c.coord.row).max();
-    let last_col = result.cells.iter().map(|c| c.coord.col).max();
-    for row in start.row..=last_row.unwrap_or(start.row) {
-        let line: Vec<&str> = (start.col..=last_col.unwrap_or(start.col))
+    for row in start.row..=end.row {
+        let line: Vec<&str> = (start.col..=end.col)
             .map(|col| cells.get(&(row, col)).map_or("", String::as_str))
             .collect();
         println!("{}", line.join("\t"));
