@@ -3,12 +3,18 @@
 use std::{collections::BTreeMap, io::IsTerminal, path::PathBuf};
 
 use anyhow::{bail, Result};
+use bitefoundry_mcp::DEFAULT_MAX_OUTPUT_CHARS;
 use bitefoundry_runtime::sanitize_terminal_inline;
-use bitefoundry_xlsx::{CellChange, CellCoord, CellRange, EditOptions, EditValue};
+use bitefoundry_xlsx::{CellChange, CellCoord, CellRange, EditValue};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use serde_json::{json, Value};
 
 use crate::{
+    api::{
+        self,
+        schemas::{Method, SPECS},
+    },
     mcp,
     ops::{self, Mode, PathScope},
     serve, tui,
@@ -93,7 +99,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Apply a JSON array of set and clear operations (use - for stdin)
+    /// Apply a JSON array of workbook edits (use - for stdin)
     Edit {
         file: PathBuf,
         edits_json: String,
@@ -103,6 +109,8 @@ pub enum Command {
         strip_signatures: bool,
         #[arg(long)]
         force_unprotect: bool,
+        #[arg(long)]
+        confirm: bool,
         #[arg(long)]
         json: bool,
     },
@@ -116,6 +124,8 @@ pub enum Command {
         /// Show formulas where present
         #[arg(long)]
         formulas: bool,
+        #[arg(long, default_value_t=DEFAULT_MAX_OUTPUT_CHARS)]
+        max_output_chars: usize,
         #[arg(long)]
         json: bool,
     },
@@ -132,6 +142,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    #[command(flatten)]
+    Api(ApiCommand),
     /// Run the MCP server on stdio
     Mcp {
         /// Hide and refuse all writes
@@ -140,6 +152,8 @@ pub enum Command {
         /// Only allow workbook paths inside this directory
         #[arg(long)]
         root: Option<PathBuf>,
+        #[arg(long, default_value_t=DEFAULT_MAX_OUTPUT_CHARS)]
+        max_output_chars: usize,
     },
     /// Run the HTTP API (/api/*, /mcp)
     Serve {
@@ -153,6 +167,8 @@ pub enum Command {
         /// Only allow workbook paths inside this directory
         #[arg(long)]
         root: Option<PathBuf>,
+        #[arg(long, default_value_t=DEFAULT_MAX_OUTPUT_CHARS)]
+        max_output_chars: usize,
     },
 }
 
@@ -162,7 +178,8 @@ impl Cli {
         matches!(
             self.command,
             Some(
-                Command::Info { json: true, .. }
+                Command::Api(ApiCommand { json: true, .. })
+                    | Command::Info { json: true, .. }
                     | Command::ListSheets { json: true, .. }
                     | Command::New { json: true, .. }
                     | Command::Edit { json: true, .. }
@@ -265,6 +282,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         LaunchPlan::Command => {}
     }
     match (cli.command, cli.file) {
+        (Some(Command::Api(command)), _) => command.run(&scope),
         (None | Some(Command::Open { .. } | Command::New { .. }), _) => unreachable!(),
         (Some(Command::ListSheets { file, json }), _) => {
             let sheets = ops::list_sheets(&file)?;
@@ -283,29 +301,29 @@ pub async fn run(cli: Cli) -> Result<()> {
                 output,
                 strip_signatures,
                 force_unprotect,
+                confirm,
                 json,
             }),
             _,
         ) => {
-            let input = if edits_json == "-" {
-                bitefoundry_runtime::read_required_text_input(None, Some("-".as_ref()), "edits")?
-            } else {
-                edits_json
-            };
-            let result = ops::edit(
-                &PathScope::default(),
-                &file,
-                serde_json::from_str(&input)?,
-                output.as_deref(),
-                EditOptions {
-                    strip_signatures,
-                    force_unprotect,
-                },
-            )?;
-            if json {
-                return print_json(&result);
+            let edits: Value = serde_json::from_str(&input(&edits_json)?)?;
+            let mut args = json!({"path":file,"edits":edits,"force_unprotect":force_unprotect,"strip_signatures":strip_signatures,"confirm":confirm});
+            if let Some(output) = output {
+                args["output_path"] = json!(output)
             }
-            println!("saved {}", sanitize_terminal_inline(&result.output));
+            let result = api::execute(&scope, "edit", &args, DEFAULT_MAX_OUTPUT_CHARS)?;
+            if json {
+                println!("{}", result.text)
+            } else {
+                println!(
+                    "saved {}",
+                    sanitize_terminal_inline(
+                        result.structured_content.unwrap()["output"]
+                            .as_str()
+                            .unwrap_or_default()
+                    )
+                )
+            }
             Ok(())
         }
         (Some(Command::Info { file, json }), _) => {
@@ -335,6 +353,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 file,
                 address,
                 formulas,
+                max_output_chars,
                 json,
                 ..
             }),
@@ -345,11 +364,17 @@ pub async fn run(cli: Cli) -> Result<()> {
             } else {
                 Mode::Values
             };
-            let result = ops::get(&file, &address, mode)?;
             if json {
-                return print_json(&result);
+                let out = api::execute(
+                    &scope,
+                    "get",
+                    &json!({"path":file,"address":address,"mode":mode}),
+                    max_output_chars,
+                )?;
+                println!("{}", out.text);
+            } else {
+                print_grid(&ops::get(&file, &address, mode)?);
             }
-            print_grid(&result);
             Ok(())
         }
         (
@@ -377,16 +402,24 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        (Some(Command::Mcp { read_only, root }), _) => mcp::run(read_only, root.as_deref()).await,
+        (
+            Some(Command::Mcp {
+                read_only,
+                root,
+                max_output_chars,
+            }),
+            _,
+        ) => mcp::run(read_only, root.as_deref(), max_output_chars).await,
         (
             Some(Command::Serve {
                 host,
                 port,
                 read_only,
                 root,
+                max_output_chars,
             }),
             _,
-        ) => serve::run(host, port, read_only, root.as_deref()).await,
+        ) => serve::run(host, port, read_only, root.as_deref(), max_output_chars).await,
     }
 }
 
@@ -449,5 +482,137 @@ fn print_grid(result: &ops::GetResult) {
             .map(|col| cells.get(&(row, col)).map_or("", String::as_str))
             .collect();
         println!("{}", line.join("\t"));
+    }
+}
+
+fn input(raw: &str) -> Result<String> {
+    use bitefoundry_runtime::cli::read_required_text_input;
+    if raw == "-" {
+        read_required_text_input(None, Some("-".as_ref()), "JSON")
+    } else {
+        read_required_text_input(Some(raw), None, "JSON")
+    }
+}
+
+#[derive(Debug)]
+pub struct ApiCommand {
+    name: String,
+    json: bool,
+    args: clap::ArgMatches,
+}
+
+fn extra_commands() -> impl Iterator<Item = &'static api::schemas::Spec> {
+    SPECS[4..].iter().filter(|s| !matches!(s.0, "new" | "edit"))
+}
+
+impl Subcommand for ApiCommand {
+    fn augment_subcommands(mut cmd: clap::Command) -> clap::Command {
+        use clap::{Arg, ArgAction};
+        for &(name, method, desc, fields) in extra_commands() {
+            let mut sub = clap::Command::new(name)
+                .about(desc)
+                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+                .arg(
+                    Arg::new("max-output-chars")
+                        .long("max-output-chars")
+                        .value_parser(clap::value_parser!(usize)),
+                );
+            if name == "search" {
+                sub = sub
+                    .arg(Arg::new("query").required(true))
+                    .arg(Arg::new("dir"));
+            } else if name == "index" {
+                sub = sub.arg(Arg::new("dir").required(true))
+            } else {
+                if name != "functions" {
+                    sub = sub.arg(Arg::new("path").required(true))
+                }
+                if fields.split_whitespace().any(|f| f == "address") {
+                    sub = sub.arg(Arg::new("address").required(true))
+                }
+                if method != Method::Get && name != "recalc" {
+                    sub = sub.arg(
+                        Arg::new("JSON")
+                            .required(true)
+                            .help("Inline JSON object or - for stdin"),
+                    );
+                }
+                if method == Method::Write && name != "print" {
+                    sub = sub.arg(
+                        Arg::new("output_path")
+                            .long("output")
+                            .short('o')
+                            .required(name == "export"),
+                    )
+                }
+            }
+            if method == Method::Get {
+                for k in fields
+                    .split_whitespace()
+                    .filter_map(|f| f.strip_suffix('?'))
+                    .filter(|k| *k != "dir")
+                {
+                    sub = sub.arg(Arg::new(k).long(k))
+                }
+            }
+            cmd = cmd.subcommand(sub)
+        }
+        cmd
+    }
+    fn augment_subcommands_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_subcommands(cmd)
+    }
+    fn has_subcommand(name: &str) -> bool {
+        extra_commands().any(|s| s.0 == name)
+    }
+}
+impl clap::FromArgMatches for ApiCommand {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let (name, args) = matches.subcommand().ok_or_else(|| {
+            clap::Error::raw(clap::error::ErrorKind::MissingSubcommand, "missing command")
+        })?;
+        Ok(Self {
+            name: name.into(),
+            args: args.clone(),
+            json: args.get_flag("json"),
+        })
+    }
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+impl ApiCommand {
+    fn run(self, scope: &PathScope) -> Result<()> {
+        let mut a = match self.args.try_get_one::<String>("JSON").ok().flatten() {
+            Some(raw) => serde_json::from_str(&input(raw)?)?,
+            None => json!({}),
+        };
+        let map = a
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("expected a JSON object"))?;
+        for k in self
+            .args
+            .ids()
+            .map(|id| id.as_str())
+            .filter(|k| !matches!(*k, "json" | "JSON" | "max-output-chars"))
+        {
+            let v = self.args.get_one::<String>(k).unwrap();
+            let value = if k == "offset" {
+                json!(v.parse::<usize>()?)
+            } else {
+                json!(v)
+            };
+            if map.insert(k.into(), value).is_some() {
+                bail!("duplicate {k}")
+            }
+        }
+        let max = self
+            .args
+            .get_one::<usize>("max-output-chars")
+            .copied()
+            .unwrap_or(DEFAULT_MAX_OUTPUT_CHARS);
+        println!("{}", api::execute(scope, &self.name, &a, max)?.text);
+        Ok(())
     }
 }
