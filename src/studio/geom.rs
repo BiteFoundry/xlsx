@@ -208,6 +208,13 @@ pub enum DrawerKind {
     Sheets,
     Find,
     Names,
+    Review,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    Normal,
+    PageBreak,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrawerState {
@@ -297,6 +304,16 @@ pub struct FormatPainterState {
 }
 
 pub enum ModalView {
+    CfRulesManager(super::rules_ui::CfRulesManager),
+    ValidationEditor(super::rules_ui::ValidationEditor),
+    ValidationDropdown(super::rules_ui::ValidationDropdown),
+    CommentEditor(super::review_drawer::CommentEditor),
+    HyperlinkEditor(super::review_drawer::HyperlinkEditor),
+    ChartInspector(super::charts_render::ChartInspector),
+    ProtectionDialog(super::rules_ui::ProtectionDialog),
+    PrintPreview(super::print_preview::PrintPreviewState),
+    ExportDialog(super::print_preview::ExportDialog),
+    CsvImportDialog(super::print_preview::CsvImportDialog),
     QuickPopover(super::popovers::QuickPopover, ActionId),
     Input(ActionId, String),
     FormatInspector(Box<FormatInspector>),
@@ -394,6 +411,11 @@ pub enum StudioHit {
     ConfirmNo,
     Grid,
     Cell(CellCoord),
+    ChartObject(usize),
+    ChartHandle { chart: usize, handle: u8 },
+    LinkCell(CellCoord),
+    CommentBadge(CellCoord),
+    PageBreakLine { is_row: bool, index: u32 },
     SelectAll,
     RowHeader(u32),
     ColumnHeader(u32),
@@ -602,6 +624,10 @@ impl GridGeom {
 
 pub struct StudioUiState {
     pub view: SheetViewState,
+    pub view_mode: ViewMode,
+    pub selected_chart: Option<String>,
+    /// Zero-based page index in the current preview.
+    pub page_preview_page: usize,
     pub mode: EditMode,
     pub draft: String,
     pub focus: FocusArea,
@@ -636,6 +662,9 @@ impl Default for StudioUiState {
     fn default() -> Self {
         Self {
             view: SheetViewState::default(),
+            view_mode: ViewMode::Normal,
+            selected_chart: None,
+            page_preview_page: 0,
             mode: EditMode::Ready,
             draft: String::new(),
             focus: FocusArea::Grid,
@@ -709,6 +738,9 @@ pub struct StudioFrameView<'a> {
     pub visible_sheets: &'a [SheetTabInfo],
     pub array_ranges: &'a [(CellCoord, CellRange, bool)],
     pub view: &'a SheetViewState,
+    pub view_mode: ViewMode,
+    pub selected_chart: Option<&'a str>,
+    pub page_preview_page: usize,
     pub mode: &'a EditMode,
     pub draft: &'a str,
     pub focus: FocusArea,
@@ -772,6 +804,9 @@ impl<'a> StudioFrameView<'a> {
             visible_sheets: &ui.visible_sheets,
             array_ranges: &ui.array_ranges,
             view: &ui.view,
+            view_mode: ui.view_mode,
+            selected_chart: ui.selected_chart.as_deref(),
+            page_preview_page: ui.page_preview_page,
             mode: &ui.mode,
             draft: &ui.draft,
             focus: ui.focus,

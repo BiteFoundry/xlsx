@@ -1,6 +1,7 @@
 //! Shared rendering contracts for the five independent studio regions.
 pub mod actions;
 pub mod autofill;
+pub mod charts_render;
 pub mod chrome;
 pub mod clipboard;
 pub mod filter_sort;
@@ -12,6 +13,9 @@ pub mod geom;
 pub mod grid_pixel;
 pub mod layout;
 pub mod popovers;
+pub mod print_preview;
+pub mod review_drawer;
+pub mod rules_ui;
 pub mod text_ui;
 
 pub const SLOT_TOP: usize = 0;

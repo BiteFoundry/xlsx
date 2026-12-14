@@ -1748,6 +1748,16 @@ impl StudioApp {
                         Up => h.scroll = h.scroll.saturating_sub(1),
                         _ => {}
                     },
+                    CfRulesManager(_)
+                    | ValidationEditor(_)
+                    | ValidationDropdown(_)
+                    | CommentEditor(_)
+                    | HyperlinkEditor(_)
+                    | ChartInspector(_)
+                    | ProtectionDialog(_)
+                    | PrintPreview(_)
+                    | ExportDialog(_)
+                    | CsvImportDialog(_) => {}
                     _ => unreachable!(),
                 }
                 false
@@ -1885,6 +1895,7 @@ impl StudioApp {
                 DrawerKind::Sheets => self.ui.visible_sheets.len(),
                 DrawerKind::Find => self.ui.find_state.matches.len(),
                 DrawerKind::Names => self.ui.names_state.names.len(),
+                DrawerKind::Review => 0,
             };
             d.selected = d
                 .selected

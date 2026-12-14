@@ -3,9 +3,14 @@ use super::*;
 use crate::studio::geom::{CellSelection, SheetViewState};
 use bitefoundry_xlsx::{
     calc::{CalcSession, CompletionContext},
+    charts::{ChartDisplay, SparklineAxes},
+    rules::EvaluatedCf,
     sort_filter::{infer_hidden_reasons, HiddenRowReasons},
-    AxisEdit, BatchReplay, CalcDiff, DefinedNameInfo, FindMatch, FindQuery, NormalFontSpec,
-    ReplacePlan, ResolvedStyle, SheetEdit, SheetGridData, SheetVisibility, WorkbookViewMeta,
+    AxisEdit, BatchReplay, CalcDiff, ChartInfo, ConditionalFormatRule, DataValidationRule,
+    DefinedNameInfo, FindMatch, FindQuery, HyperlinkInfo, LegacyComment, NormalFontSpec,
+    PageSetupInfo, PersonEntry, ReplacePlan, ResolvedStyle, SheetEdit, SheetGridData,
+    SheetProtection, SheetVisibility, SparklineGroupInfo, ThreadedComment, ValidationAlert,
+    ValidationResult, WorkbookProtection, WorkbookViewMeta,
 };
 use same_file::Handle;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -21,6 +26,14 @@ pub enum SessionError {
         reason: String,
     },
     NeedsOverwriteConfirm(String),
+    ValidationFailed {
+        index: usize,
+        sheet: String,
+        coord: String,
+        style: ValidationAlert,
+        title: Option<String>,
+        message: String,
+    },
     MergeDataLoss {
         sheet: String,
         range: String,
@@ -38,6 +51,14 @@ impl fmt::Display for SessionError {
                 write!(f, "{reason}. Recalculate on next open?")
             }
             Self::NeedsOverwriteConfirm(path) => write!(f, "Replace {path}?"),
+            Self::ValidationFailed {
+                sheet,
+                coord,
+                message,
+                ..
+            } => {
+                write!(f, "{sheet}!{coord}: {message}")
+            }
             Self::MergeDataLoss {
                 sheet,
                 range,
@@ -65,6 +86,24 @@ impl From<io::Error> for SessionError {
 }
 impl From<XlsxError> for SessionError {
     fn from(mut e: XlsxError) -> Self {
+        if let XlsxError::ValidationFailed {
+            index,
+            sheet,
+            coord,
+            style,
+            title,
+            message,
+        } = e
+        {
+            return Self::ValidationFailed {
+                index,
+                sheet,
+                coord,
+                style,
+                title,
+                message,
+            };
+        }
         if let XlsxError::MergeDataLoss {
             sheet,
             range,
@@ -256,6 +295,74 @@ impl WorkbookSession {
 
     pub fn active_grid(&self, sheet_id: u32) -> Option<&SheetGridData> {
         self.cached_sheets.get(&sheet_id)
+    }
+
+    /// Read-only engine access for operations. Renderers should use masked grids.
+    pub fn workbook(&self) -> &XlsxWorkbook {
+        &self.wb
+    }
+    pub fn conditional_formats(&self, sheet_id: u32) -> Result<Vec<ConditionalFormatRule>> {
+        Ok(self.wb.conditional_formats(sheet_id)?)
+    }
+    pub fn data_validations(&self, sheet_id: u32) -> Result<Vec<DataValidationRule>> {
+        Ok(self.wb.data_validations(sheet_id)?)
+    }
+    pub fn evaluate_conditional_formats(
+        &self,
+        sheet_id: u32,
+    ) -> Result<BTreeMap<CellCoord, EvaluatedCf>> {
+        Ok(self.wb.evaluate_conditional_formats(sheet_id)?)
+    }
+    pub fn resolve_list_options(
+        &self,
+        sheet_id: u32,
+        rule: &DataValidationRule,
+    ) -> Result<Vec<String>> {
+        Ok(self.wb.resolve_list_options(sheet_id, rule)?)
+    }
+    pub fn validate_cell_value(
+        &self,
+        sheet_id: u32,
+        coord: CellCoord,
+        val: &CellValue,
+        overrides: &[(u32, CellCoord, EditValue)],
+    ) -> Result<ValidationResult> {
+        Ok(self
+            .wb
+            .validate_cell_value(sheet_id, coord, val, overrides)?)
+    }
+    pub fn comments(&self, sheet_id: u32) -> Result<Vec<LegacyComment>> {
+        Ok(self.wb.comments(sheet_id)?)
+    }
+    pub fn threaded_comments(&self, sheet_id: u32) -> Result<Vec<ThreadedComment>> {
+        Ok(self.wb.threaded_comments(sheet_id)?)
+    }
+    pub fn persons(&self) -> Result<Vec<PersonEntry>> {
+        Ok(self.wb.persons()?)
+    }
+    pub fn hyperlinks(&self, sheet_id: u32) -> Result<Vec<HyperlinkInfo>> {
+        Ok(self.wb.hyperlinks(sheet_id)?)
+    }
+    pub fn charts(&self, sheet_id: u32) -> Result<Vec<ChartInfo>> {
+        Ok(self.wb.charts(sheet_id)?)
+    }
+    pub fn chart_display(&self, sheet_id: u32, id: &str) -> Result<ChartDisplay> {
+        Ok(self.wb.chart_display(sheet_id, id)?)
+    }
+    pub fn sparklines(&self, sheet_id: u32) -> Result<Vec<SparklineGroupInfo>> {
+        Ok(self.wb.sparklines(sheet_id)?)
+    }
+    pub fn sparkline_axes(&self, sheet_id: u32, id: &str) -> Result<SparklineAxes> {
+        Ok(self.wb.sparkline_axes(sheet_id, id)?)
+    }
+    pub fn page_setup(&self, sheet_id: u32) -> Result<PageSetupInfo> {
+        Ok(self.wb.page_setup(sheet_id)?)
+    }
+    pub fn sheet_protection(&self, sheet_id: u32) -> Result<SheetProtection> {
+        Ok(self.wb.sheet_protection(self.sheet_name(sheet_id)?)?)
+    }
+    pub fn workbook_protection(&self) -> WorkbookProtection {
+        self.wb.workbook_protection()
     }
     pub fn view_meta(&self) -> WorkbookViewMeta {
         self.wb.view_meta()
@@ -805,6 +912,14 @@ fn format_only(edit: &XlsxEdit) -> bool {
     matches!(
         edit,
         XlsxEdit::Format { .. }
+            | XlsxEdit::ConditionalFormat(_)
+            | XlsxEdit::Validation(_)
+            | XlsxEdit::Comment(_)
+            | XlsxEdit::Hyperlink(_)
+            | XlsxEdit::Chart(_)
+            | XlsxEdit::Sparkline(_)
+            | XlsxEdit::PageSetup(_)
+            | XlsxEdit::Protection(_)
             | XlsxEdit::Freeze(_)
             | XlsxEdit::Sheet(SheetEdit::SetTabColor { .. } | SheetEdit::SetVisibility { .. })
             | XlsxEdit::Rows(AxisEdit::Resize { .. } | AxisEdit::SetOutline { .. })
@@ -948,6 +1063,106 @@ mod tests {
         assert!(s.view_meta().sheets[0].merges.is_empty());
         assert!(s.redo()?);
         assert_eq!(s.view_meta().sheets[0].merges, [range]);
+        Ok(())
+    }
+
+    #[test]
+    fn comment_and_page_deltas_keep_pending_recalc_through_replay() -> Result<()> {
+        use bitefoundry_xlsx::{CommentEdit, PageEdit};
+        let mut s = WorkbookSession::blank()?;
+        s.apply_edits_deferred(
+            &[set(1, EditValue::Formula("1+1".into()))],
+            OPT,
+            s.position.clone(),
+        )?;
+        let note = LegacyComment {
+            coord: A1,
+            author: "Reviewer".into(),
+            text: "Recheck total".into(),
+            visible: false,
+        };
+        edit(
+            &mut s,
+            XlsxEdit::Comment(CommentEdit::SetNote {
+                sheet_id: 1,
+                note: note.clone(),
+            }),
+        )?;
+        assert!(s.deferred_recalc());
+        let original = s.page_setup(1)?;
+        let mut setup = original.clone();
+        setup.grid_lines = !original.grid_lines;
+        edit(
+            &mut s,
+            XlsxEdit::PageSetup(PageEdit::Set {
+                sheet_id: 1,
+                setup: Box::new(setup.clone()),
+            }),
+        )?;
+        assert!(s.deferred_recalc());
+        assert!(s
+            .undo_stack
+            .iter()
+            .rev()
+            .take(2)
+            .all(|e| matches!(e.replay, BatchReplay::PartDelta { .. })));
+        assert_eq!(s.page_setup(1)?.grid_lines, setup.grid_lines);
+        assert!(s.undo()? && s.deferred_recalc());
+        assert_eq!(s.page_setup(1)?, original);
+        assert_eq!(s.comments(1)?, std::slice::from_ref(&note));
+        assert!(s.undo()? && s.deferred_recalc());
+        assert!(s.comments(1)?.is_empty());
+        assert!(s.redo()? && s.deferred_recalc());
+        assert!(s.redo()? && s.deferred_recalc());
+        assert_eq!(s.comments(1)?, [note]);
+        assert_eq!(s.page_setup(1)?.grid_lines, setup.grid_lines);
+        Ok(())
+    }
+
+    #[test]
+    fn validation_failure_preserves_details_and_rolls_back_the_batch() -> Result<()> {
+        use bitefoundry_xlsx::{ValidationEdit, ValidationKind, ValidationOp};
+        let mut s = WorkbookSession::blank()?;
+        let rule = DataValidationRule {
+            id: String::new(),
+            ranges: vec![CellRange::single(A1)],
+            kind: ValidationKind::Whole,
+            operator: Some(ValidationOp::GreaterThan),
+            formula1: Some("0".into()),
+            formula2: None,
+            allow_blank: false,
+            show_dropdown: true,
+            show_input_message: false,
+            prompt_title: None,
+            prompt: None,
+            show_error_message: true,
+            error_style: ValidationAlert::Stop,
+            error_title: Some("Count".into()),
+            error: Some("Enter a positive count".into()),
+        };
+        edit(
+            &mut s,
+            XlsxEdit::Validation(ValidationEdit::Upsert { sheet_id: 1, rule }),
+        )?;
+        let before = s.workbook().serialize_working_copy(OPT)?;
+        let state = s.current_state_id;
+        let batch = [
+            set(2, EditValue::Number(5.)),
+            set(1, EditValue::Number(-1.)),
+        ];
+        let err = s.apply_edits(&batch, OPT, s.position.clone()).unwrap_err();
+        assert!(
+            matches!(&err, SessionError::ValidationFailed {
+            index: 2, sheet, coord, style: ValidationAlert::Stop, title: Some(title), message
+        } if sheet == "Sheet1" && coord == "A1" && title == "Count" && message == "Enter a positive count"),
+            "{err:?}"
+        );
+        assert_eq!(s.current_state_id, state);
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(s.active_grid(1).unwrap().cells.is_empty());
+        assert_eq!(s.workbook().serialize_working_copy(OPT)?, before);
+        assert!(s.undo()? && s.data_validations(1)?.is_empty());
+        assert!(s.redo()? && s.data_validations(1)?.len() == 1);
         Ok(())
     }
 

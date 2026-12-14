@@ -66,6 +66,7 @@ impl StudioFrameView<'_> {
             }
             DrawerKind::Files => self.file_entries.get(i)?.to_string_lossy().into(),
             DrawerKind::Sheets => self.visible_sheets.get(i)?.name.clone(),
+            DrawerKind::Review => return None,
         })
     }
 }
@@ -891,6 +892,16 @@ pub fn render_modal(
                         .collect();
                     (format!("Error checking · {}", e.message), rows, e.selected)
                 }
+                CfRulesManager(_)
+                | ValidationEditor(_)
+                | ValidationDropdown(_)
+                | CommentEditor(_)
+                | HyperlinkEditor(_)
+                | ChartInspector(_)
+                | ProtectionDialog(_)
+                | PrintPreview(_)
+                | ExportDialog(_)
+                | CsvImportDialog(_) => return None,
                 _ => unreachable!(),
             };
             fill_surface(buf, area, fs.sidebar);
