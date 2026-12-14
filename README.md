@@ -1,9 +1,6 @@
 # `@bitefoundry/xlsx`
 
-**ISO/IEC 29500 (`.xlsx` / `.xlsm`) terminal spreadsheet workspace** — read workbooks, edit one cell
-losslessly, and see every dependent formula recalculate. One engine
-([`bitefoundry-xlsx`](https://github.com/BiteFoundry/bitefoundry-ooxml)) behind four interfaces:
-CLI, TUI, HTTP API and MCP.
+**ISO/IEC 29500 (`.xlsx` / `.xlsm`) terminal spreadsheet workspace** — open a blank workbook on zero-arg launch or edit existing workbooks losslessly in a 5-region HiDPI pixel studio (with lossless `F6` `--text-ui` parity), live IronCalc recalculation, CLI, HTTP API, and MCP. One engine ([`bitefoundry-xlsx`](https://github.com/BiteFoundry/bitefoundry-ooxml)) behind four interfaces.
 
 ## Install
 
@@ -17,10 +14,14 @@ The npm package ships a prebuilt binary for Windows, macOS and Linux (x64 / arm6
 
 | Command | What it does |
 | :--- | :--- |
-| `xlsx <file>` / `xlsx open <file>` | Interactive grid |
+| `xlsx [--protocol auto\|kitty\|sixel\|iterm2\|halfblock] [--text-ui] [--ko]` | Launch a blank `Untitled` workbook in the interactive studio |
+| `xlsx <file>` / `xlsx open [file]` | Open a workbook (or blank + Files drawer when omitted) |
+| `xlsx new [file] [--no-open] [--json]` | Create a blank workbook without overwriting existing files |
 | `xlsx info <file> [--json]` | Sheets, dimensions, formula counts, date1904 and signature status |
+| `xlsx list-sheets <file> [--json]` | List worksheet names in tab order |
 | `xlsx get <file> <address> [--values\|--formulas] [--json]` | Read one cell or a range |
-| `xlsx set <file> <address> <value> [-o <output>] [--json]` | Edit one existing cell, recalculate, save atomically |
+| `xlsx set <file> <address> <value> [-o <output>] [--json]` | Edit one cell, recalculate, save atomically |
+| `xlsx edit <file> <json\|-> [-o <output>] [--strip-signatures] [--force-unprotect] [--json]` | Apply a validated batch of set/clear operations |
 | `xlsx mcp [--read-only] [--root <dir>]` | MCP server on stdio |
 | `xlsx serve [--host 127.0.0.1] [--port 0] [--read-only] [--root <dir>]` | HTTP API + `/mcp` |
 
@@ -40,21 +41,22 @@ $ xlsx set budget.xlsx 예산!B2 1500 -o out.xlsx
 Every failure exits `1`. With `--json`, errors are printed to stdout as
 `{"ok": false, "error": {"code": ..., "message": ...}}`.
 
-## TUI
+## Studio TUI
 
-Formula bar on top, grid in the middle, sheet tabs and key hints at the bottom.
+Five-region HiDPI pixel studio (Title/Ribbon/Formula Bar, Left Rail & Files/Sheets Drawer, Virtualized Grid, Sheet Tabs, Status Bar) with automatic SSH/tmux passthrough and lossless `F6` text-mode switching.
 
 | Key | Action |
 | :--- | :--- |
-| Arrows / `h j k l`, `PgUp` `PgDn` `Home` `End` | Move |
-| `Enter` / `F2` | Edit the cell (`Enter` saves and recalculates, `Esc` cancels) |
-| `Tab` / `Shift+Tab` | Next / previous sheet |
-| `f` | Show formulas |
-| `?` | Help |
-| `q` / `Esc` | Quit |
+| Type directly / `F2` | Enter or edit the active cell (`Enter` down, `Tab` right, `Esc` cancel) |
+| `Ctrl+Z` / `Ctrl+Y` | 200-step undo / redo (or draft undo/redo while editing) |
+| `Ctrl+S` / `F12` / `F10` | Save / Save As / Reload from disk |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+Q` | New blank workbook / Open / Quit (with unsaved-change prompt) |
+| `Ctrl+G` / `Ctrl+PgDn` / `Ctrl+PgUp` | Go to cell or range (active sheet default) / Switch visible sheets |
+| `F9` / ``Ctrl+` `` | Force recalculate all formulas / Toggle formula view |
+| `F6` / `F8` | Toggle HiDPI pixel vs `--text-ui` / Toggle Korean 2-beolsik IME |
+| `F1` / `Ctrl+Shift+P` | KeyTips leader (`F1 W ?` for help) / Command Palette |
 
-Mouse: click a cell or sheet tab, scroll with the wheel, drag a column divider to resize.
-Hotkeys also work while the Korean 2-beolsik input mode is on.
+Mouse: click/drag/Ctrl+click/Shift+click cells & headers, resize rows/columns/drawer, drag scrollbars & zoom slider, right-click for context menu.
 
 ## MCP
 
@@ -71,10 +73,11 @@ Hotkeys also work while the Korean 2-beolsik input mode is on.
 | `xlsx_info` | `path` |
 | `xlsx_list_sheets` | `path` |
 | `xlsx_get` | `path`, `address`, `mode` (`"values"` \| `"formulas"`) |
-| `xlsx_set` | `path`, `address`, `value`, `output_path` (optional) — not offered with `--read-only` |
+| `xlsx_set` | `path`, `address`, `value`, `output_path` (optional) — hidden with `--read-only` |
+| `xlsx_new` | `output_path` — hidden with `--read-only` |
+| `xlsx_edit` | `path`, `edits`, `output_path`?, `strip_signatures`?, `force_unprotect`? — hidden with `--read-only` |
 
-With `--root`, every `path` / `output_path` is resolved inside that directory; paths that escape it
-are refused.
+With `--root`, every `path` / `output_path` is resolved inside that directory; symlinks, reparse points, and paths that escape it are refused.
 
 ## HTTP API
 
@@ -84,8 +87,11 @@ are refused.
 | Route | Input |
 | :--- | :--- |
 | `GET /api/info` | `?path=` |
+| `GET /api/list-sheets` | `?path=` |
 | `GET /api/get` | `?path=&address=&mode=values\|formulas` |
+| `POST /api/new` | JSON `{ "output_path" }` — `403` with `--read-only`, `409` if exists |
 | `POST /api/set` | JSON `{ "path", "address", "value", "output_path"? }` — `403` with `--read-only` |
+| `POST /api/edit` | JSON `{ "path", "edits", "output_path"?, "strip_signatures"?, "force_unprotect"? }` — `403` with `--read-only` |
 | `POST /mcp` | Streamable HTTP MCP, same tools as `xlsx mcp` |
 
 ## License
