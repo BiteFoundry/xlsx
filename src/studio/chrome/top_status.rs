@@ -41,11 +41,13 @@ impl Chrome<'_, '_> {
         let tabs =
             TABS.map(|(id, label, key)| (id, label, key, self.width(label, Primary) + 2 + extra));
         let total = tabs.iter().map(|t| t.3).sum::<u16>();
-        let fold = row.width < total + 14;
+        let compact = tips && row.width < total + 14;
+        let fold = !compact && row.width < total + 14;
         if fold {
             self.overflow(&mut row);
         }
         for (id, label, key, width) in tabs.into_iter().rev() {
+            let width = if compact { 3 } else { width };
             let active = id == view.ribbon_tab;
             if row.width < width || (fold && !active && id != RibbonTabId::Home) {
                 continue;
@@ -58,6 +60,9 @@ impl Chrome<'_, '_> {
             }
             if tips {
                 self.tip(&mut r, key);
+            }
+            if compact {
+                continue;
             }
             self.label(r, label, if active { p.accent } else { p.ink_soft });
         }

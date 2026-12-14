@@ -12,16 +12,22 @@ pub enum RibbonTabId {
     File,
     #[default]
     Home,
+    Insert,
+    PageLayout,
     Formulas,
     Data,
+    Review,
     View,
 }
 
-pub const TABS: [(RibbonTabId, &str, char); 5] = [
+pub const TABS: [(RibbonTabId, &str, char); 8] = [
     (RibbonTabId::File, "File", 'F'),
     (RibbonTabId::Home, "Home", 'H'),
+    (RibbonTabId::Insert, "Insert", 'N'),
+    (RibbonTabId::PageLayout, "Page Layout", 'P'),
     (RibbonTabId::Formulas, "Formulas", 'M'),
     (RibbonTabId::Data, "Data", 'A'),
+    (RibbonTabId::Review, "Review", 'R'),
     (RibbonTabId::View, "View", 'W'),
 ];
 
@@ -30,7 +36,7 @@ macro_rules! actions {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum ActionId { $($id,)+ }
 
-        pub static WAVE3_ACTIONS: &[ActionDescriptor<ActionId, ActionScope>] = &[
+        pub static WAVE4_ACTIONS: &[ActionDescriptor<ActionId, ActionScope>] = &[
             $(ActionDescriptor {
                 id: ActionId::$id, group: $group, leader: Some($leader), chord: Some($chord),
                 keys: &[$key $(, $alias)*], label: $label, scopes: &[], priority: 0, hint_label: None,
@@ -45,6 +51,12 @@ actions! {
     FileSave, "File", 'F', 'S', "Ctrl+S", "Save";
     FileSaveAs, "File", 'F', 'A', "F12", "Save As";
     FileReload, "File", 'F', 'R', "F10", "Reload";
+    PrintPreview, "File", 'F', 'P', "Ctrl+P", "Print preview";
+    Export, "File", 'F', 'E', "F1 F E", "Export";
+    ImportCsv, "File", 'F', 'I', "F1 F I", "Import CSV";
+    IndexFolder, "File", 'F', 'X', "F1 F X", "Index folder";
+    ClearRecent, "File", 'F', 'C', "F1 F C", "Clear recent";
+    ClearFolderIndex, "File", 'F', 'D', "F1 F D", "Clear folder index";
     FileQuit, "File", 'F', 'Q', "Ctrl+Q", "Quit";
     EditUndo, "Home", 'H', 'U', "Ctrl+Z", "Undo";
     EditRedo, "Home", 'H', 'R', "Ctrl+Y", "Redo";
@@ -56,17 +68,18 @@ actions! {
     Bold, "Home", 'H', 'B', "Ctrl+B", "Bold";
     Italic, "Home", 'H', 'I', "Ctrl+I", "Italic";
     Underline, "Home", 'H', 'L', "Ctrl+U", "Underline";
+    ConditionalFormatting, "Home", 'H', 'K', "F1 H K", "Conditional formatting";
     FontFamily, "Home", 'H', 'F', "F1 H F", "Font family";
     FontSize, "Home", 'H', 'S', "F1 H S", "Font size";
     FontColor, "Home", 'H', 'A', "F1 H A", "Text color";
     FillColor, "Home", 'H', 'H', "F1 H H", "Fill color";
     Borders, "Home", 'H', 'O', "F1 H O", "Borders";
-    AlignLeft, "Home", 'H', '1', "F1 H 1", "Align left";
+    AlignLeft, "Home", 'H', '4', "F1 H 4", "Align left";
     AlignCenter, "Home", 'H', '2', "F1 H 2", "Center";
     AlignRight, "Home", 'H', '3', "F1 H 3", "Align right";
     WrapText, "Home", 'H', 'W', "F1 H W", "Wrap text";
     NumberFormat, "Home", 'H', 'N', "F1 H N", "Number format";
-    FormatCells, "Home", 'H', '4', "Ctrl+1", "Format cells";
+    FormatCells, "Home", 'H', '1', "Ctrl+1", "Format cells";
     MergeCenter, "Home", 'H', 'M', "F1 H M", "Merge & center";
     Unmerge, "Home", 'H', '5', "F1 H 5", "Unmerge";
     InsertRow, "Home", 'H', '6', "F1 H 6", "Insert row";
@@ -83,6 +96,19 @@ actions! {
     EditClearContents, "Home", 'H', 'Z', "Delete", "Clear contents";
     EditStartFormula, "Home", 'H', 'E', "F2", "Edit formula";
     EditFocusNameBox, "Home", 'H', 'G', "Ctrl+G", "Go to";
+    InsertChart, "Insert", 'N', 'C', "Alt+F1", "Insert chart";
+    InsertSparkline, "Insert", 'N', 'S', "F1 N S", "Insert sparkline";
+    Hyperlink, "Insert", 'N', 'K', "Ctrl+K", "Hyperlink";
+    SetPrintArea, "Page Layout", 'P', 'A', "F1 P A", "Set print area";
+    ClearPrintArea, "Page Layout", 'P', 'C', "F1 P C", "Clear print area";
+    SetPrintTitles, "Page Layout", 'P', 'T', "F1 P T", "Set print titles";
+    InsertPageBreak, "Page Layout", 'P', 'B', "F1 P B", "Insert page break";
+    RemovePageBreak, "Page Layout", 'P', 'R', "F1 P R", "Remove page break";
+    InsertColumnBreak, "Page Layout", 'P', 'I', "F1 P I", "Insert column break";
+    RemoveColumnBreak, "Page Layout", 'P', 'D', "F1 P D", "Remove column break";
+    PrintGridlines, "Page Layout", 'P', 'G', "F1 P G", "Print gridlines";
+    PrintHeadings, "Page Layout", 'P', 'H', "F1 P H", "Print headings";
+    PageSetup, "Page Layout", 'P', 'O', "F1 P O", "Page orientation";
     FormulaRecalc, "Formulas", 'M', 'C', "F9", "Recalculate";
     FormulaToggleShow, "Formulas", 'M', 'V', "Ctrl+`" | "Ctrl+~", "Show formulas";
     NameManager, "Formulas", 'M', 'N', "Ctrl+F3", "Name manager";
@@ -90,12 +116,21 @@ actions! {
     TraceDependents, "Formulas", 'M', 'D', "F1 M D", "Trace dependents";
     RemoveArrows, "Formulas", 'M', 'R', "F1 M R", "Remove arrows";
     ErrorChecking, "Formulas", 'M', 'E', "F1 M E", "Error checking";
+    DataValidation, "Data", 'A', 'D', "F1 A D", "Data validation";
+    DataImportCsv, "Data", 'A', 'I', "F1 A I", "Import CSV";
     Sort, "Data", 'A', 'S', "F1 A S", "Sort";
     SortAsc, "Data", 'A', 'A', "F1 A A", "Sort A-Z";
     SortDesc, "Data", 'A', 'Z', "F1 A Z", "Sort Z-A";
     AutoFilter, "Data", 'A', 'F', "Ctrl+Shift+L", "AutoFilter";
-    ColumnFilter, "Data", 'A', 'D', "Alt+Down", "Column filter";
+    ColumnFilter, "Data", 'A', 'L', "Alt+Down", "Column filter";
     ClearFilters, "Data", 'A', 'C', "F1 A C", "Clear filters";
+    LegacyNote, "Review", 'R', 'N', "Shift+F2", "Note";
+    ThreadedComment, "Review", 'R', 'C', "Ctrl+Shift+F2", "Threaded comment";
+    ReviewDrawer, "Review", 'R', 'R', "F1 R R", "Review";
+    ProtectSheet, "Review", 'R', 'S', "F1 R S", "Protect sheet";
+    ProtectWorkbook, "Review", 'R', 'W', "F1 R W", "Protect workbook";
+    ViewNormal, "View", 'W', 'N', "F1 W N", "Normal view";
+    ViewPageBreak, "View", 'W', 'B', "F1 W B", "Page break view";
     FreezeTopRow, "View", 'W', '1', "F1 W 1", "Freeze top row";
     FreezeFirstColumn, "View", 'W', '2', "F1 W 2", "Freeze first column";
     FreezePanes, "View", 'W', '3', "F1 W 3", "Freeze panes";
@@ -113,17 +148,17 @@ actions! {
     ViewToggleMouseCapture, "View", 'W', 'C', "F1 W C", "Mouse capture";
     ViewCommandPalette, "View", 'W', 'P', "Ctrl+Shift+P", "Command palette";
     ViewHelp, "View", 'W', '?', "F1 W ?", "Help";
-    SheetAdd, "Sheets", 'W', 'N', "F1 W N", "Add sheet";
+    SheetAdd, "Sheets", 'W', 'G', "F1 W G", "Add sheet";
     SheetRename, "Sheets", 'W', 'E', "F1 W E", "Rename sheet";
     SheetDuplicate, "Sheets", 'W', 'D', "F1 W D", "Duplicate sheet";
     SheetDelete, "Sheets", 'W', 'X', "F1 W X", "Delete sheet";
     SheetHide, "Sheets", 'W', 'H', "F1 W H", "Hide sheet";
     SheetUnhide, "Sheets", 'W', 'U', "F1 W U", "Unhide sheet";
-    SheetTabColor, "Sheets", 'W', 'B', "F1 W B", "Tab color";
+    SheetTabColor, "Sheets", 'W', 'L', "F1 W L", "Tab color";
 }
 
 pub const ACTION_REGISTRY: ActionRegistry<ActionId, ActionScope> =
-    ActionRegistry::new(WAVE3_ACTIONS);
+    ActionRegistry::new(WAVE4_ACTIONS);
 
 pub const QUICK_ACCESS: [ActionId; 4] = [
     ActionId::FileSave,

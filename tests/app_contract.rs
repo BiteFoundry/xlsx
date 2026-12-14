@@ -1425,6 +1425,11 @@ fn studio_save_guards_overwrite_and_deferred_edits() {
         key(F(10)),
     ] {
         app.handle_key(k);
+        if k == ctrl(Char('o')) {
+            assert!(app.ui.modal.is_none() && app.ui.file_query.is_some());
+            app.handle_key(key(F(4)));
+            submit(&mut app, &book);
+        }
         assert!(matches!(app.ui.modal, Some(ModalView::Confirm(_))));
         app.handle_key(key(Esc));
         assert!(app.session.is_dirty() && !app.quit);
@@ -2218,12 +2223,328 @@ mod wave3 {
     }
 
     #[test]
+    fn wave4_modifier_exact_editor_and_drawer_priority() {
+        let mut a = app();
+        a.handle_key(KeyEvent::new(F(1), KeyModifiers::SHIFT));
+        assert!(a.ui.keytips.is_none() && a.ui.modal.is_none());
+        a.handle_key(KeyEvent::new(
+            Char('P'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(matches!(a.ui.modal, Some(ModalView::Palette(_))));
+        press(&mut a, Esc);
+        press(&mut a, F(2));
+        assert!(a.is_editing());
+        type_in(&mut a, "unchanged");
+        for mods in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+        ] {
+            a.handle_key(KeyEvent::new(F(2), mods));
+            assert!(a.ui.modal.is_none() && a.ui.draft == "unchanged");
+        }
+        press(&mut a, Esc);
+        a.execute(A::NameManager);
+        press(&mut a, F(2));
+        assert!(matches!(
+            a.ui.modal,
+            Some(ModalView::Input(A::NameManager, _))
+        ));
+        press(&mut a, Esc);
+        press(&mut a, Esc);
+        tip(&mut a, "H1");
+        assert!(matches!(a.ui.modal, Some(ModalView::FormatInspector(_))));
+        press(&mut a, Esc);
+        tip(&mut a, "WN");
+        assert_eq!(a.ui.view_mode, xlsx_cli::studio::geom::ViewMode::Normal);
+    }
+
+    #[test]
+    fn wave4_u9_validation_batch_and_filter_priority() {
+        let mut a = app();
+        go(&mut a, "A1:B3");
+        a.execute(A::AutoFilter);
+        tip(&mut a, "AD");
+        assert!(studio_screen(&mut a).contains("Validation List"));
+        enter(&mut a, "Red,Blue");
+        assert_eq!(
+            a.session.data_validations(1).unwrap().len(),
+            1,
+            "{:?}",
+            a.toasts.current()
+        );
+        let dropdown = KeyEvent::new(Down, KeyModifiers::ALT);
+        a.handle_key(dropdown);
+        assert!(matches!(a.ui.modal, Some(ModalView::AutoFilterPopover(_))));
+        press(&mut a, Esc);
+        go(&mut a, "B2");
+        a.handle_key(dropdown);
+        assert!(studio_screen(&mut a).contains("Validation list"));
+        press(&mut a, Down);
+        press(&mut a, Enter);
+        assert_eq!(cell(&a, 2, 2).display, "Blue");
+        enter(&mut a, "bad");
+        assert!(a.is_editing() && a.ui.draft == "bad");
+        assert_eq!(cell(&a, 2, 2).display, "Blue");
+        press(&mut a, Esc);
+        go(&mut a, "A2");
+        a.toasts.clear();
+        a.paste("Blue\tRed\nBlue\tbad");
+        assert!(a.toasts.current().unwrap().message.contains("B3"));
+        assert_eq!(a.session.active_grid(1).unwrap().cells.len(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("bad.csv");
+        fs::write(&csv, "Red,Blue\nRed,bad").unwrap();
+        a.execute(A::ImportCsv);
+        enter(&mut a, csv.to_str().unwrap());
+        press(&mut a, Enter);
+        assert_eq!(a.session.active_grid(1).unwrap().cells.len(), 1);
+        a.execute(A::DataValidation);
+        press(&mut a, Tab);
+        press(&mut a, Enter);
+        enter(&mut a, "bad");
+        assert!(matches!(a.ui.modal, Some(ModalView::Confirm(_))));
+        press(&mut a, Esc);
+        assert!(a.is_editing() && a.ui.draft == "bad");
+        press(&mut a, Esc);
+        for confirm in [Esc, Enter] {
+            a.paste("bad\tbad\nbad\tRed");
+            assert!(
+                matches!(a.ui.modal, Some(ModalView::Confirm(_))),
+                "{:?}",
+                a.toasts.current()
+            );
+            press(&mut a, confirm);
+            assert!(a.ui.modal.is_none());
+            assert_eq!(
+                a.session.active_grid(1).unwrap().cells.len(),
+                if confirm == Esc { 1 } else { 4 }
+            );
+        }
+        a.execute(A::EditUndo);
+        assert_eq!(cell(&a, 2, 2).display, "Blue");
+        a.execute(A::DataValidation);
+        press(&mut a, Tab);
+        press(&mut a, Enter);
+        a.toasts.clear();
+        enter(&mut a, "info");
+        assert!(a.ui.modal.is_none() && a.toasts.current().is_some());
+        assert_eq!(cell(&a, 2, 1).display, "info");
+    }
+
+    #[test]
+    fn wave4_u9_review_links_protection_and_rules() {
+        let mut a = app();
+        enter(&mut a, "-10");
+        enter(&mut a, "20");
+        go(&mut a, "A1:A2");
+        tip(&mut a, "HK");
+        for k in [Char('+'), Char('c'), Char(' '), Right] {
+            press(&mut a, k);
+        }
+        let Some(ModalView::CfRulesManager(d)) = &a.ui.modal else {
+            panic!("{:?}", a.toasts.current())
+        };
+        assert_eq!(d.rules.len(), 2);
+        assert!(d.rules[1].stop_if_true);
+        assert_eq!(d.rules[1].kind, bitefoundry_xlsx::CfRuleKind::DataBar);
+        press(&mut a, Esc);
+        go(&mut a, "B1");
+        a.handle_key(KeyEvent::new(F(2), KeyModifiers::SHIFT));
+        assert!(studio_screen(&mut a).contains("Note"));
+        enter(&mut a, "memo");
+        assert_eq!(a.session.comments(1).unwrap()[0].text, "memo");
+        go(&mut a, "B2");
+        for msg in ["thread", "reply"] {
+            a.handle_key(KeyEvent::new(
+                F(2),
+                KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+            ));
+            enter(&mut a, msg);
+        }
+        assert_eq!(a.session.threaded_comments(1).unwrap().len(), 2);
+        a.execute(A::EditUndo);
+        assert_eq!(a.session.threaded_comments(1).unwrap().len(), 1);
+        a.execute(A::EditRedo);
+        a.execute(A::ReviewDrawer);
+        let screen = studio_screen(&mut a);
+        assert!(
+            screen.contains("Thread +1") && screen.contains("memo"),
+            "{screen}"
+        );
+        press(&mut a, Esc);
+        go(&mut a, "C1");
+        a.handle_key(ctrl(Char('k')));
+        enter(&mut a, "#Sheet1!D5");
+        assert_eq!(a.session.hyperlinks(1).unwrap().len(), 1);
+        drag(&mut a, H::LinkCell(at("C1")), H::Cell(at("C2")));
+        assert_ne!(a.ui.view.selection.active, at("D5"));
+        click(&mut a, H::LinkCell(at("C1")));
+        assert_eq!(a.ui.view.selection.active, at("D5"));
+        for id in [A::ProtectSheet, A::ProtectWorkbook] {
+            a.execute(id);
+            assert!(studio_screen(&mut a).contains("Protection"));
+            press(&mut a, Enter);
+            if id == A::ProtectSheet {
+                assert!(a.session.sheet_protection(1).unwrap().protected)
+            } else {
+                assert!(a.session.workbook_protection().lock_structure)
+            }
+            a.execute(id);
+            press(&mut a, Enter);
+            assert!(
+                !a.session.sheet_protection(1).unwrap().protected
+                    && !a.session.workbook_protection().lock_structure
+            );
+        }
+    }
+
+    #[test]
+    fn wave4_quick_open_preserves_draft_and_indexes_save() {
+        let mut a = app();
+        let dir = tempfile::tempdir().unwrap();
+        a.index_path = dir.path().join("test.db");
+        a.ui.files_dir = dir.path().to_owned();
+        enter(&mut a, "needle1");
+        a.execute(A::FileSaveAs);
+        let file = dir.path().join("budget.xlsx");
+        submit(&mut a, &file);
+        enter(&mut a, "needle2");
+        a.execute(A::FileSave);
+        enter(&mut a, "unsaved");
+        type_in(&mut a, "draft");
+        a.handle_key(ctrl(Char('o')));
+        assert_eq!(a.ui.file_entries[0].file_name().unwrap(), "budget.xlsx");
+        press(&mut a, Esc);
+        assert!(a.ui.draft == "draft" && a.session.is_dirty());
+        press(&mut a, Esc);
+        a.handle_key(ctrl(Char('o')));
+        type_in(&mut a, "needle2");
+        assert_eq!(a.ui.file_entries.len(), 1);
+        press(&mut a, Enter);
+        assert!(matches!(a.ui.modal, Some(ModalView::Confirm(_))));
+        press(&mut a, Char('d'));
+        assert_eq!(cell(&a, 2, 1).display, "needle2");
+        assert_eq!(a.ui.view.selection.active, at("A2"));
+        assert!(!a.session.is_dirty());
+        a.ui.files_dir = dir.path().to_owned();
+        a.handle_key(ctrl(Char('o')));
+        click(&mut a, H::Action(A::ClearRecent));
+        let db = xlsx_cli::index::XlsxIndex::open(&a.index_path).unwrap();
+        assert!(db
+            .recent_files(&PathScope::default(), 10)
+            .unwrap()
+            .is_empty());
+        press(&mut a, F(9));
+        type_in(&mut a, "needle2");
+        assert!(a.ui.file_entries.is_empty());
+        press(&mut a, F(5));
+        assert_eq!(a.ui.file_entries.len(), 1);
+    }
+
+    #[test]
+    fn wave4_u11_export_import_and_manual_break() {
+        let mut a = app();
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("in.csv");
+        fs::write(&csv, "한글,hide,price\n0012,b,=1+2\nOne,b,3\nTwo,b,4").unwrap();
+        a.execute(A::DataImportCsv);
+        enter(&mut a, csv.to_str().unwrap());
+        assert!(studio_screen(&mut a).contains("Import CSV"));
+        press(&mut a, Enter);
+        assert_eq!(cell(&a, 2, 1).value, CellValue::Text("0012".into()));
+        assert_eq!(cell(&a, 2, 3).value, CellValue::Text("=1+2".into()));
+        go(&mut a, "A1:C4");
+        a.execute(A::SetPrintArea);
+        let export = |a: &mut StudioApp, n, name: &str| {
+            let out = dir.path().join(name);
+            a.execute(A::Export);
+            for _ in 0..n {
+                press(a, Tab)
+            }
+            enter(a, out.to_str().unwrap());
+            assert!(a.session.is_dirty(), "{:?}", a.toasts.current());
+            out
+        };
+        assert!(fs::read_to_string(export(&mut a, 2, "out.csv"))
+            .unwrap()
+            .contains("'=1+2"));
+        assert!(fs::read_to_string(export(&mut a, 4, "out.md"))
+            .unwrap()
+            .contains('|'));
+        let hide = XlsxEdit::Columns(AxisEdit::SetHidden {
+            sheet_id: 1,
+            start: 2,
+            end: 2,
+            hidden: true,
+        });
+        a.session
+            .apply_edits(&[hide], Default::default(), a.session.position.clone())
+            .unwrap();
+        go(&mut a, "A1");
+        a.execute(A::SetPrintTitles);
+        go(&mut a, "A2");
+        a.execute(A::InsertPageBreak);
+        tip(&mut a, "WB");
+        studio_screen(&mut a);
+        let b = hit(
+            &a,
+            H::PageBreakLine {
+                is_row: true,
+                index: 2,
+            },
+        );
+        for (k, y) in [
+            (M::Down(B::Left), b.y),
+            (M::Drag(B::Left), b.y + 1),
+            (M::Up(B::Left), b.y + 1),
+        ] {
+            mouse(&mut a, b.x + 8, y, k, KeyModifiers::NONE);
+        }
+        assert_eq!(a.session.page_setup(1).unwrap().row_breaks[0].id, 3);
+        let before = a.ui.view.selection.clone();
+        a.handle_key(ctrl(Char('p')));
+        press(&mut a, Right);
+        let text = studio_screen(&mut a);
+        assert!(
+            text.contains("2/2")
+                && text.contains("Rows 1..4 (2)")
+                && text.contains("Cols 1..3 (2)"),
+            "{text}"
+        );
+        press(&mut a, Esc);
+        assert_eq!(a.ui.view.selection, before);
+        let pdf = export(&mut a, 0, "out.pdf");
+        let data = fs::read(&pdf).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&data).matches("/MediaBox").count(),
+            2
+        );
+        if let Ok(output) = Process::new("pdftotext")
+            .args(["-enc", "UTF-8"])
+            .arg(&pdf)
+            .arg("-")
+            .output()
+        {
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(text.matches("한글").count(), 2, "{text}");
+        }
+        export(&mut a, 1, "out.png");
+        for n in [1, 2] {
+            assert!(dir.path().join(format!("out-{n:03}.png")).exists())
+        }
+    }
+
+    #[test]
     fn u5_styled_cells_text_backend_and_real_chords() {
         use ratatui::style::{Color, Modifier};
-        use xlsx_cli::studio::actions::WAVE3_ACTIONS;
+        use xlsx_cli::studio::actions::WAVE4_ACTIONS;
         let mut a = app();
         let mut chords = std::collections::HashSet::new();
-        for action in WAVE3_ACTIONS {
+        let isolated = tempfile::tempdir().unwrap();
+        for action in WAVE4_ACTIONS {
+            a.index_path = isolated.path().join("index.db");
+            a.ui.files_dir = isolated.path().to_owned();
             let pair = (action.leader.unwrap(), action.chord.unwrap());
             assert!(chords.insert(pair));
             press(&mut a, F(1));

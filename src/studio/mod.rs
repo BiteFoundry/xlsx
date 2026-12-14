@@ -75,7 +75,37 @@ use std::{
     time::Instant,
 };
 
+fn chart_builder(
+    book: &WorkbookSession,
+) -> impl Fn(&bitefoundry_xlsx::ChartInfo, f32, f32) -> crate::export::scene::ChartScene + '_ {
+    let id = book.position.active_sheet_id;
+    move |c, w, h| {
+        charts_render::build_chart_scene(
+            book.workbook(),
+            id,
+            c,
+            &book
+                .chart_display(id, &c.id)
+                .unwrap_or(bitefoundry_xlsx::charts::ChartDisplay {
+                    plot_visible_only: true,
+                    data_labels: false,
+                }),
+            w,
+            h,
+        )
+    }
+}
+
+type FileResults = (Vec<std::path::PathBuf>, Vec<crate::index::SearchHit>);
+enum StudioEvent {
+    Terminal(Event),
+    Files(u64, Result<FileResults>),
+}
 pub struct StudioApp {
+    pub index_path: std::path::PathBuf,
+    generation: u64,
+    events: Option<std::sync::mpsc::Sender<(Instant, StudioEvent)>>,
+    print_temps: Vec<tempfile::TempPath>,
     pub session: WorkbookSession,
     pub ui: StudioUiState,
     pub text_ui: bool,
@@ -115,6 +145,10 @@ impl StudioApp {
         ui.hangul = flags.ko;
         Self {
             session,
+            index_path: crate::index::default_db_path(),
+            events: None,
+            generation: 0,
+            print_temps: vec![],
             ui,
             text_ui: flags.text_ui || flags.protocol == ProtocolArg::Halfblock,
             protocol: flags.protocol,
@@ -169,6 +203,7 @@ impl StudioApp {
             v.redo_label = (!input.redo.is_empty()).then_some("Typing");
         }
         v.resize = input.resize_preview();
+        v.hover = input.hover;
         v.phase = input.phase;
         v.ghost = input.ghost;
         v.filter_index = input.filter_index;
@@ -432,7 +467,12 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
     guard.set_mouse_capture(true)?;
     // Timestamp at receipt so a slow image encode cannot merge separate keystrokes.
     let (tx, reader) = std::sync::mpsc::channel();
-    let events = EventReader::spawn(move |event| tx.send((Instant::now(), event)).is_ok())?;
+    app.events = Some(tx.clone());
+    app.remember(false);
+    let events = EventReader::spawn(move |event| {
+        tx.send((Instant::now(), StudioEvent::Terminal(event)))
+            .is_ok()
+    })?;
     let mut out = io::BufWriter::new(io::stdout());
     let result = (|| -> Result<()> {
         let mut pacer = FramePacer::new(FRAME_MIN_INTERVAL);
@@ -483,6 +523,13 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
                 None => reader.recv()?,
             };
 
+            let event = match event {
+                StudioEvent::Terminal(event) => event,
+                StudioEvent::Files(g, paths) => {
+                    dirty |= app.receive_files(g, paths);
+                    continue;
+                }
+            };
             if let Event::Resize(w, h) = event {
                 area = Rect::new(0, 0, w, h);
                 display.cleanup(&mut out)?;
@@ -521,6 +568,557 @@ mod tests {
         let mut bytes = Vec::new();
         display.paint(app, area, &mut bytes).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    #[ignore = "manual P2 workload, run with --ignored --nocapture"]
+    fn p2_wave4_timings() -> Result<()> {
+        use bitefoundry_xlsx::{CellCoord, CellRange, EditValue, XlsxEdit};
+        let start = Instant::now();
+        let mut last = start;
+        let mut lap = |stage: &str| {
+            eprintln!("P2 {stage}: {:?}", last.elapsed());
+            last = Instant::now();
+        };
+        let set = |row, col, n| XlsxEdit::Set {
+            sheet_id: 1,
+            coord: CellCoord { row, col },
+            value: EditValue::Number(n),
+        };
+        let mut a = StudioApp::blank()?;
+        let apply = |a: &mut StudioApp, edits: &[XlsxEdit]| {
+            a.session
+                .apply_edits(edits, Default::default(), a.session.position.clone())
+        };
+        apply(&mut a, &[set(1, 1, 1.), set(1048576, 16384, 2.)])?;
+        assert_eq!(a.session.active_grid(1).unwrap().cells.len(), 2);
+        lap("sparse A1 + XFD1048576");
+        let mut a = StudioApp::blank()?;
+        apply(
+            &mut a,
+            &[XlsxEdit::Set {
+                sheet_id: 1,
+                coord: CellCoord { row: 1, col: 101 },
+                value: EditValue::Formula("COUNTA(A1:CV100)&A1".into()),
+            }],
+        )?;
+        let plain = vec![vec!["1"; 100].join("\t"); 100].join("\n");
+        let html = format!(
+            "<table>{}</table>",
+            format!(
+                "<tr>{}</tr>",
+                "<td style=\"font-weight:bold\">2</td>".repeat(100)
+            )
+            .repeat(100)
+        );
+        a.session.calc_calls = (0, 0);
+        lap("warm setup");
+        a.paste(&plain);
+        assert_eq!(a.session.calc_calls, (0, 1));
+        assert_eq!(
+            a.session.active_grid(1).unwrap().cells[&(1, 101)].display,
+            "100001"
+        );
+        lap("10k TSV import=0 evaluate=1");
+        a.clipboard = Box::new(clipboard::MemoryClipboard {
+            html: Some(html),
+            ..Default::default()
+        });
+        a.session.calc_calls = (0, 0);
+        a.execute(Paste);
+        assert_eq!(a.session.calc_calls, (0, 1));
+        assert_eq!(
+            a.session.active_grid(1).unwrap().cells[&(1, 101)].display,
+            "100002",
+            "{:?}",
+            a.toasts.current()
+        );
+        assert!(
+            a.session
+                .cell_style(1, CellCoord { row: 100, col: 100 })?
+                .font
+                .bold
+        );
+        lap("10k formatted HTML");
+        assert!(a.session.undo()?);
+        assert!(
+            !a.session
+                .cell_style(1, CellCoord { row: 100, col: 100 })?
+                .font
+                .bold
+        );
+        assert_eq!(
+            a.session.active_grid(1).unwrap().cells[&(1, 101)].display,
+            "100001"
+        );
+        lap("10k undo");
+        assert!(a.session.redo()?);
+        assert!(
+            a.session
+                .cell_style(1, CellCoord { row: 100, col: 100 })?
+                .font
+                .bold
+        );
+        assert_eq!(
+            a.session.active_grid(1).unwrap().cells[&(1, 101)].display,
+            "100002"
+        );
+        lap("10k redo");
+        let mut a = StudioApp::blank()?;
+        for i in 1..=200 {
+            apply(&mut a, &[set(i, 1, i as f64)])?;
+        }
+        lap("200 edits");
+        for _ in 0..200 {
+            assert!(a.session.undo()?);
+        }
+        lap("200 undo");
+        for _ in 0..200 {
+            assert!(a.session.redo()?);
+        }
+        lap("200 redo");
+        let mut a = StudioApp::blank()?;
+        let range = CellRange::new(
+            geom::A1,
+            CellCoord {
+                row: 100001,
+                col: 1,
+            },
+        );
+        let mut edits = vec![XlsxEdit::Set {
+            sheet_id: 1,
+            coord: geom::A1,
+            value: EditValue::Text("Group".into()),
+        }];
+        edits.extend((2..=100001).map(|i| set(i, 1, (i % 10) as f64)));
+        apply(&mut a, &edits)?;
+        lap("100k populate");
+        let dir = tempfile::tempdir()?;
+        a.session
+            .save_as(&dir.path().join("large.xlsx"), ops::OverwritePolicy::Ask)?;
+        lap("baseline save");
+        a.ui.view.selection.range = range;
+        a.execute(SortAsc);
+        assert_eq!(
+            a.session.active_grid(1).unwrap().cells[&(2, 1)].display,
+            "0",
+            "{:?}",
+            a.toasts.current()
+        );
+        lap("100k sort");
+        a.execute(AutoFilter);
+        a.execute(ColumnFilter);
+        let Some(ModalView::AutoFilterPopover(f)) = &mut a.ui.modal else {
+            panic!("{:?}", a.toasts.current())
+        };
+        f.toggle(0);
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.session.hidden_row_reasons(1).filter.len(), 10000);
+        lap("100k filter");
+        a.execute(AutoFitColumn);
+        assert!(a.ui.view.col_widths.contains_key(&1));
+        lap("100k auto-fit");
+        let bytes = a
+            .session
+            .workbook()
+            .serialize_working_copy(Default::default())?;
+        lap("save ZIP");
+        assert!(a.session.compare_original()?);
+        lap("save source compare");
+        std::fs::write(dir.path().join("output.xlsx"), bytes)?;
+        lap("save disk write");
+        a.session.save()?;
+        lap("in-place save total");
+        Ok(())
+    }
+
+    fn press(a: &mut StudioApp, key: KeyCode) {
+        a.handle_key(KeyEvent::new(key, KeyModifiers::NONE))
+    }
+    fn choose(a: &mut StudioApp, range: &str) {
+        let r = bitefoundry_xlsx::CellRange::parse(range).unwrap();
+        a.ui.view.selection = geom::CellSelection {
+            range: r,
+            ..geom::CellSelection::single(r.start)
+        };
+    }
+    fn wave_display(a: &mut StudioApp, protocol: Protocol) -> Display {
+        let mut d = Display::default();
+        d.probe(a, || {
+            (
+                TerminalGraphicsCaps {
+                    protocol,
+                    cell_px: (8, 16),
+                    cell_px_exact: true,
+                },
+                false,
+            )
+        });
+        d
+    }
+    fn target(a: &StudioApp, h: StudioHit) -> Rect {
+        a.hits
+            .find_rect(|t| *t == h)
+            .unwrap_or_else(|| panic!("Missing {h:?} {:?}", a.toasts.current()))
+    }
+    fn pointer(a: &mut StudioApp, kind: ratatui::crossterm::event::MouseEventKind, x: u16, y: u16) {
+        a.handle_event(Event::Mouse(ratatui::crossterm::event::MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+    fn chart_app() -> Result<StudioApp> {
+        use KeyCode::*;
+        let mut a = StudioApp::blank()?;
+        for (r, s) in [
+            ("A1", "Region"),
+            ("A2", "East"),
+            ("A3", "West"),
+            ("B1", "Total"),
+            ("B2", "-5"),
+            ("B3", "12"),
+        ] {
+            choose(&mut a, r);
+            for c in s.chars() {
+                press(&mut a, Char(c))
+            }
+            press(&mut a, Enter);
+        }
+        choose(&mut a, "A1:B3");
+        a.handle_key(KeyEvent::new(F(1), KeyModifiers::ALT));
+        assert!(matches!(a.ui.modal, Some(ModalView::ChartInspector(_))));
+        a.paste("Sales");
+        press(&mut a, Enter);
+        assert_eq!(a.session.charts(1)?.len(), 1, "{:?}", a.toasts.current());
+        Ok(a)
+    }
+    const LARGE: Rect = Rect::new(0, 0, 140, 38);
+    #[test]
+    fn wave4_u10_chart_gestures_and_live_values() -> Result<()> {
+        use ratatui::crossterm::event::{KeyCode::*, MouseButton as B, MouseEventKind as M};
+        let mut a = chart_app()?;
+        let mut d = wave_display(&mut a, Protocol::Kitty);
+        let chart = |a: &StudioApp| a.session.charts(1).unwrap().remove(0);
+        let anchor = chart(&a).anchor;
+        press(&mut a, Esc);
+        assert!(a.ui.selected_chart.is_none());
+        frame(&mut d, &mut a, LARGE);
+        let r = target(&a, StudioHit::ChartObject(0));
+        let (x, y) = (r.x + 4, r.y + 5);
+        for (kind, dx) in [
+            (M::Down(B::Left), 0),
+            (M::Drag(B::Left), 2),
+            (M::Up(B::Left), 2),
+        ] {
+            pointer(&mut a, kind, x + dx, y)
+        }
+        assert!(a.ui.selected_chart.is_some());
+        assert_ne!(chart(&a).anchor, anchor);
+        for handle in 0..8 {
+            frame(&mut d, &mut a, LARGE);
+            let h = StudioHit::ChartHandle { chart: 0, handle };
+            let r = target(&a, h);
+            let before = chart(&a).anchor;
+            assert_eq!(a.hits.hit(r.x, r.y), Some(h));
+            pointer(&mut a, M::Down(B::Left), r.x, r.y);
+            pointer(&mut a, M::Drag(B::Left), r.x + 1, r.y + 1);
+            pointer(&mut a, M::Up(B::Left), r.x + 1, r.y + 1);
+            assert_ne!(chart(&a).anchor, before, "handle {handle}");
+        }
+        let before = chart(&a).anchor;
+        press(&mut a, Right);
+        assert_ne!(chart(&a).anchor, before);
+        frame(&mut d, &mut a, LARGE);
+        let r = target(&a, StudioHit::ChartObject(0));
+        for _ in 0..2 {
+            pointer(&mut a, M::Down(B::Left), r.x + 3, r.y + 4);
+            pointer(&mut a, M::Up(B::Left), r.x + 3, r.y + 4);
+        }
+        assert!(matches!(a.ui.modal, Some(ModalView::ChartInspector(_))));
+        a.paste(" FY");
+        press(&mut a, Enter);
+        assert_eq!(chart(&a).title.as_deref(), Some("Sales FY"));
+        press(&mut a, Esc);
+        choose(&mut a, "B2");
+        press(&mut a, Char('9'));
+        press(&mut a, Enter);
+        let mut c = chart(&a);
+        assert_eq!(
+            c.series[0].values[0],
+            bitefoundry_xlsx::CellValue::Number(9.)
+        );
+        c.is_3d_unsupported = true;
+        let summary = charts_render::chart_text_summary(a.session.workbook(), 1, &c, 80, 6);
+        assert!(summary[0].contains("read-only"));
+        let scene = chart_builder(&a.session)(&c, 300., 160.);
+        assert!(scene.hover_targets.is_empty());
+        let card = crate::export::scene::paint_chart_scene_pixmap(&scene, 1.)?;
+        assert_eq!(card.width(), 300);
+        let display = a.session.chart_display(1, &c.id)?;
+        assert!(charts_render::ChartInspector::edit(1, c, display)
+            .save()
+            .is_err());
+        choose(&mut a, "B2:B3");
+        a.execute(InsertSparkline);
+        assert_eq!(
+            a.session.sparklines(1)?.len(),
+            1,
+            "{:?}",
+            a.toasts.current()
+        );
+        a.ui.selected_chart = Some(chart(&a).id);
+        press(&mut a, Delete);
+        assert!(a.session.charts(1)?.is_empty());
+        a.execute(EditUndo);
+        assert_eq!(chart(&a).title.as_deref(), Some("Sales FY"));
+        Ok(())
+    }
+
+    #[test]
+    fn wave4_display_protocols_f6_and_hit_maps() -> Result<()> {
+        use ratatui::{
+            backend::TestBackend,
+            crossterm::event::{KeyCode::*, MouseButton as B, MouseEventKind as M},
+        };
+        use StudioHit::{
+            Action, ChartHandle, ChartObject, CommentBadge, LinkCell, PageBreakLine, RibbonTab,
+        };
+        let mut a = chart_app()?;
+        choose(&mut a, "B2:B3");
+        a.execute(ConditionalFormatting);
+        press(&mut a, Char('+'));
+        press(&mut a, Esc);
+        assert!(a
+            .session
+            .evaluate_conditional_formats(1)?
+            .values()
+            .any(|cf| cf.bar_fraction.is_some()));
+        choose(&mut a, "A2");
+        a.execute(LegacyNote);
+        a.paste("Review East");
+        press(&mut a, Enter);
+        choose(&mut a, "A3");
+        a.execute(Hyperlink);
+        a.paste("#Sheet1!A2");
+        press(&mut a, Enter);
+        choose(&mut a, "A5");
+        a.execute(InsertPageBreak);
+        a.execute(ViewPageBreak);
+        choose(&mut a, "A4");
+        a.execute(DataValidation);
+        a.paste("yes,no");
+        press(&mut a, Enter);
+        let sel = a.ui.view.selection.clone();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(LARGE.width, LARGE.height))?;
+        let verify = |a: &StudioApp| {
+            for h in [
+                CommentBadge(bitefoundry_xlsx::CellCoord { row: 2, col: 1 }),
+                LinkCell(bitefoundry_xlsx::CellCoord { row: 3, col: 1 }),
+                PageBreakLine {
+                    is_row: true,
+                    index: 5,
+                },
+                ChartObject(0),
+            ] {
+                target(a, h);
+            }
+            for handle in 0..8 {
+                target(a, ChartHandle { chart: 0, handle });
+            }
+            for (tab, _, _) in actions::TABS {
+                target(a, RibbonTab(tab));
+            }
+        };
+        for (proto, marker) in [
+            (Protocol::Kitty, "\x1b_G"),
+            (Protocol::Sixel, "\x1bP"),
+            (Protocol::ITerm2, "1337;File="),
+        ] {
+            let mut d = wave_display(&mut a, proto);
+            press(&mut a, F(1));
+            assert!(frame(&mut d, &mut a, LARGE).contains(marker));
+            verify(&a);
+            let pixels = d.compositor.region_mut(SLOT_GRID).present_rgba();
+            assert!(
+                pixels.as_chunks::<4>().0.contains(&[65, 133, 217, 255]),
+                "negative data bar missing"
+            );
+            let r = target(&a, ChartObject(0));
+            pointer(&mut a, M::Moved, r.x + 3, r.y + 3);
+            assert!(a.input.hover.is_some());
+            assert!(!frame(&mut d, &mut a, LARGE).is_empty());
+            press(&mut a, F(6));
+            terminal.draw(|f| a.draw(f))?;
+            verify(&a);
+            let b = terminal.backend().buffer();
+            let bar = target(
+                &a,
+                StudioHit::Cell(bitefoundry_xlsx::CellCoord { row: 2, col: 2 }),
+            );
+            assert_eq!(
+                b[(bar.x, bar.y)].bg,
+                ratatui::style::Color::Rgb(65, 133, 217)
+            );
+            let text = b.content.iter().map(|c| c.symbol()).collect::<String>();
+            assert!(text.contains("Sales"));
+            let link = target(&a, LinkCell(bitefoundry_xlsx::CellCoord { row: 3, col: 1 }));
+            assert!(b[(link.x, link.y)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED));
+            press(&mut a, F(6));
+            press(&mut a, Esc);
+            for action in [ReviewDrawer, PrintPreview, DataValidation] {
+                if action == DataValidation {
+                    a.handle_key(KeyEvent::new(Down, KeyModifiers::ALT));
+                } else {
+                    a.execute(action);
+                }
+                frame(&mut d, &mut a, LARGE);
+                let hit = if action == ReviewDrawer {
+                    StudioHit::DrawerItem(0)
+                } else {
+                    StudioHit::ModalArea
+                };
+                target(&a, hit);
+                press(&mut a, F(6));
+                terminal.draw(|f| a.draw(f))?;
+                target(&a, hit);
+                press(&mut a, F(6));
+                press(&mut a, Esc);
+                assert_eq!(a.ui.view.selection, sel);
+            }
+            a.ui.ribbon_tab = actions::RibbonTabId::Insert;
+            frame(&mut d, &mut a, LARGE);
+            let r = target(&a, Action(Hyperlink));
+            pointer(&mut a, M::Down(B::Left), r.x, r.y);
+            assert!(matches!(a.ui.modal, Some(ModalView::HyperlinkEditor(_))));
+            press(&mut a, Esc);
+            assert!(a.session.is_dirty() && a.session.undo_label().is_some());
+        }
+        a.execute(EditUndo);
+        assert!(a.session.data_validations(1)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn wave4_file_search_event_generation_and_nonfatal_index_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut a = StudioApp::blank()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.events = Some(tx);
+        a.ui.files_dir = dir.path().to_path_buf();
+        a.index_path = dir.path().join("search.db");
+        let file = dir.path().join("sample.xlsx");
+        a.paste("needle");
+        press(&mut a, KeyCode::Enter);
+        a.execute(FileSaveAs);
+        a.paste(file.to_str().unwrap());
+        press(&mut a, KeyCode::Enter);
+        a.execute(FileOpen);
+        a.paste("needle");
+        let mut responses = vec![];
+        for _ in 0..2 {
+            let (_, StudioEvent::Files(g, paths)) = rx.recv_timeout(Duration::from_secs(10))?
+            else {
+                unreachable!()
+            };
+            responses.push((g, paths))
+        }
+        responses.sort_by_key(|r| r.0);
+        let (g, paths) = responses.pop().unwrap();
+        assert!(a.receive_files(g, paths));
+        assert_eq!(a.ui.file_entries.len(), 1);
+        let (old, paths) = responses.pop().unwrap();
+        assert!(!a.receive_files(old, paths));
+        assert_eq!(a.ui.file_entries.len(), 1);
+        press(&mut a, KeyCode::Esc);
+        assert!(!a.receive_files(g, Ok(Default::default())));
+        a.index_path = file.join("unwritable.db");
+        a.paste("later");
+        press(&mut a, KeyCode::Enter);
+        a.execute(FileSave);
+        assert!(!a.session.is_dirty());
+        assert_eq!(
+            WorkbookSession::open(&file)?.active_grid(1).unwrap().cells[&(2, 1)].display,
+            "later"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wave4_scenario_c_filtered_report_and_macro_guard() -> Result<()> {
+        use KeyCode::*;
+        let dir = tempfile::tempdir()?;
+        // Use the engine budget_macro.xlsm fixture when provided. The in-repo
+        // budget exercises the same sheet layout and extension guard on CI.
+        let source = std::env::var_os("XLSX_SCENARIO_C")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "tests/fixtures/budget_kr.xlsx".into());
+        for text in [false, true] {
+            let path = dir.path().join(format!("report-{text}.xlsm"));
+            std::fs::copy(&source, &path)?;
+            let mut a = StudioApp::open(&path, SemanticStyles::new(editorial_dark()))?;
+            a.index_path = dir.path().join("index.db");
+            let mut d = wave_display(&mut a, Protocol::Kitty);
+            a.text_ui = text;
+            let id = a.session.position.active_sheet_id;
+            let charts = a.session.charts(id)?;
+            assert!(!charts.is_empty());
+            a.execute(FreezeTopRow);
+            choose(&mut a, "A1:B10");
+            if a.ui.view.auto_filters.is_empty() {
+                a.execute(AutoFilter)
+            }
+            a.execute(ColumnFilter);
+            let Some(ModalView::AutoFilterPopover(f)) = &mut a.ui.modal else {
+                panic!("{:?}", a.toasts.current())
+            };
+            f.toggle(0);
+            press(&mut a, Enter);
+            let hidden = a.session.hidden_row_reasons(id).filter;
+            assert!(!hidden.is_empty(), "{:?}", a.toasts.current());
+            choose(&mut a, "A1");
+            a.execute(SetPrintTitles);
+            frame(&mut d, &mut a, LARGE);
+            let plan = crate::export::page_plan::PagePlan::new(
+                &a.session,
+                Default::default(),
+                None,
+                None,
+            )?;
+            for i in 0..plan.page_count() {
+                let pg = plan.page(i)?;
+                assert!(pg.rows.iter().all(|r| !hidden.contains(&r.index)));
+                assert_eq!(pg.rows.iter().filter(|r| r.index == 1).count(), 1);
+            }
+            let pdf = dir.path().join(format!("report-{text}.pdf"));
+            a.execute(Export);
+            a.paste(pdf.to_str().unwrap());
+            press(&mut a, Enter);
+            assert!(pdf.is_file(), "{:?}", a.toasts.current());
+            let plain = dir.path().join("loss.xlsx");
+            a.execute(FileSaveAs);
+            a.paste(plain.to_str().unwrap());
+            press(&mut a, Enter);
+            assert!(matches!(a.ui.modal, Some(ModalView::Confirm(_))));
+            press(&mut a, Esc);
+            assert!(!plain.exists());
+            let output = dir.path().join(format!("result-{text}.xlsm"));
+            a.execute(FileSaveAs);
+            a.paste(output.to_str().unwrap());
+            press(&mut a, Enter);
+            let b = StudioApp::open(&output, SemanticStyles::new(editorial_dark()))?;
+            assert_eq!(b.session.charts(id)?.len(), charts.len());
+            assert_eq!(b.session.page_setup(id)?.repeat_rows, Some((1, 1)));
+            assert_eq!(b.ui.view.freeze.unwrap().rows, 1);
+            assert!(!b.ui.view.auto_filters.is_empty());
+            assert!(b.session.active_grid(id).unwrap().cells[&(11, 2)]
+                .formula
+                .is_some());
+        }
+        Ok(())
     }
 
     #[test]

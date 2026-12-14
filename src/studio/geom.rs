@@ -554,6 +554,7 @@ fn cell_at(cols: &[AxisBand], rows: &[AxisBand], x: u32, y: u32) -> Option<CellC
 
 #[derive(Debug, Default)]
 pub struct GridGeom {
+    pub axes: Option<(AxisMetrics, AxisMetrics, f32)>,
     pub merges: Vec<CellRange>,
     pub area: Rect,
     pub cell: (u16, u16),
@@ -652,6 +653,8 @@ pub struct StudioUiState {
     pub hangul: bool,
     pub mouse_captured: bool,
     pub files_dir: PathBuf,
+    pub search_hits: Vec<crate::index::SearchHit>,
+    pub file_query: Option<String>,
     pub file_entries: Vec<PathBuf>,
     pub tab_colors: BTreeMap<u32, StyleColor>,
     pub visible_sheets: Vec<SheetTabInfo>,
@@ -689,6 +692,8 @@ impl Default for StudioUiState {
             hangul: false,
             mouse_captured: true,
             files_dir: ".".into(),
+            search_hits: vec![],
+            file_query: None,
             file_entries: vec!["..".into()],
             tab_colors: Default::default(),
             visible_sheets: Vec::new(),
@@ -725,6 +730,8 @@ impl StudioUiState {
 }
 
 pub struct StudioFrameView<'a> {
+    pub cf: BTreeMap<CellCoord, bitefoundry_xlsx::rules::EvaluatedCf>,
+    pub reviews: Vec<super::review_drawer::ReviewItem>,
     pub session: &'a WorkbookSession,
     pub tab_colors: &'a BTreeMap<u32, StyleColor>,
     pub mdw: Option<f64>,
@@ -734,6 +741,9 @@ pub struct StudioFrameView<'a> {
     pub filter_index: usize,
     pub grid: &'a SheetGridData,
     pub active_sheet_id: u32,
+    pub search_hits: &'a [crate::index::SearchHit],
+    pub file_query: Option<&'a str>,
+    pub hover: Option<(u16, u16)>,
     pub file_entries: &'a [PathBuf],
     pub visible_sheets: &'a [SheetTabInfo],
     pub array_ranges: &'a [(CellCoord, CellRange, bool)],
@@ -792,6 +802,8 @@ impl<'a> StudioFrameView<'a> {
         let grid = session.active_grid(id).expect("active sheet");
         Self {
             session,
+            cf: session.evaluate_conditional_formats(id).unwrap_or_default(),
+            reviews: super::review_drawer::collect_review_items(session, id).unwrap_or_default(),
             mdw: None,
             resize: None,
             phase: false,
@@ -800,6 +812,9 @@ impl<'a> StudioFrameView<'a> {
             tab_colors: &ui.tab_colors,
             grid,
             active_sheet_id: id,
+            search_hits: &ui.search_hits,
+            file_query: ui.file_query.as_deref(),
+            hover: None,
             file_entries: &ui.file_entries,
             visible_sheets: &ui.visible_sheets,
             array_ranges: &ui.array_ranges,

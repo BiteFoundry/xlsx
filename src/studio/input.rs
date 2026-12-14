@@ -2,9 +2,9 @@ use super::{
     actions::{
         self,
         ActionId::{self, *},
-        WAVE3_ACTIONS,
+        WAVE4_ACTIONS,
     },
-    autofill,
+    autofill, charts_render as charts,
     clipboard::{self, InternalClip, PasteSpecial as PasteMode},
     filter_sort,
     find_names::{self, JumpTarget, NamesState},
@@ -12,18 +12,21 @@ use super::{
     formula_ux as fx,
     geom::*,
     popovers::{self as pop, QuickPopoverKind as Quick},
-    StudioApp, StudioLayout,
+    print_preview as print, review_drawer as review, rules_ui as rules, StudioApp, StudioEvent,
+    StudioLayout,
 };
 use crate::{
     cli::ProtocolArg,
+    index::{fuzzy_filter_paths, XlsxIndex},
     ops::{self, OverwritePolicy, SessionError, SessionPosition, WorkbookSession},
 };
 use anyhow::{anyhow, Result};
 use bitefoundry_pixel_ui::ScrollbarAxisState;
 use bitefoundry_tui_chrome::{self as kit, ConfirmSpec, Editor, PasteBurstDetector};
 use bitefoundry_xlsx::{
-    AxisEdit, CellCoord, CellRange, ClearKind, DefinedNameInfo, EditValue, FilterEdit, FilterOwner,
-    HorizontalAlign, MergeEdit, PaneEdit, SheetTarget, StyleColor, XlsxEdit,
+    AxisEdit, CellCoord, CellRange, ChartEdit, ClearKind, DefinedNameInfo, EditValue, FilterEdit,
+    FilterOwner, HorizontalAlign, ManualBreak, MergeEdit, PageEdit, PageOrientation, PaneEdit,
+    SheetTarget, StyleColor, TwoCellAnchor, ValidationAlert, ValidationKind, XlsxEdit,
 };
 use ratatui::crossterm::event::{
     Event,
@@ -46,6 +49,8 @@ enum Leave {
     Quit,
 }
 enum Prompt {
+    Macro(PathBuf),
+    Warning(Vec<XlsxEdit>, SessionPosition),
     Dirty,
     Apply(Vec<XlsxEdit>),
     Unhide(u32),
@@ -56,6 +61,9 @@ type Draft = (String, usize, bool);
 
 #[derive(Default)]
 pub(super) struct Input {
+    pub(super) hover: Option<(u16, u16)>,
+    origin: (u16, u16),
+    files_focus: Option<FocusArea>,
     clip: Option<InternalClip>,
     painter: pop::FormatPainterController,
     clicks: bitefoundry_tui_mouse::ClickTracker,
@@ -107,6 +115,42 @@ impl Input {
     }
 }
 
+fn uniform_paste(edits: &[XlsxEdit]) -> Option<(Vec<XlsxEdit>, XlsxEdit)> {
+    let XlsxEdit::Format {
+        sheet_id,
+        range,
+        patch,
+    } = edits.get(1)?
+    else {
+        return None;
+    };
+    let mut area = *range;
+    let mut values = vec![];
+    for pair in edits.chunks(2) {
+        let [set @ XlsxEdit::Set { coord, .. }, XlsxEdit::Format {
+            range, patch: p, ..
+        }] = pair
+        else {
+            return None;
+        };
+        if p != patch || *range != CellRange::single(*coord) {
+            return None;
+        }
+        area.end = *coord;
+        values.push(set.clone());
+    }
+    (area.cell_count() == values.len() as u64).then(|| {
+        (
+            values,
+            XlsxEdit::Format {
+                sheet_id: *sheet_id,
+                range: area,
+                patch: patch.clone(),
+            },
+        )
+    })
+}
+
 fn in_tmux() -> bool {
     std::env::var_os("TMUX").is_some()
 }
@@ -131,6 +175,7 @@ fn shortcut(key: KeyEvent) -> Option<ActionId> {
     let ctrl = key.modifiers.contains(Mods::CONTROL);
     match (key.code, key.modifiers) {
         (Char('v' | 'V'), m) if m == Mods::ALT | Mods::CONTROL => return Some(PasteSpecial),
+        (F(1), Mods::ALT) => return Some(InsertChart),
         (Down, Mods::ALT) => return Some(ColumnFilter),
         _ => {}
     }
@@ -143,6 +188,7 @@ fn shortcut(key: KeyEvent) -> Option<ActionId> {
     let prefix = match (ctrl, shift) {
         (true, true) => "Ctrl+Shift+",
         (true, false) => "Ctrl+",
+        (false, true) => "Shift+",
         _ => "",
     };
     let name = match kit::normalize_ime_key(key).code {
@@ -152,7 +198,7 @@ fn shortcut(key: KeyEvent) -> Option<ActionId> {
         F(i) => format!("{prefix}F{i}"),
         _ => return None,
     };
-    WAVE3_ACTIONS
+    WAVE4_ACTIONS
         .iter()
         .find(|a| a.keys.iter().any(|s| s.eq_ignore_ascii_case(&name)))
         .map(|a| a.id)
@@ -200,7 +246,16 @@ impl StudioApp {
         match event {
             Event::Key(key) => self.handle_key(key),
             Event::Paste(s) => self.paste(&s),
-            Event::Mouse(m) if m.kind == Mouse::Moved => return flushed,
+            Event::Mouse(m) if m.kind == Mouse::Moved => {
+                let hover = matches!(
+                    self.hits.hit(m.column, m.row),
+                    Some(StudioHit::ChartObject(_) | StudioHit::CommentBadge(_))
+                )
+                .then_some((m.column, m.row));
+                let changed = self.input.hover != hover;
+                self.input.hover = hover;
+                return flushed || changed;
+            }
             Event::Mouse(m) => {
                 if let Err(e) = self.mouse(m) {
                     self.error(e);
@@ -209,7 +264,7 @@ impl StudioApp {
             Event::FocusGained => {
                 self.session.check_external_change();
                 if self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Files) {
-                    if let Err(e) = self.list_files(self.ui.files_dir.clone()) {
+                    if let Err(e) = self.refresh_files(None) {
                         self.error(e);
                     }
                 }
@@ -363,6 +418,9 @@ impl StudioApp {
             self.paste(&s);
             return Ok(());
         }
+        if shortcut(key) == Some(ViewToggleTextUi) {
+            return self.action(ViewToggleTextUi);
+        }
         if self.ui.modal.is_some() {
             return self.modal_key(key);
         }
@@ -384,6 +442,23 @@ impl StudioApp {
                 }
             }
             return Ok(());
+        }
+        if self.ui.focus == FocusArea::Drawer
+            && self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Files)
+        {
+            if key.code == Esc {
+                self.close_drawer();
+                return Ok(());
+            }
+            match key.code {
+                Enter => return self.drawer_item(self.ui.drawer.unwrap().selected),
+                Up | Down => {
+                    self.drawer_move(if key.code == Up { -1 } else { 1 });
+                    return Ok(());
+                }
+                _ if self.drawer_key(key)? => return Ok(()),
+                _ => {}
+            }
         }
         let shift = key.modifiers.contains(Mods::SHIFT) || key.code == BackTab;
         let ctrl = key.modifiers.contains(Mods::CONTROL);
@@ -473,12 +548,50 @@ impl StudioApp {
         if self.ui.focus == FocusArea::Drawer && self.drawer_key(key)? {
             return Ok(());
         }
+        if self.is_editing()
+            && matches!(key.code, F(1 | 2))
+            && key.modifiers.intersects(Mods::ALT | Mods::SHIFT)
+        {
+            return Ok(());
+        }
+        if key == KeyEvent::new(Down, Mods::ALT) && !self.is_editing() {
+            let c = self.ui.view.selection.active;
+            if !self.ui.view.auto_filters.iter().any(|f| {
+                f.header_row_count > 0 && f.range.start.row == c.row && pop::contains(f.range, c)
+            }) {
+                if let Some(d) = rules::ValidationDropdown::shortcut(
+                    key,
+                    &self.session,
+                    self.session.position.active_sheet_id,
+                    c,
+                )? {
+                    self.ui.modal = Some(ModalView::ValidationDropdown(d));
+                    return Ok(());
+                }
+            }
+        }
+        if self.ui.selected_chart.is_some()
+            && self.ui.focus == FocusArea::Grid
+            && !self.is_editing()
+            && key.modifiers.is_empty()
+        {
+            match key.code {
+                Esc => {
+                    self.ui.selected_chart = None;
+                    return Ok(());
+                }
+                Enter | Delete | Left | Right | Up | Down => {
+                    return self.chart_action(key.code, None, [0., 0.])
+                }
+                _ => {}
+            }
+        }
         if let Some(id) = shortcut(key) {
             return self.action(id);
         }
         let step = if shift { -1 } else { 1 };
         match key.code {
-            F(1) => self.ui.keytips = Some(KeyTipView::default()),
+            F(1) if key.modifiers.is_empty() => self.ui.keytips = Some(KeyTipView::default()),
             Esc if self.is_editing() => self.cancel(),
             Esc if self.ui.drawer.is_some() => self.close_drawer(),
             Esc if self.ui.format_painter.take().is_some() => self.input.painter.cancel(),
@@ -585,8 +698,28 @@ impl StudioApp {
                 ModalView::Palette(p) => p.handle_paste(s),
                 ModalView::PathInput(p) => p.handle_paste(&line),
                 ModalView::Input(_, text) => text.push_str(&line),
+                ModalView::CommentEditor(d) => d.text.push_str(s),
+                ModalView::HyperlinkEditor(d) => {
+                    d.link.target.get_or_insert_default().push_str(&line)
+                }
+                ModalView::ValidationEditor(d) => {
+                    d.rule.formula1.get_or_insert_default().push_str(&line)
+                }
+                ModalView::ChartInspector(d) => {
+                    d.chart.title.get_or_insert_default().push_str(&line)
+                }
+                ModalView::ExportDialog(d) => d.path.push_str(&line),
                 ModalView::AutoFilterPopover(p) => p.search.push_str(&line),
                 _ => {}
+            }
+            return;
+        }
+        if self.ui.focus == FocusArea::Drawer
+            && self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Files)
+        {
+            self.ui.file_query.get_or_insert_default().push_str(&line);
+            if let Err(e) = self.refresh_files(None) {
+                self.error(e)
             }
             return;
         }
@@ -707,7 +840,7 @@ impl StudioApp {
             };
             let mut after = self.position();
             after.selection = CellSelection::single(self.destination(row, col));
-            return self.apply(vec![edit], after, false);
+            return self.apply(vec![edit], after);
         }
         Ok(true)
     }
@@ -746,7 +879,29 @@ impl StudioApp {
         self.reveal();
         Ok(())
     }
-    fn apply(
+    fn apply(&mut self, edits: Vec<XlsxEdit>, after: SessionPosition) -> Result<bool> {
+        let result = rules::precheck_edits(&self.session, &edits)?;
+        if let Some((_, c, title, msg)) = result.stop {
+            anyhow::bail!("{} {title} {msg}", c.to_a1())
+        }
+        if let Some((c, title, msg)) = result.infos.first() {
+            self.toasts.info(format!("{} {title} {msg}", c.to_a1()));
+        }
+        if let Some((c, title, msg)) = result.warnings.first() {
+            self.confirm(
+                Prompt::Warning(edits, after),
+                "Validation warning",
+                format!(
+                    "{} {title} {msg} ({} warnings). Apply batch?",
+                    c.to_a1(),
+                    result.warnings.len()
+                ),
+            );
+            return Ok(false);
+        }
+        self.apply_checked(edits, after, false)
+    }
+    fn apply_checked(
         &mut self,
         edits: Vec<XlsxEdit>,
         after: SessionPosition,
@@ -758,10 +913,13 @@ impl StudioApp {
             self.session
                 .apply_edits_deferred(&edits, Default::default(), after)?;
         } else {
-            match self
-                .session
-                .apply_edits(&edits, Default::default(), after.clone())
-            {
+            let result = if let Some((values, format)) = uniform_paste(&edits) {
+                self.session.paste_rectangle(&values, format, after.clone())
+            } else {
+                self.session
+                    .apply_edits(&edits, Default::default(), after.clone())
+            };
+            match result {
                 Err(SessionError::MergeDataLoss { losing_coords, .. }) => {
                     let mut retry = edits;
                     if let XlsxEdit::Merge(MergeEdit::Merge {
@@ -847,6 +1005,7 @@ impl StudioApp {
         self.reveal();
     }
     fn switch(&mut self, id: u32) {
+        self.ui.selected_chart = None;
         let old = self.session.position.active_sheet_id;
         if old == id {
             return;
@@ -965,7 +1124,9 @@ impl StudioApp {
         }
     }
     fn action(&mut self, id: ActionId) -> Result<()> {
-        self.ui.keytips = None;
+        if id != ViewToggleTextUi {
+            self.ui.keytips = None;
+        }
         if self.is_editing() && id == Paste {
             let s = self.clipboard.read_text()?;
             self.paste(&s);
@@ -977,7 +1138,11 @@ impl StudioApp {
         );
         let display = matches!(
             id,
-            ViewZoomIn
+            FileOpen
+                | IndexFolder
+                | ClearRecent
+                | ClearFolderIndex
+                | ViewZoomIn
                 | ViewZoomOut
                 | ViewZoomReset
                 | ViewToggleTextUi
@@ -996,8 +1161,181 @@ impl StudioApp {
         let selection = &self.ui.view.selection;
         let (range, active) = (selection.range, selection.active);
         match id {
+            PrintPreview => {
+                self.ui.modal = Some(ModalView::PrintPreview(print::PrintPreviewState::open(
+                    &self.session,
+                )?))
+            }
+            Export => self.ui.modal = Some(ModalView::ExportDialog(Default::default())),
+            ImportCsv | DataImportCsv => {
+                self.ui.modal = Some(ModalView::Input(ImportCsv, String::new()))
+            }
+            ConditionalFormatting => {
+                self.ui.modal = Some(ModalView::CfRulesManager(rules::CfRulesManager::open(
+                    &self.session,
+                    sheet_id,
+                )?))
+            }
+            DataValidation => {
+                let mut d = rules::ValidationEditor::open(&self.session, sheet_id, range)?;
+                if d.rule.kind == ValidationKind::Any {
+                    d.rule.kind = ValidationKind::List
+                }
+                if d.rule.kind == ValidationKind::List {
+                    d.rule.formula1 = d.rule.formula1.map(|f| f.trim_matches('"').into())
+                }
+                self.ui.modal = Some(ModalView::ValidationEditor(d))
+            }
+            LegacyNote | ThreadedComment => {
+                let mods = if id == LegacyNote {
+                    Mods::SHIFT
+                } else {
+                    Mods::CONTROL | Mods::SHIFT
+                };
+                let items = review::collect_review_items(&self.session, sheet_id)?;
+                self.ui.modal = review::CommentEditor::shortcut(
+                    KeyEvent::new(F(2), mods),
+                    &items,
+                    sheet_id,
+                    active,
+                    std::env::var("USERNAME")
+                        .or_else(|_| std::env::var("USER"))
+                        .unwrap_or_else(|_| "Author".into()),
+                )
+                .map(ModalView::CommentEditor);
+            }
+            Hyperlink => {
+                let mut h = review::HyperlinkEditor::shortcut(
+                    KeyEvent::new(Char('k'), Mods::CONTROL),
+                    sheet_id,
+                    range,
+                    &self.session.hyperlinks(sheet_id)?,
+                )
+                .unwrap();
+                if let Some(loc) = h.link.location.take() {
+                    h.link.target = Some(format!("#{loc}"))
+                }
+                self.ui.modal = Some(ModalView::HyperlinkEditor(h))
+            }
+            ProtectSheet | ProtectWorkbook => {
+                let mut d = rules::ProtectionDialog::open(&self.session, sheet_id)?;
+                if id == ProtectSheet {
+                    d.sheet.protected ^= true
+                } else {
+                    d.workbook.lock_structure ^= true
+                }
+                self.ui.modal = Some(ModalView::ProtectionDialog(d));
+            }
+            ViewNormal => self.ui.view_mode = ViewMode::Normal,
+            ViewPageBreak => self.ui.view_mode = ViewMode::PageBreak,
+            InsertColumnBreak | RemoveColumnBreak => self.page_break(
+                false,
+                active.col,
+                (id == InsertColumnBreak).then_some(active.col),
+            )?,
+            SetPrintArea | ClearPrintArea | SetPrintTitles | InsertPageBreak | RemovePageBreak
+            | PrintGridlines | PrintHeadings | PageSetup => {
+                let mut p = self.session.page_setup(sheet_id)?;
+                match id {
+                    SetPrintArea => p.print_area = vec![range],
+                    ClearPrintArea => p.print_area.clear(),
+                    SetPrintTitles => p.repeat_rows = Some((range.start.row, range.end.row)),
+                    PrintGridlines => p.grid_lines ^= true,
+                    PrintHeadings => p.headings ^= true,
+                    PageSetup => {
+                        p.orientation = if p.orientation == PageOrientation::Landscape {
+                            PageOrientation::Portrait
+                        } else {
+                            PageOrientation::Landscape
+                        }
+                    }
+                    _ => {
+                        return self.page_break(
+                            true,
+                            active.row,
+                            (id == InsertPageBreak).then_some(active.row),
+                        )
+                    }
+                }
+                self.batch(vec![XlsxEdit::PageSetup(PageEdit::Set {
+                    sheet_id,
+                    setup: Box::new(p),
+                })])?;
+            }
+            InsertChart => {
+                let from_col = range.end.col.min(CellCoord::MAX_COL - 6);
+                let from_row = (range.start.row - 1).min(CellCoord::MAX_ROW - 12);
+                let anchor = TwoCellAnchor {
+                    from_col,
+                    from_row,
+                    to_col: from_col + 5,
+                    to_row: from_row + 11,
+                    ..Default::default()
+                };
+                self.ui.modal = Some(ModalView::ChartInspector(charts::ChartInspector::insert(
+                    sheet_id,
+                    self.sheet_name(),
+                    range,
+                    anchor,
+                )?))
+            }
+            InsertSparkline => {
+                use bitefoundry_xlsx::{
+                    EmptyCellsMode, SparklineEdit, SparklineGroupInfo, SparklineItem, SparklineKind,
+                };
+                let coord = CellCoord {
+                    row: range.start.row,
+                    col: range.end.col + 1,
+                };
+                let formula = format!(
+                    "'{}'!{}",
+                    self.sheet_name().replace('\'', "''"),
+                    ops::range_a1(range)
+                );
+                let group = SparklineGroupInfo {
+                    id: String::new(),
+                    kind: SparklineKind::Line,
+                    items: vec![SparklineItem { coord, formula }],
+                    colors: Default::default(),
+                    line_weight: 1.,
+                    empty_cells: EmptyCellsMode::Gap,
+                    markers: false,
+                    high: false,
+                    low: false,
+                    first: false,
+                    last: false,
+                    negative: false,
+                    display_axis: false,
+                    display_hidden: false,
+                    right_to_left: false,
+                };
+                self.batch(vec![XlsxEdit::Sparkline(SparklineEdit::Upsert {
+                    sheet_id,
+                    group: Box::new(group),
+                })])?
+            }
             FileNew => self.guard(Leave::New)?,
-            FileOpen => self.guard(Leave::Open(None))?,
+            FileOpen => {
+                self.input
+                    .files_focus
+                    .get_or_insert(if self.ui.focus == FocusArea::Drawer {
+                        FocusArea::Grid
+                    } else {
+                        self.ui.focus
+                    });
+                self.ui.drawer = Some(DrawerState::new(DrawerKind::Files));
+                self.ui.focus = FocusArea::Drawer;
+                self.ui.file_query = Some(String::new());
+                self.refresh_files(None)?;
+            }
+            IndexFolder | ClearRecent | ClearFolderIndex => {
+                if self.ui.drawer.is_none_or(|d| d.kind != DrawerKind::Files) {
+                    self.ui.drawer = Some(DrawerState::new(DrawerKind::Files));
+                    self.ui.focus = FocusArea::Drawer;
+                    self.ui.file_query = Some(String::new());
+                }
+                self.refresh_files(Some(id))?;
+            }
             FileReload => self.guard(Leave::Reload)?,
             FileQuit => self.guard(Leave::Quit)?,
             FileSave => self.save(None, OverwritePolicy::Ask)?,
@@ -1051,7 +1389,7 @@ impl StudioApp {
                         },
                     })
                     .collect();
-                self.apply(edits, self.position(), false)?;
+                self.apply(edits, self.position())?;
             }
             EditStartFormula => {
                 if !self.is_editing() {
@@ -1076,8 +1414,13 @@ impl StudioApp {
                     self.text_ui ^= true;
                 }
             }
-            ViewToggleFilesDrawer | ViewToggleSheetsDrawer | FindReplace | NameManager => {
+            ReviewDrawer
+            | ViewToggleFilesDrawer
+            | ViewToggleSheetsDrawer
+            | FindReplace
+            | NameManager => {
                 let kind = match id {
+                    ReviewDrawer => DrawerKind::Review,
                     ViewToggleFilesDrawer => DrawerKind::Files,
                     ViewToggleSheetsDrawer => DrawerKind::Sheets,
                     NameManager => {
@@ -1111,7 +1454,7 @@ impl StudioApp {
                 self.end_drag();
             }
             ViewCommandPalette => {
-                let entries = WAVE3_ACTIONS
+                let entries = WAVE4_ACTIONS
                     .iter()
                     .map(|a| kit::PaletteEntry::new(a.label, a.keys[0]).with_detail(a.group))
                     .collect();
@@ -1240,7 +1583,7 @@ impl StudioApp {
                 } else {
                     pop::duplicate_sheet(sheet_id, name)
                 };
-                self.apply(vec![edit], after, false)?;
+                self.apply(vec![edit], after)?;
             }
             SheetRename => self.ui.modal = Some(ModalView::Input(id, String::new())),
             SheetDelete => self.confirm(
@@ -1319,9 +1662,34 @@ impl StudioApp {
         Ok(())
     }
 
+    fn page_break(&mut self, row: bool, index: u32, new: Option<u32>) -> Result<()> {
+        let sheet_id = self.session.position.active_sheet_id;
+        let mut p = self.session.page_setup(sheet_id)?;
+        let breaks = if row {
+            &mut p.row_breaks
+        } else {
+            &mut p.col_breaks
+        };
+        breaks.retain(|b| b.id != index && Some(b.id) != new);
+        if let Some(id) = new {
+            breaks.push(ManualBreak {
+                id,
+                min: 0,
+                max: if row {
+                    CellCoord::MAX_COL - 1
+                } else {
+                    CellCoord::MAX_ROW - 1
+                },
+            })
+        }
+        self.batch(vec![XlsxEdit::PageSetup(PageEdit::Set {
+            sheet_id,
+            setup: Box::new(p),
+        })])
+    }
     fn batch(&mut self, edits: Vec<XlsxEdit>) -> Result<()> {
         if !edits.is_empty() {
-            self.apply(edits, self.position(), false)?;
+            self.apply(edits, self.position())?;
         }
         if self.ui.drawer.is_some() {
             self.ui.focus = FocusArea::Drawer;
@@ -1377,6 +1745,7 @@ impl StudioApp {
     }
     fn paste_table(&mut self, text: Option<&str>, mode: PasteMode) -> Result<()> {
         self.session.position = self.position();
+        self.session.paste_plan = Some(vec![]);
         let clip = self.input.clip.as_mut();
         let result = match text {
             Some(s) => clipboard::paste_tsv(&mut self.session, s, clip, mode, Default::default()),
@@ -1396,9 +1765,9 @@ impl StudioApp {
         {
             self.ui.clipboard_marker = None
         }
+        let edits = self.session.paste_plan.take().unwrap();
         result?;
-        self.restore_position(self.session.position.active_sheet_id, &[]);
-        Ok(())
+        self.batch(edits)
     }
     fn fill(&mut self, plan: autofill::AutoFillPlan, swap: bool) -> Result<()> {
         self.session.position = self.position();
@@ -1441,14 +1810,25 @@ impl StudioApp {
             }
             None => return Ok(()),
         };
+        let target = session
+            .path()
+            .and_then(|path| self.ui.search_hits.iter().find(|h| h.path == path))
+            .map(|h| (h.sheet.clone(), h.coord));
         self.session = session;
         self.reset_view();
+        if let Some((sheet, coord)) = target {
+            if let Some(tab) = self.ui.visible_sheets.iter().find(|t| t.name == sheet) {
+                self.goto(tab.sheet_id, coord)
+            }
+        }
+        self.remember(false);
         Ok(())
     }
     fn reset_view(&mut self) {
         let mut ui = StudioUiState::from_session(&self.session);
         ui.hangul = self.ui.hangul;
         ui.mouse_captured = self.ui.mouse_captured;
+        self.generation += 1;
         self.ui = ui;
         self.input = Input::default();
         self.toasts.clear();
@@ -1472,6 +1852,7 @@ impl StudioApp {
         match result {
             Ok(_) => {
                 self.toasts.success("Saved");
+                self.remember(true);
                 self.proceed()?;
             }
             Err(SessionError::NeedsPath) => self.path_input(false),
@@ -1500,6 +1881,8 @@ impl StudioApp {
         use ModalView::*;
         let mut modal = self.ui.modal.take().unwrap();
         let sheet_id = self.session.position.active_sheet_id;
+        let active = self.ui.view.selection.active;
+        let range = self.ui.view.selection.range;
         let step = if matches!(k.code, Up | Left) { -1 } else { 1 };
         let advance = |index: usize, len: usize| {
             (index as isize + step).rem_euclid(len.max(1) as isize) as usize
@@ -1519,6 +1902,11 @@ impl StudioApp {
                 }
                 match c.handle_key(k) {
                     ConfirmOutcome::Confirmed => match self.input.prompt.take().unwrap() {
+                        Prompt::Macro(path) => return self.save(Some(path), OverwritePolicy::Ask),
+                        Prompt::Warning(edits, after) => {
+                            self.apply_checked(edits, after, false)?;
+                            return Ok(());
+                        }
                         Prompt::Apply(edits) => {
                             self.batch(edits)?;
                             if self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Find) {
@@ -1537,7 +1925,7 @@ impl StudioApp {
                             return self.save(Some(path), OverwritePolicy::Confirmed)
                         }
                         Prompt::Deferred(edits, after) => {
-                            self.apply(edits, after, true)?;
+                            self.apply_checked(edits, after, true)?;
                             return Ok(());
                         }
                     },
@@ -1547,11 +1935,19 @@ impl StudioApp {
             }
             PathInput(s) => match s.handle_key(k) {
                 PathInputOutcome::Submitted { path, .. } if s.require_existing_file => {
-                    self.input.leave = Some(Leave::Open(Some(path)));
-                    return self.proceed();
+                    return self.choose_file(path);
                 }
                 PathInputOutcome::Submitted { path, .. } => {
-                    return self.save(Some(path), OverwritePolicy::Ask)
+                    let path = ops::PathScope::default().resolve_path(&path)?;
+                    if ops::is_macro_format_mismatch(self.session.path(), &path) {
+                        self.confirm(
+                            Prompt::Macro(path),
+                            "Save as .xlsx?",
+                            "The destination format may lose macros.".into(),
+                        );
+                        return Ok(());
+                    }
+                    return self.save(Some(path), OverwritePolicy::Ask);
                 }
                 PathInputOutcome::Closed => true,
                 _ => false,
@@ -1572,7 +1968,7 @@ impl StudioApp {
                 _ => false,
             },
             Palette(s) => match s.handle_key(k) {
-                PaletteOutcome::Selected(i) => return self.action(WAVE3_ACTIONS[i].id),
+                PaletteOutcome::Selected(i) => return self.action(WAVE4_ACTIONS[i].id),
                 PaletteOutcome::Closed => true,
                 _ => false,
             },
@@ -1590,6 +1986,12 @@ impl StudioApp {
                 match &mut modal {
                     Input(action, text) => {
                         if k.code == Enter {
+                            if *action == ImportCsv {
+                                self.ui.modal = Some(CsvImportDialog(
+                                    print::CsvImportDialog::open(&Default::default(), text)?,
+                                ));
+                                return Ok(());
+                            }
                             if *action == SheetRename {
                                 return self.batch(vec![pop::rename_sheet(sheet_id, text.clone())]);
                             }
@@ -1748,16 +2150,225 @@ impl StudioApp {
                         Up => h.scroll = h.scroll.saturating_sub(1),
                         _ => {}
                     },
-                    CfRulesManager(_)
-                    | ValidationEditor(_)
-                    | ValidationDropdown(_)
-                    | CommentEditor(_)
-                    | HyperlinkEditor(_)
-                    | ChartInspector(_)
-                    | ProtectionDialog(_)
-                    | PrintPreview(_)
-                    | ExportDialog(_)
-                    | CsvImportDialog(_) => {}
+                    CfRulesManager(d) => {
+                        let edit = match k.code {
+                            Up | Down => {
+                                d.selected = advance(d.selected, d.rules.len());
+                                None
+                            }
+                            Left | Right => d.move_priority(k.code == Left),
+                            Char(' ') => d.toggle_stop(),
+                            Delete => d.delete(),
+                            Char('+' | 'c') => {
+                                use bitefoundry_xlsx::{
+                                    CfRuleKind, CfValueObject, CfValueType, ConditionalFormatRule,
+                                };
+                                let scale = k.code == Char('c');
+                                let mut colors = vec![StyleColor::Rgb("FF4185D9".into())];
+                                if scale {
+                                    colors.push(StyleColor::Rgb("FFEF9550".into()))
+                                }
+                                Some(
+                                    d.save(ConditionalFormatRule {
+                                        id: String::new(),
+                                        ranges: vec![range],
+                                        priority: 0,
+                                        stop_if_true: false,
+                                        kind: if scale {
+                                            CfRuleKind::ColorScale
+                                        } else {
+                                            CfRuleKind::DataBar
+                                        },
+                                        operator: None,
+                                        formulas: vec![],
+                                        dxf_id: None,
+                                        dxf: None,
+                                        thresholds: [CfValueType::Min, CfValueType::Max]
+                                            .map(|kind| CfValueObject { kind, value: None })
+                                            .into(),
+                                        colors,
+                                        show_value: true,
+                                    }),
+                                )
+                            }
+                            Enter => return Ok(()),
+                            _ => None,
+                        };
+                        if let Some(e) = edit {
+                            let i = d.selected.saturating_add_signed(
+                                if matches!(k.code, Left | Right) {
+                                    step
+                                } else {
+                                    0
+                                },
+                            );
+                            self.batch(vec![e])?;
+                            *d = rules::CfRulesManager::open(&self.session, sheet_id)?;
+                            d.selected = i.min(d.rules.len().saturating_sub(1));
+                        }
+                    }
+                    ValidationEditor(d) => match k.code {
+                        Delete => return self.batch(d.delete().into_iter().collect()),
+                        Tab => {
+                            d.rule.error_style = match d.rule.error_style {
+                                ValidationAlert::Stop => ValidationAlert::Warning,
+                                ValidationAlert::Warning => ValidationAlert::Information,
+                                _ => ValidationAlert::Stop,
+                            }
+                        }
+                        Enter => {
+                            if d.rule.kind == ValidationKind::List {
+                                let f = d.rule.formula1.get_or_insert_default();
+                                if f.contains(',') || !(f.contains(':') || f.starts_with('=')) {
+                                    *f = format!("\"{f}\"")
+                                }
+                            }
+                            return self.batch(vec![d.save()]);
+                        }
+                        _ => {
+                            kit::edit_line(d.rule.formula1.get_or_insert_default(), k, None);
+                        }
+                    },
+                    ValidationDropdown(d) => {
+                        if let Some(value) = d.key(k.code) {
+                            return self.batch(vec![XlsxEdit::Set {
+                                sheet_id,
+                                coord: active,
+                                value,
+                            }]);
+                        }
+                    }
+                    CommentEditor(d) => match k.code {
+                        Delete => return self.batch(d.delete().into_iter().collect()),
+                        F(4) => return self.batch(d.resolve(true).into_iter().collect()),
+                        Enter => {
+                            let t = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)?
+                                .as_secs();
+                            let date = bitefoundry_xlsx::format_excel_date(
+                                (t / 86400 + 25569) as f64,
+                                false,
+                            )
+                            .unwrap_or_default();
+                            return self.batch(vec![d.save(format!(
+                                "{date}T{:02}:{:02}:{:02}Z",
+                                t / 3600 % 24,
+                                t / 60 % 60,
+                                t % 60
+                            ))?]);
+                        }
+                        _ => {
+                            kit::edit_line(&mut d.text, k, None);
+                        }
+                    },
+                    HyperlinkEditor(d) => match k.code {
+                        Delete => return self.batch(vec![d.delete()]),
+                        Enter => {
+                            let dest = d.link.target.take().unwrap_or_default();
+                            let internal = dest.starts_with('#')
+                                || dest.contains('!') && !dest.contains("://");
+                            d.set_destination(dest.trim_start_matches('#').into(), internal);
+                            return self.batch(vec![d.save()?]);
+                        }
+                        _ => {
+                            kit::edit_line(d.link.target.get_or_insert_default(), k, None);
+                        }
+                    },
+                    ProtectionDialog(d) => match k.code {
+                        Char('s') => d.sheet.protected ^= true,
+                        Char('w') => d.workbook.lock_structure ^= true,
+                        Enter => {
+                            d.confirm_unprotect = true;
+                            let (edits, opts) = d.edits()?;
+                            if !edits.is_empty() {
+                                self.session.position = self.position();
+                                self.session.apply_edits(&edits, opts, self.position())?;
+                                self.restore_position(sheet_id, &edits)
+                            }
+                            return Ok(());
+                        }
+                        _ => {}
+                    },
+                    ChartInspector(d) => match k.code {
+                        F(4) => d.set_source(self.sheet_name(), range, !d.by_rows)?,
+                        Tab => {
+                            use bitefoundry_xlsx::ChartKind::*;
+                            d.chart.kind = match d.chart.kind {
+                                Col => Bar,
+                                Bar => Line,
+                                Line => Area,
+                                Area => Pie,
+                                Pie => Doughnut,
+                                Doughnut => Scatter,
+                                Scatter => Col,
+                            };
+                        }
+                        Enter => {
+                            self.batch(vec![d.save()?])?;
+                            self.ui.selected_chart = if d.chart.id.is_empty() {
+                                self.session.charts(sheet_id)?.last().map(|c| c.id.clone())
+                            } else {
+                                Some(d.chart.id.clone())
+                            };
+                            return Ok(());
+                        }
+                        _ => {
+                            kit::edit_line(d.chart.title.get_or_insert_default(), k, None);
+                        }
+                    },
+                    PrintPreview(p) => {
+                        let build = super::chart_builder(&self.session);
+                        let plan = p.plan(&self.session, Some(&build))?;
+                        match k.code {
+                            Left | Up | PageUp | Right | Down | PageDown => {
+                                p.navigate(&plan, if k.code == PageUp { -1 } else { step })?;
+                            }
+                            Char('p' | 'a') if k.modifiers.is_empty() => {
+                                self.print_temps.push(p.print(&plan, k.code == Char('a'))?);
+                                return Ok(());
+                            }
+                            Char('e') | Enter => {
+                                self.ui.modal = Some(ExportDialog(p.export()));
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
+                    ExportDialog(d) => match k.code {
+                        Tab => {
+                            use print::ExportFormat::*;
+                            d.format = match d.format {
+                                Pdf => Png,
+                                Png => Csv,
+                                Csv => Tsv,
+                                Tsv => Gfm,
+                                Gfm => Pdf,
+                            };
+                        }
+                        F(2) => d.pages = None,
+                        F(3) => d.text.escape_formulas ^= true,
+                        F(4) => d.overwrite ^= true,
+                        Enter => {
+                            d.submit(
+                                &Default::default(),
+                                &self.session,
+                                range,
+                                &Default::default(),
+                                Some(&super::chart_builder(&self.session)),
+                            )?;
+                            self.toasts.success("Exported");
+                            return Ok(());
+                        }
+                        _ => {
+                            kit::edit_line(&mut d.path, k, None);
+                        }
+                    },
+                    CsvImportDialog(d) => {
+                        if k.code == Enter {
+                            self.session.position = self.position();
+                            return self.batch(d.edits(&self.session)?);
+                        }
+                    }
                     _ => unreachable!(),
                 }
                 false
@@ -1823,6 +2434,24 @@ impl StudioApp {
     fn drawer_key(&mut self, k: KeyEvent) -> Result<bool> {
         let d = self.ui.drawer.unwrap();
         match (d.kind, k.code) {
+            (DrawerKind::Files, Tab) => {
+                if self.ui.file_query.is_none() {
+                    self.ui.file_query = Some(String::new())
+                } else {
+                    self.ui.file_query = None
+                }
+                self.refresh_files(None)?;
+            }
+            (DrawerKind::Files, F(4)) => self.path_input(true),
+            (DrawerKind::Files, F(5)) => self.action(IndexFolder)?,
+            (DrawerKind::Files, F(7)) => self.action(ClearRecent)?,
+            (DrawerKind::Files, F(9)) => self.action(ClearFolderIndex)?,
+            (DrawerKind::Files, Backspace | Char(_))
+                if k.code == Backspace || kit::printable_text_char(k).is_some() =>
+            {
+                kit::edit_line(self.ui.file_query.get_or_insert_default(), k, None);
+                self.refresh_files(None)?;
+            }
             (DrawerKind::Find, Tab | BackTab) => self.ui.find_state.replace_tab ^= true,
             (DrawerKind::Find, Enter) if self.ui.find_state.replace_tab => {
                 let p = self.ui.find_state.plan_replace_all(&self.session)?;
@@ -1878,11 +2507,115 @@ impl StudioApp {
             }
         }
         self.ui.drawer = None;
+        self.generation += 1;
+        self.ui.file_query = None;
         if self.ui.focus == FocusArea::Drawer {
-            self.ui.focus = FocusArea::Grid;
+            self.ui.focus = self.input.files_focus.take().unwrap_or(FocusArea::Grid);
         }
     }
+    fn choose_file(&mut self, path: PathBuf) -> Result<()> {
+        let path = ops::PathScope::default().resolve_path(&path)?;
+        self.close_drawer();
+        if !self.is_editing() || self.commit(0, 0)? {
+            self.guard(Leave::Open(Some(path)))?
+        }
+        Ok(())
+    }
+    pub(super) fn remember(&mut self, saved: bool) {
+        let Some(path) = self.session.path() else {
+            return;
+        };
+        if let Err(e) = XlsxIndex::open(&self.index_path).and_then(|db| {
+            db.record_opened(path)?;
+            if saved {
+                db.reindex_file(&Default::default(), path)?;
+            }
+            Ok(())
+        }) {
+            self.toasts.warn(format!("Index: {e}"));
+        }
+    }
+    pub(super) fn receive_files(&mut self, g: u64, paths: Result<super::FileResults>) -> bool {
+        if g != self.generation || self.ui.drawer.is_none_or(|d| d.kind != DrawerKind::Files) {
+            return false;
+        }
+        match paths {
+            Ok(p) => (self.ui.file_entries, self.ui.search_hits) = p,
+            Err(e) => self.error(e),
+        }
+        true
+    }
+    fn refresh_files(&mut self, action: Option<ActionId>) -> Result<()> {
+        let dir = self.ui.files_dir.clone();
+        if self.ui.file_query.is_none() && action.is_none() {
+            return self.list_files(dir);
+        }
+        self.generation += 1;
+        let g = self.generation;
+        self.ui.search_hits.clear();
+        self.ui.file_entries.clear();
+        self.drawer_move(0);
+        let path = self.index_path.clone();
+        let query = self.ui.file_query.clone();
+        let search = move || -> Result<super::FileResults> {
+            let scope = ops::PathScope::default();
+            if let Some(a) = action {
+                let db = XlsxIndex::open(&path)?;
+                match a {
+                    IndexFolder => {
+                        db.index_dir(&scope, &dir, None)?;
+                    }
+                    ClearRecent => {
+                        db.clear_recent()?;
+                    }
+                    ClearFolderIndex => {
+                        db.clear_root_index(&dir)?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let mut files = ops::list_workbook_dir(&dir)?;
+            let mut hits = vec![];
+            let Some(q) = query else {
+                return Ok((files, hits));
+            };
+            let mut matches = vec![];
+            if let Some(db) = XlsxIndex::open_readonly(&path)? {
+                let recent = db.recent_files(&scope, 50)?;
+                if q.is_empty() {
+                    matches = recent
+                } else {
+                    hits = db.search(&scope, &q, None, 0, 100)?.hits;
+                    for h in &hits {
+                        if !matches.contains(&h.path) {
+                            matches.push(h.path.clone())
+                        }
+                    }
+                    files.extend(recent);
+                }
+            }
+            if !q.is_empty() {
+                files = fuzzy_filter_paths(&q, &files)
+            }
+            let mut seen = std::collections::HashSet::new();
+            matches.extend(files);
+            matches.retain(|p| seen.insert(dir.join(p)));
+            Ok((matches, hits))
+        };
+        if let Some(tx) = self.events.clone() {
+            std::thread::spawn(move || {
+                let paths = search();
+                let _ = tx.send((Instant::now(), StudioEvent::Files(g, paths)));
+            });
+        } else {
+            self.receive_files(g, search());
+        }
+        Ok(())
+    }
     fn list_files(&mut self, dir: PathBuf) -> Result<()> {
+        self.generation += 1;
+        self.ui.file_query = None;
+        self.ui.search_hits.clear();
         self.ui.file_entries = ops::list_workbook_dir(&dir)?;
         self.ui.files_dir = dir;
         self.drawer_move(0);
@@ -1895,13 +2628,18 @@ impl StudioApp {
                 DrawerKind::Sheets => self.ui.visible_sheets.len(),
                 DrawerKind::Find => self.ui.find_state.matches.len(),
                 DrawerKind::Names => self.ui.names_state.names.len(),
-                DrawerKind::Review => 0,
+                DrawerKind::Review => review::collect_review_items(
+                    &self.session,
+                    self.session.position.active_sheet_id,
+                )
+                .map_or(0, |v| v.len()),
             };
             d.selected = d
                 .selected
                 .saturating_add_signed(delta)
                 .min(count.saturating_sub(1));
-            let visible = self.geom.area.height.saturating_sub(2).max(1) as usize;
+            let header = if d.kind == DrawerKind::Files { 6 } else { 2 };
+            let visible = self.geom.area.height.saturating_sub(header).max(1) as usize;
             d.offset = d
                 .offset
                 .min(d.selected)
@@ -1924,6 +2662,14 @@ impl StudioApp {
             }
             return Ok(());
         }
+        if d.kind == DrawerKind::Review {
+            let id = self.session.position.active_sheet_id;
+            if let Some(item) = review::collect_review_items(&self.session, id)?.get(i) {
+                self.goto(id, item.coord());
+                self.ui.focus = FocusArea::Drawer;
+            }
+            return Ok(());
+        }
         if d.kind == DrawerKind::Files {
             if let Some(entry) = self.ui.file_entries.get(i) {
                 let path =
@@ -1932,7 +2678,7 @@ impl StudioApp {
                     d.selected = 0;
                     return self.list_files(path.canonicalize()?);
                 }
-                self.guard(Leave::Open(Some(path)))?;
+                self.choose_file(path)?;
             }
         } else if let Some(sheet) = self
             .ui
@@ -1944,6 +2690,51 @@ impl StudioApp {
             self.close_drawer();
         }
         Ok(())
+    }
+    fn chart_action(&mut self, key: KeyCode, handle: Option<u8>, delta: [f32; 2]) -> Result<()> {
+        let sheet_id = self.session.position.active_sheet_id;
+        let Some(c) = self
+            .session
+            .charts(sheet_id)?
+            .into_iter()
+            .find(|c| Some(&c.id) == self.ui.selected_chart.as_ref())
+        else {
+            self.ui.selected_chart = None;
+            return Ok(());
+        };
+        let id = c.id.clone();
+        if key == Enter {
+            self.ui.modal = Some(ModalView::ChartInspector(charts::ChartInspector::edit(
+                sheet_id,
+                c,
+                self.session.chart_display(sheet_id, &id)?,
+            )));
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !c.is_3d_unsupported && c.unsupported_plot.is_none(),
+            "Read-only chart"
+        );
+        if key == Delete {
+            self.batch(vec![XlsxEdit::Chart(ChartEdit::Delete { sheet_id, id })])?;
+            self.ui.selected_chart = None;
+            return Ok(());
+        }
+        let Some((cols, rows, z)) = &self.geom.axes else {
+            return Ok(());
+        };
+        let delta = match key {
+            Left => [-1., 0.],
+            Right => [1., 0.],
+            Up => [0., -1.],
+            Down => [0., 1.],
+            _ => delta,
+        };
+        let anchor = match handle {
+            Some(i) => charts::resize_anchor_by_handle(c.anchor, i.into(), delta, cols, rows, *z),
+            None => charts::nudge_anchor(c.anchor, delta, cols, rows, *z),
+        };
+        self.batch(vec![charts::build_chart_move_edit(sheet_id, &id, anchor)])
     }
     fn end_drag(&mut self) {
         self.input.preview = None;
@@ -1958,6 +2749,17 @@ impl StudioApp {
         let hit = match self.hits.hit(x, y) {
             Some(Grid) => self.geom.hit_test(x, y),
             other => other,
+        };
+        let sheet_id = self.session.position.active_sheet_id;
+        let hit = match hit {
+            Some(LinkCell(c))
+                if self.is_editing()
+                    || !m.modifiers.is_empty()
+                    || m.kind == Mouse::Down(MouseButton::Right) =>
+            {
+                Some(Cell(c))
+            }
+            h => h,
         };
         let wheel = match m.kind {
             Mouse::ScrollDown | Mouse::ScrollRight => 3,
@@ -1983,6 +2785,11 @@ impl StudioApp {
                 }
                 Some(ModalItem(i)) => {
                     match modal {
+                        ModalView::ValidationDropdown(d) => d.selected = i,
+                        ModalView::CfRulesManager(d) => {
+                            d.selected = i;
+                            return Ok(());
+                        }
                         ModalView::Palette(p) => p.select(i),
                         ModalView::ContextMenu(p) => p.select(i),
                         ModalView::List(p) => p.select(i),
@@ -2037,6 +2844,9 @@ impl StudioApp {
         }
         match m.kind {
             Mouse::Drag(MouseButton::Left) => {
+                if let Some(LinkCell(c)) = self.input.drag {
+                    self.input.drag = Some(Cell(c))
+                }
                 self.drag(x, y, hit);
                 return Ok(());
             }
@@ -2048,6 +2858,73 @@ impl StudioApp {
                 self.end_drag();
                 if let Some((row, i, px)) = preview {
                     return self.resize(row, i, Some(px));
+                }
+                let (a, b) = self.input.origin;
+                match drag {
+                    Some(ChartObject(_) | ChartHandle { .. }) if (x, y) != (a, b) => {
+                        let h = if let Some(ChartHandle { handle, .. }) = drag {
+                            Some(handle)
+                        } else {
+                            None
+                        };
+                        let (w, hgt) = if self.geom.cell == (1, 1) {
+                            (7, 20)
+                        } else {
+                            self.geom.cell
+                        };
+                        return self.chart_action(
+                            Null,
+                            h,
+                            [
+                                (x as f32 - a as f32) * w as f32,
+                                (y as f32 - b as f32) * hgt as f32,
+                            ],
+                        );
+                    }
+                    Some(PageBreakLine { is_row, index })
+                        if (x, y) != (a, b) && self.ui.view_mode == ViewMode::PageBreak =>
+                    {
+                        if let Some(Cell(c)) = self.geom.hit_test(x, y) {
+                            return self.page_break(
+                                is_row,
+                                index,
+                                Some(if is_row { c.row } else { c.col }),
+                            );
+                        }
+                    }
+                    Some(LinkCell(c))
+                        if hit == drag
+                            && (x, y) == (a, b)
+                            && !self.is_editing()
+                            && m.kind == Mouse::Up(MouseButton::Left) =>
+                    {
+                        use review::LinkOpenOutcome::*;
+                        if let Some(link) = self
+                            .session
+                            .hyperlinks(sheet_id)?
+                            .iter()
+                            .find(|l| pop::contains(l.range, c))
+                        {
+                            match review::activate_hyperlink(link, true) {
+                                GoTo(loc) => return self.jump(&loc),
+                                CopyFallback { url, .. } => {
+                                    if self.clipboard.write_html_and_text("", &url).is_err() {
+                                        self.osc52.write_all(
+                                            bitefoundry_tui_mouse::encode_osc52_with_tmux(
+                                                &url,
+                                                in_tmux(),
+                                            )
+                                            .as_bytes(),
+                                        )?;
+                                    }
+                                    self.toasts.info("Copied URL");
+                                }
+                                Blocked(reason) => anyhow::bail!(reason),
+                                OpenedExternal(_) => {}
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 match (drag, fill) {
                     (_, Some(p)) => {
@@ -2102,6 +2979,8 @@ impl StudioApp {
             return Ok(());
         }
         if self.is_editing()
+            && !(matches!(hit, DrawerItem(_))
+                && self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Files))
             && matches!(
                 hit,
                 Cell(_)
@@ -2138,7 +3017,7 @@ impl StudioApp {
                 FindReplace,
             ];
             let sheet = matches!(hit, SheetTab(_));
-            let selected = WAVE3_ACTIONS.iter().filter(|a| {
+            let selected = WAVE4_ACTIONS.iter().filter(|a| {
                 if sheet {
                     a.group == "Sheets"
                 } else {
@@ -2156,7 +3035,38 @@ impl StudioApp {
             )));
             return Ok(());
         }
+        self.input.origin = (x, y);
         match hit {
+            ChartObject(chart) | ChartHandle { chart, .. } if !self.is_editing() => {
+                if let Some(c) = self.session.charts(sheet_id)?.get(chart) {
+                    self.ui.focus = FocusArea::Grid;
+                    self.ui.selected_chart = Some(c.id.clone());
+                    if matches!(hit, ChartObject(_))
+                        && self.input.clicks.record((x, y).into()).is_double()
+                    {
+                        return self.chart_action(Enter, None, [0., 0.]);
+                    }
+                    self.input.drag = Some(hit);
+                }
+            }
+            PageBreakLine { .. } => self.input.drag = Some(hit),
+            LinkCell(c) => {
+                self.ui.selected_chart = None;
+                self.input.drag = Some(hit);
+                self.point(Cell(c), false);
+            }
+            CommentBadge(c) if !self.is_editing() => {
+                self.ui.view.selection = CellSelection::single(c);
+                let items = review::collect_review_items(&self.session, sheet_id)?;
+                self.ui.drawer = Some(DrawerState::new(DrawerKind::Review));
+                self.ui.focus = FocusArea::Drawer;
+                self.drawer_move(
+                    items
+                        .iter()
+                        .position(|i| i.coord() == c)
+                        .unwrap_or_default() as isize,
+                );
+            }
             Action(id) => return self.action(id),
             RibbonTab(t) => {
                 self.ui.ribbon_tab = t;
@@ -2227,6 +3137,7 @@ impl StudioApp {
             SheetPrev | SheetNext => self.adjacent_sheet(hit == SheetNext),
             SelectAll => self.select_all(),
             Cell(_) | RowHeader(_) | ColumnHeader(_) => {
+                self.ui.selected_chart = None;
                 self.ui.focus = FocusArea::Grid;
                 let s = &mut self.ui.view.selection;
                 if m.modifiers.contains(Mods::CONTROL) {
