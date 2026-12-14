@@ -921,6 +921,13 @@ impl StudioApp {
                     return Ok(());
                 }
             },
+            FormatInspector(_) | SortModal(_) | AutoFilterPopover(_) | PasteSpecial(_)
+            | ErrorInspector(_) => {
+                if k.code != Esc {
+                    self.ui.modal = Some(modal);
+                    return Ok(());
+                }
+            }
             Help(h) => {
                 if !matches!(k.code, Esc | Enter | F(1) | Char('q')) {
                     if k.code == Down {
@@ -955,6 +962,8 @@ impl StudioApp {
             let count = match d.kind {
                 DrawerKind::Files => self.ui.file_entries.len(),
                 DrawerKind::Sheets => self.ui.visible_sheets.len(),
+                DrawerKind::Find => self.ui.find_state.matches.len(),
+                DrawerKind::Names => self.ui.names_state.names.len(),
             };
             d.selected = d
                 .selected
@@ -982,7 +991,12 @@ impl StudioApp {
                 }
                 self.guard(Leave::Open(Some(path)))?;
             }
-        } else if let Some(sheet) = self.ui.visible_sheets.get(i) {
+        } else if let Some(sheet) = self
+            .ui
+            .visible_sheets
+            .get(i)
+            .filter(|_| d.kind == DrawerKind::Sheets)
+        {
             self.switch(sheet.sheet_id);
             self.close_drawer();
         }

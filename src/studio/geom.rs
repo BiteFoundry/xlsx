@@ -1,5 +1,10 @@
 use super::{
     actions::{ActionId, ActionScope, RibbonTabId, ACTION_REGISTRY},
+    clipboard::PasteSpecial,
+    filter_sort::{AutoFilterPopover, SortModal},
+    find_names::{FindState, NamesState},
+    format_inspector::FormatInspector,
+    formula_ux::ErrorInspector,
     layout::StudioLayout,
 };
 use crate::ops::{ExternalChangeStatus, SheetTabInfo, WorkbookSession};
@@ -10,7 +15,10 @@ use bitefoundry_tui_chrome::{
     PathInputState, ToastLevel,
 };
 use bitefoundry_tui_mouse::{HorizontalScrollbarGeom, ScrollbarGeom};
-use bitefoundry_xlsx::{CellCoord, CellRange, CellValue, SheetGridData, SheetViewMeta};
+use bitefoundry_xlsx::{
+    AutoFilterMeta, CellCoord, CellRange, CellValue, FreezePane, SheetGridData, SheetViewMeta,
+    StyleColor,
+};
 use ratatui::layout::Rect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -118,6 +126,12 @@ pub struct SheetViewState {
     pub left_col: u32,
     pub hidden_rows: BTreeSet<u32>,
     pub hidden_cols: BTreeSet<u32>,
+    pub freeze: Option<FreezePane>,
+    pub merges: Vec<CellRange>,
+    pub row_outline: BTreeMap<u32, (u8, bool)>,
+    pub col_outline: BTreeMap<u32, (u8, bool)>,
+    pub auto_filters: Vec<AutoFilterMeta>,
+    pub tab_color: Option<StyleColor>,
     pub row_heights: BTreeMap<u32, f64>,
     pub col_widths: BTreeMap<u32, f64>,
 }
@@ -128,7 +142,12 @@ impl Default for SheetViewState {
 }
 impl From<SheetViewMeta> for SheetViewState {
     fn from(meta: SheetViewMeta) -> Self {
-        let anchor = meta.top_left.filter(|c| c.is_valid()).unwrap_or(A1);
+        let anchor = meta
+            .freeze
+            .and_then(|f| f.top_left)
+            .or(meta.top_left)
+            .filter(|c| c.is_valid())
+            .unwrap_or(A1);
         let range = meta.selection.filter(|r| r.is_valid());
         let active = meta
             .active_cell
@@ -148,8 +167,14 @@ impl From<SheetViewMeta> for SheetViewState {
             left_col: anchor.col,
             hidden_rows: meta.hidden_rows,
             hidden_cols: meta.hidden_cols,
-            row_heights: BTreeMap::new(),
-            col_widths: BTreeMap::new(),
+            freeze: meta.freeze,
+            merges: meta.merges,
+            row_outline: meta.row_outline,
+            col_outline: meta.col_outline,
+            auto_filters: meta.auto_filters,
+            tab_color: meta.tab_color,
+            row_heights: meta.row_heights,
+            col_widths: meta.col_widths,
         }
     }
 }
@@ -181,6 +206,8 @@ pub enum FocusArea {
 pub enum DrawerKind {
     Files,
     Sheets,
+    Find,
+    Names,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrawerState {
@@ -200,7 +227,81 @@ impl DrawerState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointState {
+    pub origin: CellCoord,
+    pub origin_sheet_id: u32,
+    pub token_start: usize,
+    pub token_end: usize,
+    pub active_ref: Option<(u32, CellRange)>,
+    pub colored_refs: Vec<ColoredRef>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColoredRef {
+    pub sheet_id: u32,
+    pub range: CellRange,
+    pub color_index: u8,
+    pub label: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutocompleteItem {
+    pub name: String,
+    pub signature: String,
+    pub summary: String,
+    pub is_defined_name: bool,
+}
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AutocompleteView {
+    pub items: Vec<AutocompleteItem>,
+    pub selected: usize,
+    pub replace_from: usize,
+    pub active_arg: Option<(String, usize)>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceOverlay {
+    pub origin: (u32, CellCoord),
+    pub precedents: Vec<(u32, CellRange)>,
+    pub dependents: Vec<(u32, CellRange)>,
+    pub has_cycle: bool,
+    pub notes: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardMarker {
+    pub sheet_id: u32,
+    pub range: CellRange,
+    pub is_cut: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoFillOption {
+    CopyCells,
+    FillSeries,
+    FormatsOnly,
+    WithoutFormats,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoFillPreview {
+    pub source: CellRange,
+    pub target: CellRange,
+    pub end_label: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatPainterMode {
+    Once,
+    Locked,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatPainterState {
+    pub source_sheet_id: u32,
+    pub source_range: CellRange,
+    pub mode: FormatPainterMode,
+}
+
 pub enum ModalView {
+    FormatInspector(Box<FormatInspector>),
+    SortModal(SortModal),
+    AutoFilterPopover(AutoFilterPopover),
+    PasteSpecial(PasteSpecial),
+    ErrorInspector(ErrorInspector),
     Confirm(ConfirmSpec),
     PathInput(PathInputState),
     Palette(PaletteState),
@@ -274,6 +375,14 @@ pub enum StudioHit {
     DrawerItem(usize),
     DrawerResize,
     SheetTab(u32),
+    SheetAdd,
+    StatusStatsCopy,
+    AutoFillHandle,
+    FilterArrow { owner_idx: usize, col_id: u32 },
+    OutlineToggle { is_row: bool, index: u32 },
+    PopoverArea,
+    PopoverItem(usize),
+    FormatTab(usize),
     SheetPrev,
     SheetNext,
     ZoomSlider(Rect),
@@ -297,6 +406,138 @@ pub enum StudioHit {
 /// Visible (sheet index, inclusive start, exclusive end) in grid-local device pixels.
 /// Text rendering uses one pixel per terminal cell.
 pub type AxisBand = (u32, u32, u32);
+/// Projected in the renderer's grid-local units (device pixels or terminal cells).
+/// Quadrants are ordered top-left, top-right, bottom-left, bottom-right.
+#[derive(Debug)]
+pub struct FreezeGeom<'a> {
+    pub frozen_rows: u32,
+    pub frozen_cols: u32,
+    pub quadrants: [Rect; 4],
+    pub rows: Vec<AxisBand>,
+    pub cols: Vec<AxisBand>,
+    merges: &'a [CellRange],
+}
+
+impl<'a> FreezeGeom<'a> {
+    /// Pass the cell area without headers and metrics with hidden entries sized to zero.
+    pub fn new(
+        area: Rect,
+        view: &'a SheetViewState,
+        rows: &AxisMetrics,
+        cols: &AxisMetrics,
+    ) -> Self {
+        fn project(
+            axis: &AxisMetrics,
+            start: u16,
+            end: u16,
+            frozen: u32,
+            first: u32,
+            max: u32,
+        ) -> (Vec<AxisBand>, u16) {
+            let mut bands = Vec::new();
+            let mut pos = u32::from(start);
+            let mut split = start;
+            for (mut i, last) in [
+                (1, frozen.min(max)),
+                (first.max(frozen.saturating_add(1)), max),
+            ] {
+                let origin = axis.offset_of(i);
+                let base = pos;
+                while i <= last && pos < u32::from(end) {
+                    let edge = axis.offset_of(i + 1);
+                    if axis.size_of(i) == 0. {
+                        i = axis.index_at(edge).max(i + 1);
+                        continue;
+                    }
+                    let next = (base + (edge - origin).round() as u32).clamp(pos + 1, end.into());
+                    bands.push((i, pos, next));
+                    pos = next;
+                    if i <= frozen {
+                        split = pos as u16;
+                    }
+                    i += 1;
+                }
+            }
+            (bands, split)
+        }
+        let FreezePane {
+            rows: frozen_rows,
+            cols: frozen_cols,
+            ..
+        } = view.freeze.unwrap_or_default();
+        let (rows, y) = project(
+            rows,
+            area.y,
+            area.bottom(),
+            frozen_rows,
+            view.top_row,
+            CellCoord::MAX_ROW,
+        );
+        let (cols, x) = project(
+            cols,
+            area.x,
+            area.right(),
+            frozen_cols,
+            view.left_col,
+            CellCoord::MAX_COL,
+        );
+        let (left, right) = (x - area.x, area.right() - x);
+        let (top, bottom) = (y - area.y, area.bottom() - y);
+        Self {
+            frozen_rows,
+            frozen_cols,
+            rows,
+            cols,
+            merges: &view.merges,
+            quadrants: [
+                Rect::new(area.x, area.y, left, top),
+                Rect::new(x, area.y, right, top),
+                Rect::new(area.x, y, left, bottom),
+                Rect::new(x, y, right, bottom),
+            ],
+        }
+    }
+
+    fn range(&self, c: CellCoord) -> CellRange {
+        self.merges
+            .iter()
+            .copied()
+            .find(|r| {
+                (r.start.row..=r.end.row).contains(&c.row)
+                    && (r.start.col..=r.end.col).contains(&c.col)
+            })
+            .unwrap_or_else(|| CellRange::single(c))
+    }
+    pub fn hit_test(&self, col: u16, row: u16) -> Option<CellCoord> {
+        let c = cell_at(&self.cols, &self.rows, col.into(), row.into())?;
+        Some(self.range(c).start)
+    }
+    /// Visible extent of a cell or merge. Intersect with each quadrant for clipping.
+    pub fn cell_rect(&self, coord: CellCoord) -> Option<Rect> {
+        fn span(bands: &[AxisBand], first: u32, last: u32) -> Option<(u16, u16)> {
+            let visible = &bands
+                [bands.partition_point(|b| b.0 < first)..bands.partition_point(|b| b.0 <= last)];
+            let start = visible.first()?.1;
+            Some((start as u16, (visible.last()?.2 - start) as u16))
+        }
+        let r = self.range(coord);
+        let (x, w) = span(&self.cols, r.start.col, r.end.col)?;
+        let (y, h) = span(&self.rows, r.start.row, r.end.row)?;
+        Some(Rect::new(x, y, w, h))
+    }
+}
+
+fn cell_at(cols: &[AxisBand], rows: &[AxisBand], x: u32, y: u32) -> Option<CellCoord> {
+    fn index(bands: &[AxisBand], p: u32) -> Option<u32> {
+        let &(i, start, _) = bands.get(bands.partition_point(|b| b.2 <= p))?;
+        (start <= p).then_some(i)
+    }
+    Some(CellCoord {
+        col: index(cols, x)?,
+        row: index(rows, y)?,
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct GridGeom {
     pub area: Rect,
@@ -352,10 +593,7 @@ impl GridGeom {
                     ColumnHeader(c)
                 }
             }),
-            (false, false) => Some(Cell(CellCoord {
-                row: band(&self.rows, y, 0)?.0,
-                col: band(&self.cols, x, 0)?.0,
-            })),
+            (false, false) => cell_at(&self.cols, &self.rows, x, y).map(Cell),
         }
     }
 }
@@ -372,6 +610,15 @@ pub struct StudioUiState {
     pub ribbon_collapsed: bool,
     pub formula_expanded: bool,
     pub drawer: Option<DrawerState>,
+    pub point: Option<PointState>,
+    pub autocomplete: Option<AutocompleteView>,
+    pub trace: Option<TraceOverlay>,
+    pub clipboard_marker: Option<ClipboardMarker>,
+    pub autofill_preview: Option<AutoFillPreview>,
+    pub autofill_option: Option<AutoFillOption>,
+    pub format_painter: Option<FormatPainterState>,
+    pub find_state: FindState,
+    pub names_state: NamesState,
     pub modal: Option<ModalView>,
     pub keytips: Option<KeyTipView>,
     pub hangul: bool,
@@ -396,6 +643,15 @@ impl Default for StudioUiState {
             ribbon_collapsed: false,
             formula_expanded: false,
             drawer: None,
+            point: None,
+            autocomplete: None,
+            trace: None,
+            clipboard_marker: None,
+            autofill_preview: None,
+            autofill_option: None,
+            format_painter: None,
+            find_state: FindState::default(),
+            names_state: NamesState::default(),
             modal: None,
             keytips: None,
             hangul: false,
@@ -448,6 +704,15 @@ pub struct StudioFrameView<'a> {
     pub ribbon_collapsed: bool,
     pub formula_bar_rows: u16,
     pub drawer: Option<DrawerState>,
+    pub point: Option<&'a PointState>,
+    pub autocomplete: Option<&'a AutocompleteView>,
+    pub trace: Option<&'a TraceOverlay>,
+    pub clipboard_marker: Option<&'a ClipboardMarker>,
+    pub autofill_preview: Option<&'a AutoFillPreview>,
+    pub autofill_option: Option<&'a AutoFillOption>,
+    pub format_painter: Option<&'a FormatPainterState>,
+    pub find_state: &'a FindState,
+    pub names_state: &'a NamesState,
     pub modal: Option<&'a ModalView>,
     pub keytips: Option<&'a KeyTipView>,
     pub title: &'a str,
@@ -495,6 +760,15 @@ impl<'a> StudioFrameView<'a> {
             ribbon_collapsed: layout.ribbon_rows == 0,
             formula_bar_rows: layout.formula_rows,
             drawer: ui.drawer,
+            point: ui.point.as_ref(),
+            autocomplete: ui.autocomplete.as_ref(),
+            trace: ui.trace.as_ref(),
+            clipboard_marker: ui.clipboard_marker.as_ref(),
+            autofill_preview: ui.autofill_preview.as_ref(),
+            autofill_option: ui.autofill_option.as_ref(),
+            format_painter: ui.format_painter.as_ref(),
+            find_state: &ui.find_state,
+            names_state: &ui.names_state,
             modal: ui.modal.as_ref(),
             keytips: ui.keytips.as_ref(),
             title: session.display_title(),
@@ -521,6 +795,40 @@ impl<'a> StudioFrameView<'a> {
 mod tests {
     use super::*;
     use bitefoundry_xlsx::CellData;
+    #[test]
+    fn frozen_quadrants_project_centers_and_merged_fragments() {
+        let area = Rect::new(4, 2, 25, 10);
+        let mut view = SheetViewState::from(SheetViewMeta {
+            freeze: Some(FreezePane {
+                rows: 2,
+                cols: 1,
+                top_left: Some(CellCoord { row: 8, col: 6 }),
+            }),
+            ..Default::default()
+        });
+        let rows = AxisMetrics::new(2., [(2, 0.)]);
+        let cols = AxisMetrics::new(10., []);
+        let g = FreezeGeom::new(area, &view, &rows, &cols);
+        assert_eq!(g.quadrants[3], Rect::new(14, 4, 15, 8));
+        for &(row, _, _) in &g.rows {
+            for &(col, _, _) in &g.cols {
+                let c = CellCoord { row, col };
+                let r = g.cell_rect(c).unwrap();
+                assert_eq!(g.hit_test(r.x + r.width / 2, r.y + r.height / 2), Some(c));
+            }
+        }
+        assert_eq!(g.hit_test(29, 4), None);
+        view.merges.push(CellRange {
+            start: A1,
+            end: CellCoord { row: 8, col: 6 },
+        });
+        let g = FreezeGeom::new(area, &view, &rows, &cols);
+        assert_eq!(g.cell_rect(A1), Some(Rect::new(4, 2, 20, 4)));
+        for q in g.quadrants {
+            assert_eq!(g.hit_test(q.x, q.y), Some(A1));
+        }
+    }
+
     #[test]
     fn sparse_axes_skip_hidden_runs() {
         let last = CellCoord::MAX_ROW;
