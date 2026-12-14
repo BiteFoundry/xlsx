@@ -42,21 +42,25 @@ bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit"
 bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.15.0", features = ["calc", "serde", "tui"] }
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
+csv = "1.4"
 dirs = "6"
 frizbee = "0.13"
 ignore = "0.4"
+krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
+png = "0.18"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+read-fonts = { version = "0.39", default-features = false }
 rusqlite = "0.43"
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 unicode-width = "0.2"
 
 [dev-dependencies]
 http-body-util = "0.1"
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [profile.ci]
