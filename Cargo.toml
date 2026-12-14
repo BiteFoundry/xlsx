@@ -28,14 +28,17 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
-bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.0" }
-bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.0", default-features = false, features = ["cli"] }
-bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.0", features = ["mcp"] }
-bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.0" }
-bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.0" }
-bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.0" }
-bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.13.0", features = ["calc", "serde", "tui"] }
+bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
+bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1", default-features = false }
+bitefoundry-pixel-ui = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1", default-features = false, features = ["cli"] }
+bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1", features = ["mcp"] }
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
+bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
+bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.13.1", features = ["calc", "serde", "tui"] }
 clap = { version = "4", features = ["derive"] }
+cosmic-text = "0.19"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 same-file = "1"
 serde = { version = "1", features = ["derive"] }

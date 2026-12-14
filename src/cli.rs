@@ -1,11 +1,11 @@
 //! Command-line interface: argument parsing and the text / `--json` printers.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, io::IsTerminal, path::PathBuf};
 
 use anyhow::{bail, Result};
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_xlsx::{CellChange, CellCoord, CellRange, EditOptions, EditValue};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::{
@@ -14,15 +14,49 @@ use crate::{
     serve, tui,
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ProtocolArg {
+    #[default]
+    Auto,
+    Kitty,
+    Sixel,
+    Iterm2,
+    Halfblock,
+}
+
+impl ProtocolArg {
+    pub fn to_preference(self) -> bitefoundry_media::ImageProtocolPreference {
+        use bitefoundry_media::ImageProtocolPreference as Pref;
+        match self {
+            Self::Auto => Pref::Auto,
+            Self::Kitty => Pref::Kitty,
+            Self::Sixel => Pref::Sixel,
+            Self::Iterm2 => Pref::Iterm2,
+            Self::Halfblock => Pref::Halfblock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Args)]
+pub struct UiFlags {
+    #[arg(long, value_enum, default_value_t = ProtocolArg::Auto)]
+    pub protocol: ProtocolArg,
+    #[arg(long)]
+    pub text_ui: bool,
+    #[arg(long)]
+    pub ko: bool,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "xlsx",
     version,
     about = "ISO/IEC 29500 (.xlsx/.xlsm) terminal spreadsheet workspace: CLI, TUI, HTTP API and MCP",
-    args_conflicts_with_subcommands = true,
-    arg_required_else_help = true
+    args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
+    #[command(flatten)]
+    pub ui: UiFlags,
     /// Workbook to open in the interactive grid
     pub file: Option<PathBuf>,
     #[command(subcommand)]
@@ -32,7 +66,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Open a workbook in the interactive grid
-    Open { file: PathBuf },
+    Open {
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        ui: UiFlags,
+    },
     /// Show sheets, dimensions, formula counts, date1904 and signature status
     Info {
         file: PathBuf,
@@ -47,8 +85,10 @@ pub enum Command {
     },
     /// Create a blank workbook without overwriting an existing file
     New {
-        file: PathBuf,
-        #[arg(long, required = true)]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        ui: UiFlags,
+        #[arg(long)]
         no_open: bool,
         #[arg(long)]
         json: bool,
@@ -133,10 +173,110 @@ impl Cli {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InteractiveLaunch {
+    Blank {
+        open_files_drawer: bool,
+        ui: UiFlags,
+    },
+    OpenFile {
+        path: PathBuf,
+        ui: UiFlags,
+    },
+    CreateAndOpen {
+        path: PathBuf,
+        ui: UiFlags,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LaunchPlan {
+    Interactive(InteractiveLaunch),
+    Create { path: PathBuf, json: bool },
+    Command,
+}
+
+pub fn resolve_launch(cli: &Cli) -> Result<LaunchPlan> {
+    use InteractiveLaunch::*;
+    Ok(LaunchPlan::Interactive(match &cli.command {
+        None => match &cli.file {
+            None => Blank {
+                open_files_drawer: false,
+                ui: cli.ui,
+            },
+            Some(path) => OpenFile {
+                path: path.clone(),
+                ui: cli.ui,
+            },
+        },
+        Some(Command::Open { file, ui }) => match file {
+            None => Blank {
+                open_files_drawer: true,
+                ui: *ui,
+            },
+            Some(path) => OpenFile {
+                path: path.clone(),
+                ui: *ui,
+            },
+        },
+        Some(Command::New {
+            file,
+            ui,
+            json,
+            no_open,
+        }) => match file {
+            None if *no_open || *json => bail!("FILE is required with --no-open or --json"),
+            None => Blank {
+                open_files_drawer: false,
+                ui: *ui,
+            },
+            Some(path) if *no_open || *json => {
+                return Ok(LaunchPlan::Create {
+                    path: path.clone(),
+                    json: *json,
+                })
+            }
+            Some(path) => CreateAndOpen {
+                path: path.clone(),
+                ui: *ui,
+            },
+        },
+        _ => return Ok(LaunchPlan::Command),
+    }))
+}
+
 pub async fn run(cli: Cli) -> Result<()> {
+    let scope = PathScope::default();
+    match resolve_launch(&cli)? {
+        LaunchPlan::Interactive(launch) => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                bail!("interactive mode requires a TTY on stdin and stdout. Use info, list-sheets, get, set, edit, new --no-open, mcp or serve");
+            }
+            // Stage 2C replaces the path-only loop with the Studio launcher.
+            let file = match launch {
+                InteractiveLaunch::Blank { .. } => bail!(
+                    "this build requires a workbook path. Use xlsx new FILE or xlsx open FILE"
+                ),
+                InteractiveLaunch::OpenFile { path, .. } => scope.resolve_path(&path)?,
+                InteractiveLaunch::CreateAndOpen { path, .. } => {
+                    ops::new_workbook(&scope.write_target(&path)?)?;
+                    path
+                }
+            };
+            return tui::run(&file);
+        }
+        LaunchPlan::Create { path, json } => {
+            let result = ops::new_workbook(&scope.write_target(&path)?)?;
+            if json {
+                return print_json(&result);
+            }
+            println!("created {}", sanitize_terminal_inline(&result.output));
+            return Ok(());
+        }
+        LaunchPlan::Command => {}
+    }
     match (cli.command, cli.file) {
-        (Some(Command::Open { file }), _) | (None, Some(file)) => tui::run(&file),
-        (None, None) => bail!("missing <FILE>; run `xlsx --help`"),
+        (None | Some(Command::Open { .. } | Command::New { .. }), _) => unreachable!(),
         (Some(Command::ListSheets { file, json }), _) => {
             let sheets = ops::list_sheets(&file)?;
             if json {
@@ -145,14 +285,6 @@ pub async fn run(cli: Cli) -> Result<()> {
             for sheet in sheets {
                 println!("{}", sanitize_terminal_inline(&sheet));
             }
-            Ok(())
-        }
-        (Some(Command::New { file, json, .. }), _) => {
-            let result = ops::new_workbook(&PathScope::default().write_target(&file)?)?;
-            if json {
-                return print_json(&result);
-            }
-            println!("created {}", sanitize_terminal_inline(&result.output));
             Ok(())
         }
         (

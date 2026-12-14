@@ -2,9 +2,7 @@
 
 use std::process::ExitCode;
 
-use bitefoundry_runtime::cli::{
-    needs_multi_thread_runtime, run_with_adaptive_runtime, JsonErrorEnvelope,
-};
+use bitefoundry_runtime::cli::{run_with_adaptive_runtime, JsonErrorEnvelope};
 use clap::Parser;
 use xlsx_cli::cli::{self, Cli};
 
@@ -22,7 +20,13 @@ fn main() -> ExitCode {
         }
     };
     let json = cli.wants_json();
-    let multi_thread = needs_multi_thread_runtime(std::env::args_os(), &[], &["serve"]);
+    let multi_thread = matches!(cli.command, Some(cli::Command::Serve { .. }));
+    if matches!(
+        cli::resolve_launch(&cli),
+        Ok(cli::LaunchPlan::Interactive(_))
+    ) {
+        bitefoundry_tui_chrome::install_panic_hook();
+    }
     match run_with_adaptive_runtime(multi_thread, move || cli::run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

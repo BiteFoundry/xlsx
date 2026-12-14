@@ -21,6 +21,13 @@ use bitefoundry_xlsx::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[path = "session.rs"]
+pub mod session;
+pub use session::{
+    ExternalChangeStatus, OverwritePolicy, SaveOutcome, SessionError, SessionPosition,
+    SheetTabInfo, WorkbookSession, MAX_UNDO_STEPS,
+};
+
 type Result<T> = std::result::Result<T, OpsError>;
 
 #[derive(Debug)]
@@ -331,7 +338,7 @@ impl PathScope {
         self.resolve_path(Path::new(raw))
     }
 
-    fn resolve_path(&self, raw: &Path) -> Result<PathBuf> {
+    pub(crate) fn resolve_path(&self, raw: &Path) -> Result<PathBuf> {
         let Some(root) = &self.root else {
             return Ok(raw.to_owned());
         };
@@ -524,14 +531,18 @@ pub fn new_workbook(dst: &WriteTarget) -> Result<NewResult> {
         .map_err(|_| OpsError::Conflict("another write is in progress".into()))?;
     let wb = XlsxWorkbook::create_blank()?;
     dst.recheck()?;
+    create_exclusive(dst, wb.source_bytes())?;
+    Ok(NewResult {
+        output: shown(&dst.raw_path),
+    })
+}
+
+fn create_exclusive(dst: &WriteTarget, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&dst.raw_path)?;
-    if let Err(e) = file
-        .write_all(wb.source_bytes())
-        .and_then(|()| file.sync_all())
-    {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         use same_file::Handle;
         if let (Ok(created), Ok(current)) =
             (Handle::from_file(file), Handle::from_path(&dst.raw_path))
@@ -542,7 +553,5 @@ pub fn new_workbook(dst: &WriteTarget) -> Result<NewResult> {
         }
         return Err(e.into());
     }
-    Ok(NewResult {
-        output: shown(&dst.raw_path),
-    })
+    Ok(())
 }
