@@ -43,7 +43,16 @@ impl Chrome<'_, '_> {
         let header = rows(&mut area, 2);
         self.line(header, false);
         let files = drawer.kind == DrawerKind::Files;
-        self.label(header, if files { "Files" } else { "Sheets" }, p.ink);
+        let heading = match drawer.kind {
+            DrawerKind::Files => "Files",
+            DrawerKind::Sheets => "Sheets",
+            DrawerKind::Find => "Find",
+            DrawerKind::Names => "Names",
+        };
+        self.label(header, heading, p.ink);
+        if matches!(drawer.kind, DrawerKind::Find | DrawerKind::Names) {
+            return;
+        }
         for index in drawer.offset.. {
             if area.is_empty() {
                 break;

@@ -36,7 +36,7 @@ bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", ta
 bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
 bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
 bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
-bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.13.1", features = ["calc", "serde", "tui"] }
+bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.14.0", features = ["calc", "serde", "tui"] }
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }

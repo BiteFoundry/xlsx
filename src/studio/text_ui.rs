@@ -25,6 +25,11 @@ pub fn modal_rect(area: Rect, modal: &ModalView) -> Rect {
     // Chrome centers its cards with two columns and one row of breathing room.
     match modal {
         ModalView::ContextMenu(menu) => menu.popup_rect(area),
+        ModalView::FormatInspector(_)
+        | ModalView::SortModal(_)
+        | ModalView::AutoFilterPopover(_)
+        | ModalView::PasteSpecial(_)
+        | ModalView::ErrorInspector(_) => centered_modal_rect(area, 76, 22),
         ModalView::Help(_) => centered_modal_rect(area, 128, 28),
         ModalView::Palette(_) => centered_modal_rect(area, 76, 22),
         ModalView::List(s) => centered_modal_rect(area, 82, s.items.len().clamp(1, 16) as u16 + 6),
@@ -503,6 +508,8 @@ impl TextFrame<'_> {
         let heading = match drawer.kind {
             DrawerKind::Files => "Files",
             DrawerKind::Sheets => "Sheets",
+            DrawerKind::Find => "Find",
+            DrawerKind::Names => "Names",
         };
         put(
             self.buf,
@@ -512,6 +519,7 @@ impl TextFrame<'_> {
         );
         for (i, r) in (drawer.offset..).zip(lines) {
             let label = match drawer.kind {
+                DrawerKind::Find | DrawerKind::Names => None,
                 DrawerKind::Files => v.file_entries.get(i).map(|p| p.to_string_lossy()),
                 DrawerKind::Sheets => v.visible_sheets.get(i).map(|s| s.name.as_str().into()),
             };
@@ -685,6 +693,11 @@ pub fn render_modal(
             hits.push(buttons.ok_button, ConfirmYes);
             hits.push(buttons.cancel_button, ConfirmNo);
         }
+        ModalView::FormatInspector(_)
+        | ModalView::SortModal(_)
+        | ModalView::AutoFilterPopover(_)
+        | ModalView::PasteSpecial(_)
+        | ModalView::ErrorInspector(_) => {}
         ModalView::Help(config) => {
             render_help_modal(buf, area, view.actions, config, styles);
         }
