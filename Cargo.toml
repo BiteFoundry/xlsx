@@ -27,7 +27,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+arboard = { version = "3.6", default-features = false }
 axum = "0.8"
+bitefoundry-html = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1", default-features = false }
 bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
 bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1", default-features = false }
 bitefoundry-pixel-ui = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
