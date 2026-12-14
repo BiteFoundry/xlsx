@@ -43,20 +43,26 @@ Every failure exits `1`. With `--json`, errors are printed to stdout as
 
 ## Studio TUI
 
-Five-region HiDPI pixel studio (Title/Ribbon/Formula Bar, Left Rail & Files/Sheets Drawer, Virtualized Grid, Sheet Tabs, Status Bar) with automatic SSH/tmux passthrough and lossless `F6` text-mode switching.
+Five-region HiDPI pixel studio (Title/Ribbon/Formula Bar, Left Rail & Files/Sheets/Find/Names Drawer, Virtualized Grid with 4-quadrant Freeze Panes, Sheet Tabs, Status Bar) with automatic SSH/tmux passthrough and lossless `F6` text-mode switching.
 
 | Key | Action |
 | :--- | :--- |
-| Type directly / `F2` | Enter or edit the active cell (`Enter` down, `Tab` right, `Esc` cancel) |
-| `Ctrl+Z` / `Ctrl+Y` | 200-step undo / redo (or draft undo/redo while editing) |
+| Type directly / `F2` | Enter or edit the active cell (`Enter` down, `Tab` right, `Esc` unwinds one layer) |
+| `=…` / `Tab` / `Arrows` / `F4` | 497-function autocomplete, mouse & keyboard Point mode (cross-sheet), reference cycling |
+| `Ctrl+1` / `Ctrl+B` `I` `U` | 6-tab Format Inspector / Quick bold, italic, underline (+ Format Painter & popovers) |
+| `Ctrl+C` / `X` / `V` / `Ctrl+Alt+V` | 2D HTML/TSV/OSC-52 clipboard, Cut/Move, Paste Special (`Values`/`Formulas`/`Formats`/`Transpose`) |
+| `Ctrl+D` / `Ctrl+R` | Fill Down / Fill Right (+ AutoFill drag handle with series & post-fill option swap) |
+| `Ctrl+Shift+L` / `Alt+↓` | Toggle AutoFilter / Column filter popover (+ multi-key Sort modal) |
+| `Ctrl+F` / `F3` / `Ctrl+F3` | Find & Replace drawer / Next match / Name Manager |
+| `Ctrl+Z` / `Ctrl+Y` | 200-step lossless undo / redo (including styles, structure, sheets, sort & filter) |
 | `Ctrl+S` / `F12` / `F10` | Save / Save As / Reload from disk |
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+Q` | New blank workbook / Open / Quit (with unsaved-change prompt) |
-| `Ctrl+G` / `Ctrl+PgDn` / `Ctrl+PgUp` | Go to cell or range (active sheet default) / Switch visible sheets |
-| `F9` / ``Ctrl+` `` | Force recalculate all formulas / Toggle formula view |
+| `Ctrl+G` / `Ctrl+PgDn` / `Ctrl+PgUp` | Go to cell, range, or defined name / Switch visible sheets |
+| `F9` / ``Ctrl+` `` | Force recalculate all formulas / Toggle formula view (+ Trace Precedents/Dependents & Error Checking) |
 | `F6` / `F8` | Toggle HiDPI pixel vs `--text-ui` / Toggle Korean 2-beolsik IME |
-| `F1` / `Ctrl+Shift+P` | KeyTips leader (`F1 W ?` for help) / Command Palette |
+| `F1` / `Ctrl+Shift+P` | KeyTips leader (`File`/`Home`/`Formulas`/`Data`/`View`) / Command Palette |
 
-Mouse: click/drag/Ctrl+click/Shift+click cells & headers, resize rows/columns/drawer, drag scrollbars & zoom slider, right-click for context menu.
+Mouse: click/drag/Ctrl+click/Shift+click cells & headers, double-click borders to auto-fit, drag AutoFill handle, `+` & drag-reorder sheet tabs, click filter funnels & status stats to copy, right-click context menus.
 
 ## MCP
 
