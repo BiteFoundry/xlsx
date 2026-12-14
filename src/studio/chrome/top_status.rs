@@ -1,13 +1,7 @@
 use super::*;
 use UiFontRole::{Primary, ScaleBadge, Secondary};
 
-const TABS: [(RibbonTabId, &str, char); 4] = [
-    (RibbonTabId::File, "File", 'F'),
-    (RibbonTabId::Home, "Home", 'H'),
-    (RibbonTabId::Formulas, "Formulas", 'M'),
-    (RibbonTabId::View, "View", 'W'),
-];
-
+use crate::studio::actions::TABS;
 impl Chrome<'_, '_> {
     fn tip(&mut self, r: &mut Rect, key: char) {
         let badge = columns(r, 2);
@@ -331,6 +325,7 @@ impl Chrome<'_, '_> {
         if let Some((message, level)) = view.toast {
             Toast { message, level }.render(self.ctx, self.area, self.cell, row);
         } else {
+            self.hits.push(row, StudioHit::StatusStatsCopy);
             let s = view.stats;
             let number = |n: Option<f64>| n.map_or_else(|| "—".into(), |v| v.to_string());
             let stale = if s.has_stale_values { "~" } else { "" };

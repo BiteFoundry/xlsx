@@ -25,6 +25,9 @@ impl Chrome<'_, '_> {
         let color = self.action(list, ActionId::ViewToggleSheetsDrawer, view);
         self.label(list, "☰", color.unwrap_or(p.subtle));
 
+        let add = trailing(&mut row, 4);
+        self.label(add, "+", p.accent);
+        self.hits.push(add, StudioHit::SheetAdd);
         // Keep the active tab on screen, scrolling earlier tabs out as needed.
         let mut first = active;
         let mut remaining = row.width;
@@ -49,7 +52,12 @@ impl Chrome<'_, '_> {
                 self.fill(r, p.surface_elevated);
                 self.line(r, true);
             }
-            self.label(r, &sheet.name, if selected { p.accent } else { p.ink_soft });
+            let ink = view
+                .tab_colors
+                .get(&sheet.sheet_id)
+                .and_then(crate::studio::grid_pixel::rgb)
+                .unwrap_or(if selected { p.accent } else { p.ink_soft });
+            self.label(r, &view.tab_label(sheet.sheet_id, &sheet.name), ink);
         }
     }
 }

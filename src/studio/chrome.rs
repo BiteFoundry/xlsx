@@ -400,6 +400,7 @@ mod tests {
                     tabs.entries().iter().map(|e| e.1).collect::<Vec<_>>(),
                     [
                         Action(ViewToggleSheetsDrawer),
+                        StudioHit::SheetAdd,
                         SheetTab(view.active_sheet_id)
                     ]
                 );
@@ -412,9 +413,14 @@ mod tests {
                 let (status, _) = paint(&mut fonts, layout.status, |ctx, hits| {
                     render_status(ctx, layout.status, CELL, &view, hits)
                 });
+                assert_eq!(
+                    status.find_rect(|t| *t == StatusStatsCopy).is_some(),
+                    view.toast.is_none()
+                );
                 assert!(status.entries().iter().all(|(_, target)| matches!(
                     target,
                     Action(ViewToggleHangul | ViewZoomOut | ViewZoomReset | ViewZoomIn)
+                        | StatusStatsCopy
                         | ZoomSlider(_)
                 )));
                 assert!(status

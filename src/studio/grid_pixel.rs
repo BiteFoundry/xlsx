@@ -1,13 +1,13 @@
 use super::geom::{
-    AxisBand, AxisMetrics, EditMode, FocusArea, GridGeom, StudioFrameView, StudioHit,
+    merged, AxisBand, AxisMetrics, EditMode, FocusArea, GridGeom, StudioFrameView, StudioHit,
 };
 use bitefoundry_pixel_ui::{DrawCtx, OverlayScrollbars, PxRect, Rgba, ScrollbarAxisState};
 use bitefoundry_tui_chrome::Editor;
 use bitefoundry_tui_mouse::{HitMap, HorizontalScrollbarGeom, ScrollbarGeom};
 use bitefoundry_xlsx::{col_to_letters, CellCoord, CellData, CellRange, CellValue, SheetGridData};
+use bitefoundry_xlsx::{BorderLineStyle, HorizontalAlign, StyleColor};
 use cosmic_text::{Attrs, Family};
 use ratatui::layout::Rect;
-use std::collections::{BTreeMap, BTreeSet};
 use unicode_width::UnicodeWidthStr;
 
 #[allow(clippy::too_many_arguments)]
@@ -41,24 +41,9 @@ pub fn render_grid(
     geom.area = area;
     geom.cell = cell;
     geom.header_height = height.min((22. * density).round() as u32);
-    let rows = Axis {
-        base: 20.,
-        sizes: &state.row_heights,
-        hidden: &state.hidden_rows,
-        first: state.top_row,
-        last: CellCoord::MAX_ROW,
-    };
-    let cols = Axis {
-        base: 72.,
-        sizes: &state.col_widths,
-        hidden: &state.hidden_cols,
-        first: state.left_col,
-        last: CellCoord::MAX_COL,
-    };
-    let viewport_rows = rows.project(geom.header_height, height, scale, &mut geom.rows);
-    let digits = geom.rows.last().map_or(1, |b| b.0.ilog10() + 1);
+    let digits = state.top_row.saturating_add(height).ilog10() + 1;
     geom.header_width = width.min(((18. + 9. * f64::from(digits.max(2))) * density).round() as u32);
-    let viewport_cols = cols.project(geom.header_width, width, scale, &mut geom.cols);
+    project(view, geom, width as u16, height as u16, scale);
     let safe_area = Rect::new(
         area.x,
         area.y,
@@ -70,7 +55,8 @@ pub fn render_grid(
     let active = state.selection.active;
     let canvas = draw_grid(ctx, geom, (width, height), density as f32, active);
     let font = (14. * scale) as f32;
-    let editing = view.focus == FocusArea::Grid
+    let editing = view.point.is_none_or(|p| p.active_ref.is_none())
+        && view.focus == FocusArea::Grid
         && matches!(view.mode, EditMode::Enter { .. } | EditMode::Edit { .. });
     draw_cells(ctx, geom, view, font, canvas, editing.then_some(active));
     for &(_, range, _) in view.array_ranges {
@@ -88,7 +74,7 @@ pub fn render_grid(
         }
     }
     let mut cursor = None;
-    if let Some(rect) = project_range(geom, CellRange::single(active)) {
+    if let Some(rect) = project_range(geom, merged(&geom.merges, active)) {
         if editing {
             cursor = edit_cell(ctx, geom, view, editor, rect, font, canvas);
         } else {
@@ -100,7 +86,7 @@ pub fn render_grid(
         ctx,
         geom,
         view,
-        (viewport_rows, viewport_cols),
+        (geom.rows.len(), geom.cols.len()),
         (safe_area, height),
         scroll_state,
         hits,
@@ -108,54 +94,268 @@ pub fn render_grid(
     cursor
 }
 
-struct Axis<'a> {
-    base: f64,
-    sizes: &'a BTreeMap<u32, f64>,
-    hidden: &'a BTreeSet<u32>,
-    first: u32,
-    last: u32,
+pub(super) fn project(v: &StudioFrameView<'_>, g: &mut GridGeom, w: u16, h: u16, scale: f64) {
+    let state = v.view;
+    let axis = |row, base| {
+        let (sizes, hidden, unit) = if row {
+            (&state.row_heights, &state.hidden_rows, 20.)
+        } else {
+            (&state.col_widths, &state.hidden_cols, 7.)
+        };
+        let text = g.cell == (1, 1);
+        let convert = |px: f64| if text { px / unit } else { px * scale };
+        let overrides = sizes.iter().map(|(&i, &s)| {
+            let size = match v.mdw {
+                None => s * scale,
+                Some(_) if row => convert(s * 96. / 72.),
+                Some(mdw) => convert(f64::from(bitefoundry_xlsx::styles::px_from_mdw_width(
+                    s, mdw,
+                ))),
+            };
+            (i, size)
+        });
+        let preview = v
+            .resize
+            .filter(|x| x.0 == row)
+            .map(|(_, i, px)| (i, convert(px)));
+        AxisMetrics::new(
+            if text {
+                if row {
+                    1.
+                } else {
+                    10.
+                }
+            } else {
+                base * scale
+            },
+            overrides
+                .chain(preview)
+                .chain(hidden.iter().map(|&i| (i, 0.))),
+        )
+    };
+    let (x, y) = (g.header_width as u16, g.header_height as u16);
+    let f = super::geom::FreezeGeom::new(
+        Rect::new(x, y, w - x, h - y),
+        state,
+        &axis(true, 20.),
+        &axis(false, 72.),
+    );
+    g.rows = f.rows;
+    g.cols = f.cols;
+    g.merges.clone_from(&state.merges);
 }
 
-impl Axis<'_> {
-    // Return the viewport span in sheet indices, the units used by scrollbar drags.
-    fn project(&self, header: u32, limit: u32, scale: f64, bands: &mut Vec<AxisBand>) -> usize {
-        bands.clear();
-        // Seek once into each sparse tree. Index a block at a time so even a
-        // sheet with every row customized needs only bounded scratch space.
-        let mut sizes = self.sizes.range(self.first..).peekable();
-        let mut hidden = self.hidden.range(self.first..).peekable();
-        let mut first = self.first;
-        let mut distance = 0.;
-        let mut start = header;
-        while first <= self.last && start < limit {
-            let last = (first + 63).min(self.last);
-            let resized = std::iter::from_fn(|| sizes.next_if(|&(&i, _)| i <= last))
-                .map(|(&i, &s)| (i - first + 1, s));
-            let skipped = std::iter::from_fn(|| hidden.next_if(|&&i| i <= last))
-                .map(|&i| (i - first + 1, 0.));
-            let metrics = AxisMetrics::new(self.base, resized.chain(skipped));
-            let mut local = metrics.index_at(0.);
-            while local <= last - first + 1 {
-                let i = first + local - 1;
-                let next = metrics.offset_of(local + 1);
-                // Round the cumulative distance, never the individual cell size.
-                let end = header.saturating_add(((distance + next) * scale).round() as u32);
-                if end > start {
-                    bands.push((i, start, end.min(limit)));
-                    start = end;
-                }
-                if end >= limit {
-                    return (i - self.first + u32::from(end == limit)).max(1) as usize;
-                }
-                local = metrics.index_at(next).max(local + 1);
+pub(super) fn cells(g: &GridGeom) -> impl Iterator<Item = (CellCoord, PxRect)> + '_ {
+    g.rows.iter().flat_map(move |&(row, y, b)| {
+        g.cols.iter().filter_map(move |&(col, x, r)| {
+            let c = CellCoord { row, col };
+            let m = merged(&g.merges, c);
+            if m.is_single() {
+                return Some((c, [x as f32, y as f32, (r - x) as f32, (b - y) as f32]));
             }
-            distance += metrics.offset_of(last - first + 2);
-            first = last + 1;
+            let rect = project_range(g, m)?;
+            (rect[0] == x as f32 && rect[1] == y as f32).then_some((m.start, rect))
+        })
+    })
+}
+pub(super) fn rgb(c: &StyleColor) -> Option<Rgba> {
+    let n = match c {
+        StyleColor::Rgb(hex) => u32::from_str_radix(hex, 16).ok()?,
+        StyleColor::Theme { theme, .. } => *[
+            0xffffff, 0, 0xe7e6e6, 0x44546a, 0x4472c4, 0xed7d31, 0xa5a5a5, 0xffc000, 0x5b9bd5,
+            0x70ad47, 0x0563c1, 0x954f72,
+        ]
+        .get(*theme as usize)?,
+        StyleColor::Indexed(i) => *[
+            0, 0xffffff, 0xff0000, 0xff00, 0xff, 0xffff00, 0xff00ff, 0xffff, 0, 0xffffff, 0xff0000,
+            0xff00, 0xff, 0xffff00, 0xff00ff, 0xffff, 0x800000, 0x008000, 0x000080, 0x808000,
+            0x800080, 0x008080, 0xc0c0c0, 0x808080, 0x9999ff, 0x993366, 0xffffcc, 0xccffff,
+            0x660066, 0xff8080, 0x0066cc, 0xccccff, 0x000080, 0xff00ff, 0xffff00, 0x00ffff,
+            0x800080, 0x800000, 0x008080, 0x0000ff, 0x00ccff, 0xccffff, 0xccffcc, 0xffff99,
+            0x99ccff, 0xff99cc, 0xcc99ff, 0xffcc99, 0x3366ff, 0x33cccc, 0x99cc00, 0xffcc00,
+            0xff9900, 0xff6600, 0x666699, 0x969696, 0x003366, 0x339966, 0x003300, 0x333300,
+            0x993300, 0x993366, 0x333399, 0x333333,
+        ]
+        .get(*i as usize)?,
+        StyleColor::Auto => return None,
+    };
+    let mut rgba = (n << 8 | 255).to_be_bytes();
+    if let StyleColor::Theme { tint: Some(t), .. } = c {
+        let [r, g, b, _] = rgba;
+        let l = (f64::from(r.min(g).min(b)) + f64::from(r.max(g).max(b))) / 2.;
+        let next = l * (1. - t.abs()) + 255. * t.max(0.);
+        let scale = next.min(255. - next) / l.min(255. - l).max(0.5);
+        for v in &mut rgba[..3] {
+            *v = (next + (f64::from(*v) - l) * scale).round() as u8;
         }
-        (first - self.first).max(1) as usize
+    }
+    Some(rgba)
+}
+pub(super) fn overlays(
+    v: &StudioFrameView<'_>,
+    g: &GridGeom,
+    hits: &mut HitMap<StudioHit>,
+    mut paint: impl FnMut(PxRect, Rgba, &str),
+) {
+    use StudioHit::*;
+    let area = g.area;
+    if area.height < 3 || area.width < 3 {
+        return;
+    }
+    let (cw, ch) = (f32::from(g.cell.0), f32::from(g.cell.1));
+    let id = v.active_sheet_id;
+    let accent = v.palette.accent;
+    let range = v.view.selection.range;
+    let range = if range.is_single() {
+        merged(&g.merges, range.start)
+    } else {
+        range
+    };
+    let mut mark = |sheet, r, c, dash| {
+        if sheet == id {
+            if let Some(rect) = project_range(g, r) {
+                paint(rect, c, if dash { "-" } else { "" })
+            }
+        }
+    };
+    if let Some(p) = v.point {
+        let colors = [
+            0x278affffu32,
+            0xe3496fff,
+            0x14af81ff,
+            0xbe75ffff,
+            0xe99813ff,
+        ]
+        .map(u32::to_be_bytes);
+        for r in &p.colored_refs {
+            let ink = colors[r.color_index as usize % colors.len()];
+            mark(r.sheet_id, r.range, ink, false)
+        }
+    }
+    if let Some(c) = v.clipboard_marker {
+        mark(c.sheet_id, c.range, accent, true)
+    }
+    if let Some(a) = v.autofill_preview {
+        mark(id, a.target, accent, true)
+    }
+    if let Some(t) = v.trace {
+        for &(sheet, r) in t.precedents.iter().chain(&t.dependents) {
+            mark(sheet, r, v.palette.ctx_accent, false)
+        }
+    }
+    let mut button = |x: u16, y: u16, w: u16, label: &str, hit| {
+        let r = Rect::new(x, y, w, 1).intersection(Rect::new(0, 0, area.width, area.height));
+        if !r.is_empty() {
+            hits.push(Rect::new(area.x + x, area.y + y, r.width, 1), hit);
+            paint(
+                [x as f32 * cw, y as f32 * ch, r.width as f32 * cw, ch],
+                accent,
+                label,
+            );
+        }
+    };
+    let corner = |r| {
+        project_range(g, r)
+            .map(|[x, y, w, h]| (((x + w - 1.) / cw) as u16, ((y + h - 1.) / ch) as u16))
+    };
+    if *v.mode == EditMode::Ready {
+        if let Some((x, y)) = corner(CellRange::single(range.end)) {
+            button(x, y, 1, "▪", AutoFillHandle);
+        }
+    }
+    for (owner_idx, f) in v.view.auto_filters.iter().enumerate() {
+        for &(col, _, _) in &g.cols {
+            let c = CellCoord {
+                row: f.range.start.row,
+                col,
+            };
+            if f.header_row_count > 0 && super::popovers::contains(f.range, c) {
+                if let Some((x, y)) = corner(CellRange::single(c)) {
+                    let col_id = col - f.range.start.col;
+                    button(x, y, 1, "▼", FilterArrow { owner_idx, col_id })
+                }
+            }
+        }
+    }
+    let bottom = area.height - 2;
+    if let Some(a) = v.autofill_preview {
+        button(
+            1,
+            bottom,
+            16,
+            &format!("Fill to {}", a.end_label),
+            PopoverArea,
+        )
+    } else if let Some(a) = v.autocomplete {
+        if let Some((mut sig, r)) = a.active_signature() {
+            sig.insert(r.end, ']');
+            sig.insert(r.start, '[');
+            button(1, bottom, area.width - 2, &sig, PopoverArea)
+        }
+        let start = a.selected.saturating_sub(3);
+        for (i, item) in a.items.iter().enumerate().skip(start).take(5) {
+            let Some(y) = bottom.checked_sub(5 - (i - start) as u16) else {
+                continue;
+            };
+            let prefix = if i == a.selected { "▶" } else { " " };
+            let title = format!("{prefix} {}", item.signature);
+            button(1, y, 48, &title, PopoverItem(i))
+        }
+    } else if let Some(opt) = v.autofill_option {
+        let w = (area.width - 1) / 4;
+        for (i, o) in super::input::FILLS.iter().enumerate() {
+            let prefix = if o == opt { "✓" } else { " " };
+            let title = format!("{prefix}{o:?}");
+            button(i as u16 * w, bottom, w, &title, PopoverItem(i))
+        }
+    } else if let Some(p) = v.format_painter {
+        button(
+            1,
+            bottom,
+            28,
+            &format!("Format painter · {:?}", p.mode),
+            PopoverArea,
+        )
+    } else if let Some(t) = v.trace {
+        let mut msg = format!("{} {}", t.notes.join(" "), t.origin.1.to_a1());
+        let arrow = if t.precedents.is_empty() {
+            "→"
+        } else {
+            "←"
+        };
+        for (sheet, r) in t.precedents.iter().chain(&t.dependents) {
+            msg.push_str(&format!(" {arrow} {sheet}!{}", r.start.to_a1()));
+        }
+        button(1, bottom, area.width - 2, &msg, PopoverArea)
     }
 }
-
+pub(super) fn pixel_overlays(
+    ctx: &mut DrawCtx<'_>,
+    v: &StudioFrameView<'_>,
+    g: &GridGeom,
+    hits: &mut HitMap<StudioHit>,
+) {
+    overlays(v, g, hits, |r @ [x, y, w, h], c, t| match t {
+        "" => outline(ctx, r, 2., c),
+        "-" => {
+            for (l, dx, dy) in [(w, 1., 0.), (h, 0., 1.)] {
+                for i in (usize::from(v.phase) * 4..l as usize).step_by(8) {
+                    let (a, b) = (i as f32 * dx, i as f32 * dy);
+                    for (u, v) in [(x + a, y + b), (x + w - a - 2., y + h - b - 2.)] {
+                        ctx.surf.fill_rect([u, v, 2., 2.], c)
+                    }
+                }
+            }
+        }
+        "▪" => ctx
+            .surf
+            .fill_rect([x + w * 0.2, y + h * 0.55, w * 0.8, h * 0.45], c),
+        _ => {
+            ctx.surf.fill_rect(r, v.palette.surface_elevated);
+            label(ctx, t, r, h * 0.73, c, 0.)
+        }
+    })
+}
 fn project_range(geom: &GridGeom, range: CellRange) -> Option<PxRect> {
     fn span(bands: &[AxisBand], first: u32, last: u32) -> Option<(f32, f32)> {
         let start = bands.partition_point(|b| b.0 < first);
@@ -280,7 +480,7 @@ fn overflow_end(
     editing: Option<CellCoord>,
 ) -> f32 {
     let next = geom.cols.partition_point(|b| b.0 <= coord.col);
-    let mut end = geom.cols[next - 1].2;
+    let mut end = geom.cols[next.saturating_sub(1)].2;
     for &(col, _, right) in &geom.cols[next..] {
         if editing
             == Some(CellCoord {
@@ -334,94 +534,160 @@ fn draw_cells(
     canvas: Rgba,
     editing: Option<CellCoord>,
 ) {
-    let (Some(first), Some(last)) = (geom.cols.first(), geom.cols.last()) else {
-        return;
-    };
+    use cosmic_text::{Style, Weight};
     let p = ctx.palette;
-    for &(row, y0, y1) in &geom.rows {
-        for (&(_, col), cell) in view.grid.cells.range((row, first.0)..=(row, last.0)) {
-            let Ok(i) = geom.cols.binary_search_by_key(&col, |b| b.0) else {
-                continue;
-            };
-            let (_, x0, x1) = geom.cols[i];
-            let (x, y, w, h) = (x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
-            if editing == Some(cell.coord) || !populated(cell) || w <= 2. || h <= 2. {
-                continue;
-            }
-            let formula = cell.formula.is_some() || cell.formula_hidden;
-            let stale = formula && view.deferred_recalc;
-            let error = matches!(cell.value, CellValue::Error(_));
-            let ink = if error {
-                if canvas == [255; 4] {
-                    [185, 28, 28, 255]
-                } else {
-                    [252, 129, 129, 255]
-                }
-            } else if formula {
-                p.ctx_accent
-            } else {
-                p.ink
-            };
-            if view.is_protected {
+    for (coord, [x, y, w, h]) in cells(geom) {
+        let merged = !merged(&geom.merges, coord).is_single();
+        if merged {
+            ctx.surf.fill_rect([x + 1., y + 1., w - 1., h - 1.], canvas);
+        }
+        let Some(c) = view.grid.cells.get(&(coord.row, coord.col)) else {
+            continue;
+        };
+        if editing == Some(coord) || w <= 2. || h <= 2. {
+            continue;
+        }
+        let (s, text, fg, bg, align) = styled(view, c, (w / (font * 0.55)) as usize);
+        let f = s.font;
+        let font = if f.size_pt > 0. {
+            font * f.size_pt as f32 / 11.
+        } else {
+            font
+        };
+        let formula = c.formula_hidden || c.formula.is_some();
+        let ink = fg.unwrap_or(if matches!(c.value, CellValue::Error(_)) {
+            [220, 60, 60, 255]
+        } else if formula {
+            p.ctx_accent
+        } else {
+            p.ink
+        });
+        if let Some(fill) = bg.or(view.is_protected.then_some(p.btn_hover)) {
+            ctx.surf.fill_rect([x + 1., y + 1., w - 1., h - 1.], fill)
+        }
+        let b = s.border;
+        for (edge, r) in [
+            (b.top, [x, y, w, 1.]),
+            (b.bottom, [x, y + h - 1., w, 1.]),
+            (b.left, [x, y, 1., h]),
+            (b.right, [x + w - 1., y, 1., h]),
+        ] {
+            if edge.style != BorderLineStyle::None {
                 ctx.surf
-                    .fill_rect([x + 1., y + 1., w - 1., h - 1.], p.btn_hover);
-            }
-            if formula {
-                ctx.surf.fill_rect(
-                    [x + 1., y + 1., (font * 0.35).min(w - 1.), (h - 1.).min(2.)],
-                    p.ctx_accent,
-                );
-            }
-            let pad = (font * 0.25).round().max(1.);
-            let mut left = x + pad;
-            if stale {
-                label(
-                    ctx,
-                    "~",
-                    [left, y, font.min(w - pad), h],
-                    font,
-                    p.badge_amber,
-                    0.,
-                );
-                left += font;
-            }
-            let width = x + w - pad - left;
-            let shown = cell
-                .formula
-                .as_deref()
-                .filter(|_| view.show_formulas && !cell.formula_hidden)
-                .map(|f| format!("={f}"));
-            let text = shown.as_deref().unwrap_or(&cell.display);
-            let rect = [left, y, width, h];
-            match (&cell.value, shown.is_some()) {
-                (CellValue::Number(n), false) => {
-                    let (number, measure) = fit_number(ctx, cell, *n, width, font);
-                    let shift = (width - measure).floor().max(0.);
-                    ctx.draw_text(
-                        &number,
-                        [left + shift, y, width - shift, h],
-                        font,
-                        ink,
-                        Attrs::new(),
-                    );
-                }
-                (CellValue::Bool(_) | CellValue::Error(_), false) => {
-                    label(ctx, text, rect, font, ink, 0.5)
-                }
-                _ => {
-                    let needed = ctx.measure_text(text, font, Attrs::new());
-                    let mut end = x + w;
-                    if needed > width {
-                        end = overflow_end(view.grid, geom, cell.coord, editing)
-                            .min((left + needed + pad).ceil());
-                        ctx.surf
-                            .fill_rect([x + w, y + 1., end - x - w, h - 1.], canvas);
-                    }
-                    label(ctx, text, [left, y, end - left - pad, h], font, ink, 0.);
-                }
+                    .fill_rect(r, edge.color.as_ref().and_then(rgb).unwrap_or(ink))
             }
         }
+        if formula {
+            ctx.surf.fill_rect([x + 1., y + 1., 4., 2.], p.ctx_accent);
+        }
+        let attrs = Attrs::new()
+            .family(Family::Name(&f.name))
+            .weight(if f.bold { Weight::BOLD } else { Weight::NORMAL })
+            .style(if f.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            });
+        let mut width = (w - 6.).max(1.);
+        let mut text = text;
+        if let CellValue::Number(n) = c.value {
+            if text == c.display {
+                text = fit_number(ctx, c, n, width, font).0.into_owned();
+            }
+        }
+        if !merged
+            && !s.alignment.wrap_text
+            && align == 0.
+            && ctx.measure_text(&text, font, attrs.clone()) > width
+        {
+            width = overflow_end(view.grid, geom, coord, editing) - x - 6.;
+        }
+        let lines = if s.alignment.wrap_text {
+            bitefoundry_tui_chrome::wrap_plain_text(&text, (width / (font * 0.55)) as usize)
+        } else {
+            vec![text]
+        };
+        let line = (font * 1.2).min(h);
+        let mut top = y + (h - line * lines.len() as f32).max(0.) * vertical(s.alignment.vertical);
+        for t in lines {
+            if top >= y + h {
+                break;
+            }
+            let size = ctx.measure_text(&t, font, attrs.clone()).min(width);
+            let left = x + 3. + (width - size) * align;
+            let height = line.min(y + h - top);
+            ctx.draw_text(&t, [left, top, width, height], font, ink, attrs.clone());
+            if f.underline {
+                ctx.surf.fill_rect([left, top + height - 2., size, 1.], ink);
+            }
+            top += line;
+        }
     }
+}
+
+pub(super) fn vertical(v: bitefoundry_xlsx::VerticalAlign) -> f32 {
+    use bitefoundry_xlsx::VerticalAlign::*;
+    match v {
+        Top => 0.,
+        Center => 0.5,
+        _ => 1.,
+    }
+}
+pub(super) fn styled(
+    v: &StudioFrameView<'_>,
+    c: &CellData,
+    width: usize,
+) -> (
+    bitefoundry_xlsx::ResolvedStyle,
+    String,
+    Option<Rgba>,
+    Option<Rgba>,
+    f32,
+) {
+    let s = v
+        .session
+        .cell_style(v.active_sheet_id, c.coord)
+        .unwrap_or_default();
+    let data = bitefoundry_xlsx::format::format_cell_styled(
+        &c.value,
+        s.num_fmt.as_deref().or(c.num_fmt.as_deref()),
+        v.session.date1904(),
+    );
+    let fg = data.color.as_ref().or(s.font.color.as_ref()).and_then(rgb);
+    let bg = s
+        .fill
+        .fg_color
+        .as_ref()
+        .or(s.fill.bg_color.as_ref())
+        .and_then(rgb);
+    let shown = c
+        .formula
+        .as_deref()
+        .filter(|_| v.show_formulas && !c.formula_hidden);
+    let mut text = if let Some(f) = shown {
+        format!("={f}")
+    } else if let Some((a, b)) = data.accounting_split {
+        format!("{a}{b:>n$}", n = width.saturating_sub(a.width()))
+    } else {
+        data.text
+    };
+    if v.deferred_recalc && (c.formula.is_some() || c.formula_hidden) {
+        text.insert(0, '~');
+    }
+    let align = match s.alignment.horizontal {
+        HorizontalAlign::Center => 0.5,
+        HorizontalAlign::Right => 1.,
+        HorizontalAlign::General if shown.is_none() && matches!(c.value, CellValue::Number(_)) => {
+            1.
+        }
+        HorizontalAlign::General
+            if shown.is_none() && matches!(c.value, CellValue::Error(_) | CellValue::Bool(_)) =>
+        {
+            0.5
+        }
+        _ => 0.,
+    };
+    (s, text, fg, bg, align)
 }
 
 // The editor can be shorter than one terminal row and start between terminal
