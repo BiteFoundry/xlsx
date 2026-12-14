@@ -35,13 +35,18 @@ bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", ta
 bitefoundry-pixel-ui = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
 bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1", default-features = false, features = ["cli", "desktop"] }
 bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1", features = ["mcp"] }
+bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1", features = ["bundled"] }
 bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
 bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
 bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.13.1" }
 bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.15.0", features = ["calc", "serde", "tui"] }
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
+dirs = "6"
+frizbee = "0.13"
+ignore = "0.4"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+rusqlite = "0.43"
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
