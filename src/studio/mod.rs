@@ -243,6 +243,151 @@ impl StudioApp {
             frame.set_cursor_position(pos);
         }
     }
+
+    fn paint_pixel_regions(
+        &mut self,
+        compositor: &mut PixelCompositor<5>,
+        protocol: Protocol,
+        cell: (u16, u16),
+    ) -> Option<PixelPaintOutcome> {
+        let layout = StudioLayout::compute(self.area, &self.ui);
+        let rects = [
+            layout.top,
+            layout.left,
+            layout.grid,
+            layout.sheet_tabs,
+            layout.status,
+        ];
+        let specs = std::array::from_fn(|i| RegionSpec {
+            rect: rects[i],
+            background: self.palette.chrome_bg,
+            kitty_base: SLOT_KITTY_BASES[i],
+        });
+        if !compositor.layout(specs, cell) {
+            return None;
+        }
+        let mut view = Self::view(
+            &self.session,
+            &self.ui,
+            layout,
+            &self.palette,
+            &self.styles,
+            &self.toasts,
+            &self.input,
+        );
+        let fonts = self.fonts.get_or_insert_with(StudioFonts::default);
+        view.mdw = Some(popovers::measure_mdw(
+            &mut fonts.fonts,
+            &self.session.normal_font_spec(),
+        ));
+        let mut cursor = None;
+        for (slot, area) in rects.into_iter().enumerate() {
+            if area.is_empty() {
+                continue;
+            }
+            let region = compositor.region_mut(slot);
+            let safe_height = region.safe_height(protocol);
+            let mut surf = region.surface();
+            let mut ctx = DrawCtx {
+                surf: &mut surf,
+                palette: view.palette,
+                fonts: &mut fonts.fonts,
+                swash: &mut fonts.swash,
+            };
+            let hits = &mut self.hits;
+            match slot {
+                SLOT_TOP => {
+                    cursor = chrome::render_top(&mut ctx, area, cell, &view, &mut self.editor, hits)
+                }
+                SLOT_LEFT => chrome::render_left(&mut ctx, area, cell, &view, hits),
+                SLOT_GRID => {
+                    cursor = grid_pixel::render_grid(
+                        &mut ctx,
+                        area,
+                        cell,
+                        safe_height,
+                        &view,
+                        &mut self.editor,
+                        &mut self.geom,
+                        self.input.scroll_state(),
+                        hits,
+                    )
+                    .or(cursor);
+                    grid_pixel::pixel_overlays(&mut ctx, &view, &self.geom, hits);
+                }
+                SLOT_SHEET_TABS => chrome::render_sheet_tabs(&mut ctx, area, cell, &view, hits),
+                SLOT_STATUS => chrome::render_status(&mut ctx, area, cell, &view, hits),
+                _ => unreachable!(),
+            }
+        }
+        if let Some(rect) = layout.drawer_overlay.filter(|r| !r.is_empty()) {
+            if !compositor.composite_overlay(rect, |surf| {
+                let mut surf = surf;
+                let mut ctx = DrawCtx {
+                    surf: &mut surf,
+                    palette: view.palette,
+                    fonts: &mut fonts.fonts,
+                    swash: &mut fonts.swash,
+                };
+                chrome::render_drawer_overlay(&mut ctx, rect, cell, &view, &mut self.hits)
+            }) {
+                return None;
+            }
+        }
+        let cut = view.modal.map(|m| text_ui::modal_rect(self.area, m));
+        Some(PixelPaintOutcome {
+            cursor,
+            modal_cut: cut,
+        })
+    }
+
+    /// Composite all five HiDPI studio regions into one contiguous RGBA image.
+    pub fn render_pixel_rgba(
+        &mut self,
+        area: Rect,
+        cell: (u16, u16),
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        if area.is_empty() || cell.0 == 0 || cell.1 == 0 {
+            return None;
+        }
+        self.area = area;
+        self.hits.clear();
+        self.geom = GridGeom::default();
+        self.editor.cursor = None;
+        let mut compositor = PixelCompositor::<5>::default();
+        self.paint_pixel_regions(&mut compositor, Protocol::Kitty, cell)?;
+        let total_w = u32::from(area.width).checked_mul(u32::from(cell.0))?;
+        let total_h = u32::from(area.height).checked_mul(u32::from(cell.1))?;
+        let mut out = Vec::with_capacity((total_w as usize) * (total_h as usize) * 4);
+        for _ in 0..(total_w as usize) * (total_h as usize) {
+            out.extend_from_slice(&self.palette.chrome_bg);
+        }
+        for slot in 0..5 {
+            let region = compositor.region(slot);
+            if region.rect.is_empty() {
+                continue;
+            }
+            let rw = usize::from(region.rect.width) * usize::from(cell.0);
+            let rh = usize::from(region.rect.height) * usize::from(cell.1);
+            let ox = usize::from(region.rect.x - area.x) * usize::from(cell.0);
+            let oy = usize::from(region.rect.y - area.y) * usize::from(cell.1);
+            let src = region.present_rgba();
+            let stride = (total_w as usize) * 4;
+            let row_bytes = rw * 4;
+            for y in 0..rh {
+                let dst_start = (oy + y) * stride + ox * 4;
+                let src_start = y * row_bytes;
+                out[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&src[src_start..src_start + row_bytes]);
+            }
+        }
+        Some((total_w, total_h, out))
+    }
+}
+
+struct PixelPaintOutcome {
+    cursor: Option<(u16, u16)>,
+    modal_cut: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -312,94 +457,26 @@ impl Display {
             cell_px: cell,
             ..
         } = self.caps;
-        let layout = StudioLayout::compute(app.area, &app.ui);
-        let rects = [
-            layout.top,
-            layout.left,
-            layout.grid,
-            layout.sheet_tabs,
-            layout.status,
-        ];
-        let specs = std::array::from_fn(|i| RegionSpec {
-            rect: rects[i],
-            background: app.palette.chrome_bg,
-            kitty_base: SLOT_KITTY_BASES[i],
-        });
-        let compositor = &mut self.compositor;
-        if !compositor.layout(specs, cell) {
+        let Some(PixelPaintOutcome {
+            mut cursor,
+            modal_cut: cut,
+        }) = app.paint_pixel_regions(&mut self.compositor, protocol, cell)
+        else {
             return Ok(false);
-        }
-        let mut view = StudioApp::view(
-            &app.session,
-            &app.ui,
-            layout,
-            &app.palette,
-            &app.styles,
-            &app.toasts,
-            &app.input,
-        );
-        let fonts = app.fonts.get_or_insert_with(StudioFonts::default);
-        view.mdw = Some(popovers::measure_mdw(
-            &mut fonts.fonts,
-            &app.session.normal_font_spec(),
-        ));
-        let mut cursor = None;
-        for (slot, area) in rects.into_iter().enumerate() {
-            if area.is_empty() {
-                continue;
-            }
-            let region = compositor.region_mut(slot);
-            let safe_height = region.safe_height(protocol);
-            let mut surf = region.surface();
-            let mut ctx = DrawCtx {
-                surf: &mut surf,
-                palette: view.palette,
-                fonts: &mut fonts.fonts,
-                swash: &mut fonts.swash,
-            };
-            let hits = &mut app.hits;
-            match slot {
-                SLOT_TOP => {
-                    cursor = chrome::render_top(&mut ctx, area, cell, &view, &mut app.editor, hits)
-                }
-                SLOT_LEFT => chrome::render_left(&mut ctx, area, cell, &view, hits),
-                SLOT_GRID => {
-                    cursor = grid_pixel::render_grid(
-                        &mut ctx,
-                        area,
-                        cell,
-                        safe_height,
-                        &view,
-                        &mut app.editor,
-                        &mut app.geom,
-                        app.input.scroll_state(),
-                        hits,
-                    )
-                    .or(cursor);
-                    grid_pixel::pixel_overlays(&mut ctx, &view, &app.geom, hits);
-                }
-                SLOT_SHEET_TABS => chrome::render_sheet_tabs(&mut ctx, area, cell, &view, hits),
-                SLOT_STATUS => chrome::render_status(&mut ctx, area, cell, &view, hits),
-                _ => unreachable!(),
-            }
-        }
-        if let Some(rect) = layout.drawer_overlay.filter(|r| !r.is_empty()) {
-            if !compositor.composite_overlay(rect, |surf| {
-                let mut surf = surf;
-                let mut ctx = DrawCtx {
-                    surf: &mut surf,
-                    palette: view.palette,
-                    fonts: &mut fonts.fonts,
-                    swash: &mut fonts.swash,
-                };
-                chrome::render_drawer_overlay(&mut ctx, rect, cell, &view, &mut app.hits)
-            }) {
-                return Ok(false);
-            }
-        }
-        let cut = view.modal.map(|m| text_ui::modal_rect(app.area, m));
-        compositor.emit(out, protocol, &mut self.tracker, cut.as_slice())?;
+        };
+        self.compositor
+            .emit(out, protocol, &mut self.tracker, cut.as_slice())?;
         if let Some(rect) = cut.filter(|r| is_safe_terminal_area(*r)) {
+            let layout = StudioLayout::compute(app.area, &app.ui);
+            let view = StudioApp::view(
+                &app.session,
+                &app.ui,
+                layout,
+                &app.palette,
+                &app.styles,
+                &app.toasts,
+                &app.input,
+            );
             let mut buf = Buffer::empty(rect);
             cursor = text_ui::render_modal(&mut buf, rect, &view, &mut app.editor, &mut app.hits);
             write_cells(out, &buf, self.prev_modal_buf.as_ref(), view.palette)?;
