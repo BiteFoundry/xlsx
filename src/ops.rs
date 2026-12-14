@@ -14,15 +14,20 @@ use bitefoundry_runtime::{
     canonicalize_existing_ancestor, strip_verbatim_prefix, write_atomic_no_follow, FileStamp,
 };
 use bitefoundry_xlsx::{
-    col_to_letters, CellCoord, CellRange, CellValue, ClearKind, EditOptions, EditOutcome,
-    EditValue, SetCellOutcome, SheetInfo, SheetTarget, WorkbookInfo, XlsxEdit, XlsxError,
-    XlsxWorkbook,
+    col_to_letters, CellCoord, CellRange, CellValue, ClearKind, EditOptions, EditValue,
+    SetCellOutcome, SheetInfo, SheetTarget, WorkbookInfo, XlsxEdit, XlsxError, XlsxWorkbook,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[path = "session.rs"]
 pub mod session;
+// Workbook access remains under ops, including the transport-independent planners.
+#[path = "api/read.rs"]
+pub(crate) mod read;
+#[path = "api/write.rs"]
+pub(crate) mod write;
+
 pub use session::{
     ExternalChangeStatus, OverwritePolicy, SaveOutcome, SessionError, SessionPosition,
     SheetTabInfo, WorkbookSession, MAX_UNDO_STEPS,
@@ -52,7 +57,26 @@ impl std::error::Error for OpsError {}
 
 impl From<XlsxError> for OpsError {
     fn from(e: XlsxError) -> Self {
+        if let XlsxError::MergeDataLoss {
+            ref losing_coords, ..
+        } = e
+        {
+            return Self::BadRequest(format!("{e}: {losing_coords:?}. Retry with confirm: true"));
+        }
         Self::BadRequest(e.to_string())
+    }
+}
+
+impl From<SessionError> for OpsError {
+    fn from(err: SessionError) -> Self {
+        match err {
+            SessionError::File(e) => e,
+            SessionError::Engine(e) => e.into(),
+            SessionError::MergeDataLoss { losing_coords, .. } => Self::BadRequest(format!(
+                "merge would discard {losing_coords:?}. Retry with confirm: true"
+            )),
+            other => Self::BadRequest(other.to_string()),
+        }
     }
 }
 
@@ -94,6 +118,7 @@ pub struct GetResult {
     #[serde(skip)]
     pub bounds: CellRange,
     pub cells: Vec<CellView>,
+    pub total: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,6 +126,8 @@ pub struct SetResult {
     pub output: String,
     #[serde(flatten)]
     pub outcome: SetCellOutcome,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Path as shown to users, without the Windows `\\?\` prefix that `--root` resolution adds.
@@ -172,10 +199,27 @@ pub fn list_sheets(path: &Path) -> Result<Vec<String>> {
 
 pub fn get(path: &Path, address: &str, mode: Mode) -> Result<GetResult> {
     let wb = open(path)?;
+    let (address, start) = address
+        .rsplit_once('@')
+        .and_then(|(address, coord)| Some((address, Some(CellCoord::from_a1(coord)?))))
+        .unwrap_or((address, None));
     let target = target(&wb, address)?;
-    let cells = wb
-        .get_range(&target)?
+    let range = target.range;
+    if let Some(c) = start {
+        if !(range.start.row..=range.end.row).contains(&c.row)
+            || !(range.start.col..=range.end.col).contains(&c.col)
+        {
+            return Err(OpsError::BadRequest(
+                "cursor outside requested range".into(),
+            ));
+        }
+    }
+    let mut data = wb.get_range(&target)?;
+    data.sort_unstable_by_key(|cell| cell.coord);
+    let total = data.len();
+    let cells = data
         .into_iter()
+        .filter(|c| start.is_none_or(|s| c.coord >= s))
         .map(|cell| CellView {
             coord: cell.coord,
             address: cell.coord.to_a1(),
@@ -189,6 +233,7 @@ pub fn get(path: &Path, address: &str, mode: Mode) -> Result<GetResult> {
         bounds: target.range,
         sheet: target.sheet,
         cells,
+        total,
     })
 }
 
@@ -262,9 +307,13 @@ impl BatchEditItem {
 pub struct BatchEditResult {
     pub output: String,
     #[serde(flatten)]
-    pub outcome: EditOutcome,
+    pub outcome: bitefoundry_xlsx::EditOutcome,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
+/// Typed set/clear fast path. Mixed batches additionally stage structural edits
+/// in write::plan_edits before using the same atomic update.
 pub fn edit(
     scope: &PathScope,
     path: &Path,
@@ -272,7 +321,7 @@ pub fn edit(
     output: Option<&Path>,
     options: EditOptions,
 ) -> Result<BatchEditResult> {
-    let (output, outcome) = scope.update(path, output, |wb| {
+    let (output, outcome, warnings) = scope.update(path, output, |wb| {
         let edits = items
             .into_iter()
             .enumerate()
@@ -283,7 +332,11 @@ pub fn edit(
             .collect::<Result<Vec<_>>>()?;
         Ok(wb.apply_edits_bytes(&edits, options)?)
     })?;
-    Ok(BatchEditResult { output, outcome })
+    Ok(BatchEditResult {
+        output,
+        outcome,
+        warnings,
+    })
 }
 
 /// Converts a JSON `value` (MCP / HTTP) into an edit; strings parse like CLI input.
@@ -475,7 +528,7 @@ impl PathScope {
         value: EditValue,
         output: Option<&Path>,
     ) -> Result<SetResult> {
-        let (output, outcome) = self.update(path, output, |wb| {
+        let (output, outcome, warnings) = self.update(path, output, |wb| {
             let target = target(wb, address)?;
             if !target.range.is_single() {
                 return Err(OpsError::BadRequest(format!(
@@ -484,7 +537,11 @@ impl PathScope {
             }
             Ok(wb.set_cell_bytes(&target.sheet, target.range.start, value)?)
         })?;
-        Ok(SetResult { output, outcome })
+        Ok(SetResult {
+            output,
+            outcome,
+            warnings,
+        })
     }
 
     fn update<T>(
@@ -492,7 +549,7 @@ impl PathScope {
         raw: &Path,
         output: Option<&Path>,
         apply: impl FnOnce(&XlsxWorkbook) -> Result<(Vec<u8>, T)>,
-    ) -> Result<(String, T)> {
+    ) -> Result<(String, T, Vec<String>)> {
         let src = self.resolve_path(raw)?;
         let dst = self.write_target(output.unwrap_or(raw))?;
         let in_place = output.is_none() || canonicalize_existing_ancestor(&src) == dst.canonical;
@@ -518,7 +575,11 @@ impl PathScope {
             dst.check_not_same_file(&src)?;
         }
         write_atomic_no_follow(&dst.raw_path, &bytes)?;
-        Ok((shown(&dst.raw_path), outcome))
+        let mut warnings = dst.refresh();
+        if is_macro_format_mismatch(Some(&src), &dst.raw_path) {
+            warnings.push("Saving .xlsm as .xlsx can lose macros".into())
+        }
+        Ok((shown(&dst.raw_path), outcome, warnings))
     }
 }
 
@@ -579,6 +640,17 @@ impl WriteTarget {
         })
     }
 
+    fn refresh(&self) -> Vec<String> {
+        use crate::index::{default_db_path, XlsxIndex};
+        if default_db_path().is_file()
+            && XlsxIndex::open_default()
+                .and_then(|db| db.reindex_file(&self.scope, &self.raw_path))
+                .is_err()
+        {
+            return vec!["Workbook saved, but the search index could not be refreshed".into()];
+        }
+        vec![]
+    }
     fn recheck(&self) -> Result<()> {
         if self.scope.write_target(&self.raw_path)?.canonical != self.canonical {
             return Err(changed());
@@ -589,6 +661,8 @@ impl WriteTarget {
 
 #[derive(Debug, Serialize)]
 pub struct NewResult {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub output: String,
 }
 
@@ -601,6 +675,7 @@ pub fn new_workbook(dst: &WriteTarget) -> Result<NewResult> {
     dst.recheck()?;
     create_exclusive(dst, wb.source_bytes())?;
     Ok(NewResult {
+        warnings: dst.refresh(),
         output: shown(&dst.raw_path),
     })
 }

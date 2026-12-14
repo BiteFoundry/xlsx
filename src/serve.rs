@@ -2,11 +2,19 @@
 
 use std::{path::Path, sync::Arc};
 
+use crate::{
+    api::{
+        self,
+        schemas::{Method, SPECS},
+    },
+    mcp::{XlsxMcp, SERVER_NAME},
+    ops::{OpsError, PathScope},
+};
 use anyhow::Result;
 use axum::{
     extract::{
         rejection::{JsonRejection, QueryRejection},
-        Query, State,
+        MatchedPath, Query, State,
     },
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -15,63 +23,13 @@ use axum::{
 use bitefoundry_serve::{
     bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
 };
-use bitefoundry_xlsx::EditOptions;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-
-use crate::{
-    mcp::{XlsxMcp, SERVER_NAME},
-    ops::{self, BatchEditItem, Mode, OpsError, PathScope},
-};
-
+use serde_json::Value;
 #[derive(Clone)]
 struct AppState {
     scope: PathScope,
     read_only: bool,
+    max_output_chars: usize,
 }
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PathQuery {
-    path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GetQuery {
-    path: String,
-    address: String,
-    #[serde(default)]
-    mode: Mode,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetBody {
-    path: String,
-    address: String,
-    value: Value,
-    output_path: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewBody {
-    output_path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditBody {
-    path: String,
-    edits: Vec<BatchEditItem>,
-    output_path: Option<String>,
-    #[serde(default)]
-    strip_signatures: bool,
-    #[serde(default)]
-    force_unprotect: bool,
-}
-
 impl From<OpsError> for ApiError {
     fn from(err: OpsError) -> Self {
         match err {
@@ -84,117 +42,107 @@ impl From<OpsError> for ApiError {
 }
 
 type Reply = Result<Response, ApiError>;
-type RequestQuery<T> = Result<Query<T>, QueryRejection>;
 
-fn bad_query(error: QueryRejection) -> ApiError {
-    ApiError::bad_request(error.body_text())
-}
-
-async fn blocking<T: Serialize>(
-    op: impl FnOnce() -> Result<T, OpsError> + Send + 'static,
-) -> Reply {
-    tokio::task::spawn_blocking(move || Ok(Json(op()?).into_response()))
-        .await
-        .map_err(|_| ApiError::internal("workbook task failed"))?
-}
-
+type Body = Result<Json<Value>, JsonRejection>;
 impl AppState {
-    fn write<T>(&self, body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
-        if self.read_only {
-            return Err(ApiError::forbidden("server is running with --read-only"));
-        }
+    fn read_json(&self, body: Body) -> Result<Value, ApiError> {
         body.map(|Json(b)| b)
             .map_err(|e| ApiError::bad_request(e.body_text()))
     }
+    fn write(&self, body: Body) -> Result<Value, ApiError> {
+        if self.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
+        }
+        self.read_json(body)
+    }
+    async fn run(self, route: MatchedPath, args: Value) -> Reply {
+        tokio::task::spawn_blocking(move || {
+            let output = api::execute(
+                &self.scope,
+                route.as_str().trim_start_matches("/api/"),
+                &args,
+                self.max_output_chars,
+            )?;
+            Ok(Json(output.structured_content).into_response())
+        })
+        .await
+        .map_err(|_| ApiError::internal("workbook task failed"))?
+    }
 }
 
-/// Unhardened router; [`run`] serves it through `bind_and_serve` (Host, Origin and Bearer guards).
 pub fn router(scope: PathScope, read_only: bool) -> Router {
+    router_with_budget(scope, read_only, bitefoundry_mcp::DEFAULT_MAX_OUTPUT_CHARS)
+}
+pub fn router_with_budget(scope: PathScope, read_only: bool, max_output_chars: usize) -> Router {
     let mcp = mcp_router(
-        default_http_mcp_config(SERVER_NAME, env!("CARGO_PKG_VERSION")).with_read_only(read_only),
-        Arc::new(XlsxMcp::new(scope.clone())),
+        default_http_mcp_config(SERVER_NAME, env!("CARGO_PKG_VERSION"))
+            .with_read_only(read_only)
+            .with_max_output_chars(max_output_chars),
+        Arc::new(XlsxMcp::new(scope.clone()).with_max_output_chars(max_output_chars)),
     );
-    Router::new()
-        .route("/api/info", get(http_info))
-        .route("/api/list-sheets", get(http_list_sheets))
-        .route("/api/new", post(http_new))
-        .route("/api/edit", post(http_edit))
-        .route("/api/get", get(http_get))
-        .route("/api/set", post(http_set))
-        .with_state(AppState { scope, read_only })
-        .merge(mcp)
-}
-
-async fn http_info(State(state): State<AppState>, query: RequestQuery<PathQuery>) -> Reply {
-    let Query(q) = query.map_err(bad_query)?;
-    blocking(move || ops::info(&state.scope.resolve(&q.path)?)).await
-}
-
-async fn http_list_sheets(State(state): State<AppState>, query: RequestQuery<PathQuery>) -> Reply {
-    let Query(q) = query.map_err(bad_query)?;
-    blocking(move || {
-        let sheets = ops::list_sheets(&state.scope.resolve(&q.path)?)?;
-        Ok(json!({"sheets":sheets}))
+    let mut app = Router::new();
+    for &(name, method, ..) in SPECS {
+        let handler = match method {
+            Method::Get => get(http_get),
+            Method::Read => post(http_read),
+            Method::Write => post(http_write),
+        };
+        app = app.route(&format!("/api/{name}"), handler);
+    }
+    app.with_state(AppState {
+        scope,
+        read_only,
+        max_output_chars,
     })
-    .await
+    .merge(mcp)
 }
-
-async fn http_get(State(state): State<AppState>, query: RequestQuery<GetQuery>) -> Reply {
-    let Query(q) = query.map_err(bad_query)?;
-    blocking(move || ops::get(&state.scope.resolve(&q.path)?, &q.address, q.mode)).await
-}
-
-async fn http_set(
-    State(state): State<AppState>,
-    body: Result<Json<SetBody>, JsonRejection>,
+async fn http_get(
+    State(s): State<AppState>,
+    route: MatchedPath,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Reply {
-    let b = state.write(body)?;
-    blocking(move || {
-        state.scope.set(
-            Path::new(&b.path),
-            &b.address,
-            ops::edit_value(&b.value)?,
-            b.output_path.as_deref().map(Path::new),
-        )
-    })
-    .await
+    let Query(pairs) = query.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let mut args = serde_json::Map::new();
+    for (k, v) in pairs {
+        let value = if k == "offset" {
+            Value::from(
+                v.parse::<usize>()
+                    .map_err(|_| ApiError::bad_request("invalid offset"))?,
+            )
+        } else {
+            Value::String(v)
+        };
+        if args.insert(k, value).is_some() {
+            return Err(ApiError::bad_request("duplicate parameter"));
+        }
+    }
+    s.run(route, Value::Object(args)).await
 }
-
-async fn http_new(
-    State(state): State<AppState>,
-    body: Result<Json<NewBody>, JsonRejection>,
-) -> Reply {
-    let b = state.write(body)?;
-    blocking(move || ops::new_workbook(&state.scope.resolve_write(&b.output_path)?)).await
+async fn http_read(State(s): State<AppState>, route: MatchedPath, body: Body) -> Reply {
+    let args = s.read_json(body)?;
+    s.run(route, args).await
 }
-
-async fn http_edit(
-    State(state): State<AppState>,
-    body: Result<Json<EditBody>, JsonRejection>,
-) -> Reply {
-    let b = state.write(body)?;
-    blocking(move || {
-        ops::edit(
-            &state.scope,
-            Path::new(&b.path),
-            b.edits,
-            b.output_path.as_deref().map(Path::new),
-            EditOptions {
-                strip_signatures: b.strip_signatures,
-                force_unprotect: b.force_unprotect,
-            },
-        )
-    })
-    .await
+async fn http_write(State(s): State<AppState>, route: MatchedPath, body: Body) -> Reply {
+    let args = s.write(body)?;
+    s.run(route, args).await
 }
-
-pub async fn run(host: String, port: u16, read_only: bool, root: Option<&Path>) -> Result<()> {
+pub async fn run(
+    host: String,
+    port: u16,
+    read_only: bool,
+    root: Option<&Path>,
+    max_output_chars: usize,
+) -> Result<()> {
     let opts = ServeOptions {
         bind: host,
         port,
         ..ServeOptions::default()
     };
-    let bound = bind_and_serve(router(PathScope::new(root)?, read_only), &opts).await?;
+    let bound = bind_and_serve(
+        router_with_budget(PathScope::new(root)?, read_only, max_output_chars),
+        &opts,
+    )
+    .await?;
     eprintln!("xlsx listening on http://{}", bound.local_addr());
     if let Some(token) = bound.auth().token() {
         eprintln!("bearer token: {token}");

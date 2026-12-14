@@ -955,7 +955,7 @@ fn literal(v: &CellValue) -> EditValue {
     }
 }
 
-fn plan(
+pub(crate) fn plan(
     session: &WorkbookSession,
     table: &ClipTable,
     internal: Option<&InternalClip>,
