@@ -96,13 +96,13 @@ pub fn render_grid(
 
 pub(super) fn project(v: &StudioFrameView<'_>, g: &mut GridGeom, w: u16, h: u16, scale: f64) {
     let state = v.view;
-    let axis = |row, base| {
+    let axis = |row, base, text: bool, scale: f64| {
         let (sizes, hidden, unit) = if row {
             (&state.row_heights, &state.hidden_rows, 20.)
         } else {
             (&state.col_widths, &state.hidden_cols, 7.)
         };
-        let text = g.cell == (1, 1);
+
         let convert = |px: f64| if text { px / unit } else { px * scale };
         let overrides = sizes.iter().map(|(&i, &s)| {
             let size = match v.mdw {
@@ -134,12 +134,14 @@ pub(super) fn project(v: &StudioFrameView<'_>, g: &mut GridGeom, w: u16, h: u16,
         )
     };
     let (x, y) = (g.header_width as u16, g.header_height as u16);
-    let f = super::geom::FreezeGeom::new(
-        Rect::new(x, y, w - x, h - y),
-        state,
-        &axis(true, 20.),
-        &axis(false, 72.),
-    );
+    let text = g.cell == (1, 1);
+    let (rows, cols) = (axis(true, 20., text, scale), axis(false, 72., text, scale));
+    let f = super::geom::FreezeGeom::new(Rect::new(x, y, w - x, h - y), state, &rows, &cols);
+    g.axes = Some((
+        axis(false, if text { 70. } else { 72. }, false, 1.),
+        axis(true, 20., false, 1.),
+        scale as f32,
+    ));
     g.rows = f.rows;
     g.cols = f.cols;
     g.merges.clone_from(&state.merges);
@@ -329,12 +331,415 @@ pub(super) fn overlays(
         button(1, bottom, area.width - 2, &msg, PopoverArea)
     }
 }
+pub(super) enum Canvas<'a, 'b> {
+    Pixel(&'a mut DrawCtx<'b>),
+    Text(&'a mut ratatui::buffer::Buffer),
+}
+fn blit(ctx: &mut DrawCtx<'_>, scene: &crate::export::scene::ChartScene, x: f32, y: f32) {
+    if let Ok(pix) = crate::export::scene::paint_chart_scene_pixmap(scene, 1.) {
+        for (j, row) in pix.pixels().chunks(pix.width() as usize).enumerate() {
+            for (i, px) in row.iter().enumerate().filter(|(_, p)| p.alpha() != 0) {
+                let c = px.demultiply();
+                ctx.surf.blend_mask(
+                    x as u32 + i as u32,
+                    y as u32 + j as u32,
+                    [c.red(), c.green(), c.blue(), c.alpha()],
+                    255,
+                )
+            }
+        }
+    }
+}
+pub(super) fn objects(
+    v: &StudioFrameView<'_>,
+    g: &GridGeom,
+    hits: &mut HitMap<StudioHit>,
+    mut canvas: Canvas<'_, '_>,
+) {
+    use super::{
+        charts_render as charts,
+        review_drawer::{cell_comment_badge, CommentBadgeKind::*},
+    };
+    use ratatui::style::{Modifier, Style};
+    use StudioHit::*;
+    let Some((cols, rows, z)) = &g.axes else {
+        return;
+    };
+    let area = g.area;
+    let (cw, ch) = (g.cell.0 as f32, g.cell.1 as f32);
+    let rect = |[x, y, w, h]: PxRect| {
+        let a = (x / cw) as u16;
+        let b = (y / ch) as u16;
+        Rect::new(
+            area.x.saturating_add(a),
+            area.y.saturating_add(b),
+            ((x + w) / cw).ceil() as u16 - a,
+            ((y + h) / ch).ceil() as u16 - b,
+        )
+        .intersection(area)
+    };
+    let accent = v.palette.accent;
+    let style = Style::default().fg(super::text_ui::color(accent));
+    let id = v.active_sheet_id;
+    let book = v.session;
+    let links = book.hyperlinks(id).unwrap_or_default();
+    let mut tip = None;
+    let page = (v.view_mode == super::geom::ViewMode::PageBreak)
+        .then(|| book.page_setup(id).ok())
+        .flatten();
+    for (c, r @ [x, y, w, h]) in cells(g) {
+        let t = rect(r);
+        if page.as_ref().is_some_and(|p| {
+            if p.print_area.is_empty() {
+                c.row > v.grid.max_row || c.col > v.grid.max_col
+            } else {
+                !p.print_area
+                    .iter()
+                    .any(|a| super::popovers::contains(*a, c))
+            }
+        }) {
+            match &mut canvas {
+                Canvas::Pixel(ctx) => ctx.surf.fill_rect(r, [85, 90, 105, 128]),
+                Canvas::Text(buf) => buf.set_style(
+                    t,
+                    Style::default()
+                        .bg(super::text_ui::color(v.palette.chrome_rail))
+                        .add_modifier(Modifier::DIM),
+                ),
+            }
+        }
+        if links.iter().any(|l| super::popovers::contains(l.range, c)) {
+            hits.push(t, LinkCell(c));
+            match &mut canvas {
+                Canvas::Pixel(ctx) => ctx.surf.fill_rect([x, y + h - 2., w, 1.], accent),
+                Canvas::Text(buf) => buf.set_style(t, style.add_modifier(Modifier::UNDERLINED)),
+            }
+        }
+        if let Some(b) = cell_comment_badge(&v.reviews, c) {
+            let (tag, preview) = match b {
+                Note { preview } => ("N".into(), preview),
+                Thread {
+                    replies, preview, ..
+                } => (format!("T{replies}"), preview),
+            };
+            let width = (tag.len() as u16).min(t.width);
+            let badge = Rect::new(t.right() - width, t.y, width, 1);
+            hits.push(badge, CommentBadge(c));
+            if v.hover
+                .map_or(v.view.selection.active == c, |pt| badge.contains(pt.into()))
+            {
+                tip = Some(format!("{tag} {preview}"))
+            }
+            match &mut canvas {
+                Canvas::Pixel(ctx) => label(
+                    ctx,
+                    &tag,
+                    [x + w - width as f32 * cw, y, width as f32 * cw, ch],
+                    ch * 0.7,
+                    v.palette.ctx_accent,
+                    0.,
+                ),
+                Canvas::Text(buf) => {
+                    buf.set_stringn(badge.x, badge.y, tag, width as usize, style);
+                }
+            }
+        }
+    }
+    for group in book.sparklines(id).unwrap_or_default() {
+        let Ok(axes) = book.sparkline_axes(id, &group.id) else {
+            continue;
+        };
+        for (i, item) in group.items.iter().enumerate() {
+            let Some([x, y, w, h]) = project_range(g, CellRange::single(item.coord)) else {
+                continue;
+            };
+            match &mut canvas {
+                Canvas::Pixel(ctx) => blit(
+                    ctx,
+                    &charts::build_sparkline_scene(book.workbook(), id, &group, &axes, i, w, h),
+                    x,
+                    y,
+                ),
+                Canvas::Text(buf) => {
+                    let s = charts::sparkline_text_bars(book.workbook(), id, &group, i, w as usize);
+                    buf.set_stringn(area.x + x as u16, area.y + y as u16, s, w as usize, style);
+                }
+            }
+        }
+    }
+    if let Some(p) = page {
+        let mut ends = std::collections::BTreeSet::new();
+        use crate::export::page_plan::{PagePlan, PrintScope};
+        // Pages run down, then across. Locate visible edges without rendering the
+        // cartesian product of row and column pages on a sparse sheet.
+        let mut scopes = p
+            .print_area
+            .iter()
+            .copied()
+            .map(PrintScope::Selection)
+            .collect::<Vec<_>>();
+        if scopes.is_empty() {
+            scopes.push(PrintScope::CurrentSheet)
+        }
+        for scope in scopes {
+            let Ok(plan) = PagePlan::new(book, scope, Some(&p), None) else {
+                continue;
+            };
+            let edge = |i, row| {
+                plan.page(i)
+                    .ok()
+                    .and_then(|pg| if row { pg.rows } else { pg.cols }.last().map(|b| b.index))
+                    .unwrap_or_default()
+            };
+            let count = plan.page_count();
+            let first = edge(0, false);
+            let (mut down, mut hi) = (1, count);
+            while down < hi {
+                let mid = (down + hi) / 2;
+                if edge(mid, false) == first {
+                    down = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            for (row, bands, stride, n) in [
+                (true, &g.rows, 1, down),
+                (false, &g.cols, down, count / down),
+            ] {
+                let (Some(start), Some(end)) = (bands.first(), bands.last()) else {
+                    continue;
+                };
+                let (mut lo, mut hi) = (0, n);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if edge(mid * stride, row) < start.0 {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
+                }
+                for i in lo..n {
+                    let index = edge(i * stride, row);
+                    if index > end.0 {
+                        break;
+                    }
+                    ends.insert((row, index));
+                }
+            }
+        }
+        for (is_row, bands, manual) in [
+            (true, &g.rows, p.row_breaks),
+            (false, &g.cols, p.col_breaks),
+        ] {
+            for &(index, _, end) in bands {
+                let solid = manual.iter().any(|b| b.id == index);
+                if !solid && !ends.contains(&(is_row, index)) {
+                    continue;
+                }
+                let len = if is_row { area.width } else { area.height };
+                let at = end as f32 - 1.;
+                let r = if is_row {
+                    [0., at, len as f32 * cw, 1.]
+                } else {
+                    [at, 0., 1., len as f32 * ch]
+                };
+                let t = rect(r);
+                if solid {
+                    hits.push(t, PageBreakLine { is_row, index })
+                }
+                match &mut canvas {
+                    Canvas::Pixel(ctx) => {
+                        if solid {
+                            ctx.surf.fill_rect(r, accent)
+                        } else {
+                            for i in (0..r[2].max(r[3]) as usize).step_by(10) {
+                                let x = i as f32;
+                                ctx.surf.fill_rect(
+                                    if is_row {
+                                        [x, at, 5., 1.]
+                                    } else {
+                                        [at, x, 1., 5.]
+                                    },
+                                    accent,
+                                )
+                            }
+                        }
+                    }
+                    Canvas::Text(buf) => {
+                        for line in t.rows() {
+                            for x in line.x..line.right() {
+                                let b = &mut buf[(x, line.y)];
+                                if is_row {
+                                    b.set_style(style.add_modifier(if solid {
+                                        Modifier::UNDERLINED
+                                    } else {
+                                        Modifier::DIM
+                                    }));
+                                    if b.symbol() == " " {
+                                        b.set_symbol(if solid { "━" } else { "┄" });
+                                    }
+                                } else {
+                                    b.set_symbol(if solid { "┃" } else { "┆" }).set_style(style);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let objects = book.charts(id).unwrap_or_default();
+    for (chart, c) in objects.iter().enumerate() {
+        let selected = v.selected_chart == Some(&c.id);
+        // Keep cells accessible in text mode even when an imported anchor covers the whole grid.
+        if let Canvas::Text(buf) = &mut canvas {
+            if area.width < 3 || chart >= area.height.saturating_sub(2) as usize {
+                break;
+            }
+            let list = Rect::new(
+                area.x + 1,
+                area.bottom() - 2 - chart as u16,
+                area.width.saturating_sub(2),
+                1,
+            );
+            let title = charts::chart_text_summary(book.workbook(), id, c, list.width as usize, 1);
+            buf.set_stringn(
+                list.x,
+                list.y,
+                format!("{} · {}", chart + 1, title[0]),
+                list.width as usize,
+                style,
+            );
+            hits.push(list, ChartObject(chart));
+            if !selected {
+                continue;
+            }
+        }
+        let a = c.anchor;
+        let at = |bands: &[AxisBand], i, off: i64, unit: f32| {
+            bands
+                .iter()
+                .find(|b| b.0 == i)
+                .map(|b| b.1 as f32 + off as f32 / 9525. * z / unit)
+        };
+        let text = g.cell == (1, 1);
+        let (ux, uy) = if text { (7., 20.) } else { (1., 1.) };
+        let (Some(x), Some(y)) = (
+            at(&g.cols, a.from_col + 1, a.from_col_off, ux),
+            at(&g.rows, a.from_row + 1, a.from_row_off, uy),
+        ) else {
+            continue;
+        };
+        let [_, _, w, h] = charts::anchor_px_rect(a, cols, rows, *z);
+        let w = (w / ux).min(area.width as f32 * cw - x);
+        let h = (h / uy).min(area.height as f32 * ch - y);
+        if w < 1. || h < 1. {
+            continue;
+        }
+        let r = [x, y, w, h];
+        let t = rect(r);
+        hits.push(t, ChartObject(chart));
+        match &mut canvas {
+            Canvas::Pixel(ctx) => {
+                let scene = super::chart_builder(book)(c, w, h);
+                blit(ctx, &scene, x, y);
+                if let Some((mx, my)) = v.hover.filter(|pt| t.contains((*pt).into())) {
+                    let hit = charts::hover_hit(
+                        &scene,
+                        (f32::from(mx - area.x) + 0.5) * cw - x,
+                        (f32::from(my - area.y) + 0.5) * ch - y,
+                    );
+                    tip = Some(hit.map_or_else(
+                        || format!("{:?} {}", c.kind, c.id),
+                        |d| {
+                            format!(
+                                "{} {} {} {}",
+                                d.series,
+                                d.category,
+                                d.value,
+                                d.address.as_deref().unwrap_or("")
+                            )
+                        },
+                    ))
+                }
+                if selected {
+                    outline(ctx, r, 2., accent)
+                }
+            }
+            Canvas::Text(buf) => {
+                let s = if selected {
+                    style.add_modifier(Modifier::REVERSED)
+                } else {
+                    style
+                };
+                for (line, msg) in t.rows().zip(charts::chart_text_summary(
+                    book.workbook(),
+                    id,
+                    c,
+                    t.width as usize,
+                    t.height as usize,
+                )) {
+                    buf.set_stringn(line.x, line.y, msg, line.width as usize, s);
+                }
+            }
+        }
+        if selected && !c.is_3d_unsupported && c.unsupported_plot.is_none() {
+            for (i, [a, b, _, _]) in charts::chart_handles(r).into_iter().enumerate() {
+                let handle = rect([
+                    (a + 3.).clamp(x, x + w - 1.),
+                    (b + 3.).clamp(y, y + h - 1.),
+                    1.,
+                    1.,
+                ]);
+                hits.push(
+                    handle,
+                    ChartHandle {
+                        chart,
+                        handle: i as u8,
+                    },
+                );
+                match &mut canvas {
+                    Canvas::Pixel(ctx) => ctx.surf.fill_rect([a, b, 6., 6.], accent),
+                    Canvas::Text(buf) => {
+                        buf[(handle.x, handle.y)].set_symbol("■").set_style(style);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(msg) = tip {
+        let y = area.height.saturating_sub(2);
+        match canvas {
+            Canvas::Pixel(ctx) => {
+                let r = [
+                    cw,
+                    y as f32 * ch,
+                    area.width.saturating_sub(2) as f32 * cw,
+                    ch,
+                ];
+                ctx.surf.fill_rect(r, v.palette.surface_elevated);
+                label(ctx, &msg, r, ch * 0.7, accent, 0.)
+            }
+            Canvas::Text(buf) => {
+                buf.set_stringn(
+                    area.x + 1,
+                    area.y + y,
+                    msg,
+                    area.width.saturating_sub(2) as usize,
+                    style,
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn pixel_overlays(
     ctx: &mut DrawCtx<'_>,
     v: &StudioFrameView<'_>,
     g: &GridGeom,
     hits: &mut HitMap<StudioHit>,
 ) {
+    objects(v, g, hits, Canvas::Pixel(ctx));
     overlays(v, g, hits, |r @ [x, y, w, h], c, t| match t {
         "" => outline(ctx, r, 2., c),
         "-" => {
@@ -547,7 +952,7 @@ fn draw_cells(
         if editing == Some(coord) || w <= 2. || h <= 2. {
             continue;
         }
-        let (s, text, fg, bg, align) = styled(view, c, (w / (font * 0.55)) as usize);
+        let (s, text, fg, bg, align, bar) = styled(view, c, (w / (font * 0.55)) as usize);
         let f = s.font;
         let font = if f.size_pt > 0. {
             font * f.size_pt as f32 / 11.
@@ -564,6 +969,16 @@ fn draw_cells(
         });
         if let Some(fill) = bg.or(view.is_protected.then_some(p.btn_hover)) {
             ctx.surf.fill_rect([x + 1., y + 1., w - 1., h - 1.], fill)
+        }
+        if let Some(bar) = bar {
+            let (start, len, axis, fill) = bar.span(w);
+            ctx.surf.fill_rect([x + start, y + 2., len, h - 4.], fill);
+            if axis > 0. {
+                ctx.surf.fill_rect(
+                    [x + axis, y, 1., h],
+                    bar.axis_color.as_ref().and_then(rgb).unwrap_or(p.ink),
+                )
+            }
         }
         let b = s.border;
         for (edge, r) in [
@@ -633,6 +1048,21 @@ pub(super) fn vertical(v: bitefoundry_xlsx::VerticalAlign) -> f32 {
         _ => 1.,
     }
 }
+impl super::rules_ui::DataBarRender {
+    pub(super) fn span(&self, w: f32) -> (f32, f32, f32, Rgba) {
+        let a = self.axis as f32 * w;
+        let d = self.fraction as f32 * w;
+        (
+            a + d.min(0.),
+            d.abs(),
+            a,
+            self.color
+                .as_ref()
+                .and_then(rgb)
+                .unwrap_or([74, 145, 220, 255]),
+        )
+    }
+}
 pub(super) fn styled(
     v: &StudioFrameView<'_>,
     c: &CellData,
@@ -643,11 +1073,17 @@ pub(super) fn styled(
     Option<Rgba>,
     Option<Rgba>,
     f32,
+    Option<super::rules_ui::DataBarRender>,
 ) {
     let s = v
         .session
         .cell_style(v.active_sheet_id, c.coord)
         .unwrap_or_default();
+    let (s, bar) = if let Some(cf) = v.cf.get(&c.coord) {
+        super::rules_ui::merge_cf_style(&s, cf)
+    } else {
+        (s, None)
+    };
     let data = bitefoundry_xlsx::format::format_cell_styled(
         &c.value,
         s.num_fmt.as_deref().or(c.num_fmt.as_deref()),
@@ -687,7 +1123,10 @@ pub(super) fn styled(
         }
         _ => 0.,
     };
-    (s, text, fg, bg, align)
+    if bar.as_ref().is_some_and(|b| !b.show_value) {
+        text.clear()
+    }
+    (s, text, fg, bg, align, bar)
 }
 
 // The editor can be shorter than one terminal row and start between terminal

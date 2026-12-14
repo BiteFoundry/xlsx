@@ -164,6 +164,16 @@ impl Chrome<'_, '_> {
                 path(&[(1, 10), (1, 2), (5, 2), (7, 4), (11, 4), (11, 10), (1, 10)]);
                 path(&[(1, 6), (11, 6)]);
             }
+            ReviewDrawer => path(&[
+                (1, 1),
+                (11, 1),
+                (11, 8),
+                (6, 8),
+                (3, 11),
+                (3, 8),
+                (1, 8),
+                (1, 1),
+            ]),
             ViewToggleSheetsDrawer => {
                 path(&[(1, 1), (11, 1), (11, 11), (1, 11), (1, 1)]);
                 path(&[(1, 4), (11, 4)]);
@@ -487,6 +497,8 @@ mod tests {
             for text in ["=1\n둘\n셋", wrapped.as_str()] {
                 let view = StudioFrameView {
                     draft: text,
+                    cf: view.cf.clone(),
+                    reviews: view.reviews.clone(),
                     ..view
                 };
                 editor.caret = text.len();
@@ -540,6 +552,8 @@ mod tests {
                 max_row: 1,
             };
             let masked = render(&StudioFrameView {
+                cf: view.cf.clone(),
+                reviews: view.reviews.clone(),
                 grid: &grid,
                 ..view
             });

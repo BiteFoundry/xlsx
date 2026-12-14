@@ -21,7 +21,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-fn color([r, g, b, _]: [u8; 4]) -> ratatui::style::Color {
+pub(super) fn color([r, g, b, _]: [u8; 4]) -> ratatui::style::Color {
     ratatui::style::Color::Rgb(r, g, b)
 }
 impl StudioFrameView<'_> {
@@ -50,6 +50,13 @@ impl StudioFrameView<'_> {
                 }
                 .into(),
             ],
+            DrawerKind::Files => vec![
+                format!("Files · {}", self.file_query.unwrap_or("Browse")),
+                "Tab Browse · F4 Path".into(),
+                "F5 Index folder".into(),
+                "F7 Clear recent".into(),
+                "F9 Clear folder index".into(),
+            ],
             DrawerKind::Names => vec!["Names".into(), "+ Add  F2 Edit  Del".into()],
             _ => vec![format!("{k:?}")],
         }
@@ -64,11 +71,35 @@ impl StudioFrameView<'_> {
                 let n = self.names_state.names.get(i)?;
                 format!("{} = {}", n.name, n.formula)
             }
-            DrawerKind::Files => self.file_entries.get(i)?.to_string_lossy().into(),
+            DrawerKind::Files => {
+                let p = self.file_entries.get(i)?;
+                if let Some(h) = self.search_hits.iter().find(|h| &h.path == p) {
+                    format!("{} {}!{} {}", h.file_name, h.sheet, h.address, h.snippet)
+                } else if p.is_absolute() {
+                    format!(
+                        "{} · {}",
+                        p.file_name()?.to_string_lossy(),
+                        p.parent()?.display()
+                    )
+                } else {
+                    p.to_string_lossy().into()
+                }
+            }
             DrawerKind::Sheets => self.visible_sheets.get(i)?.name.clone(),
-            DrawerKind::Review => return None,
+            DrawerKind::Review => {
+                use super::review_drawer::ReviewItem::*;
+                let item = self.reviews.get(i)?;
+                let desc = match item {
+                    Note(n) => format!("Note {}", n.text),
+                    Thread { root, replies } => format!("Thread +{} {}", replies.len(), root.text),
+                };
+                format!("{} {}", item.coord(), desc)
+            }
         })
     }
+}
+pub(super) fn file_action(k: DrawerKind, i: usize) -> Option<super::actions::ActionId> {
+    (k == DrawerKind::Files && i >= 2).then(|| [IndexFolder, ClearRecent, ClearFolderIndex][i - 2])
 }
 pub fn modal_rect(area: Rect, modal: &ModalView) -> Rect {
     // Chrome centers its cards with two columns and one row of breathing room.
@@ -109,6 +140,12 @@ pub fn render_text(
     };
     frame.top(view, editor);
     frame.grid(view, editor, geom);
+    super::grid_pixel::objects(
+        view,
+        geom,
+        frame.hits,
+        super::grid_pixel::Canvas::Text(frame.buf),
+    );
     super::grid_pixel::overlays(view, geom, frame.hits, |[x, y, w, h], c, t| {
         let r = Rect::new(
             geom.area.x + x as u16,
@@ -287,8 +324,17 @@ impl TextFrame<'_> {
             if v.keytips.is_some() {
                 fill_surface(self.buf, line, self.fs.bar);
             }
+            let compact = line.width < 86;
+            let collapsed = line.width < 74;
             for (id, label, key) in tabs {
-                let label = if v.keytips.is_some() {
+                let label = if compact && key == 'P' {
+                    "Layout"
+                } else {
+                    label
+                };
+                let label = if collapsed && v.keytips.is_some() && key != 'W' && key != 'H' {
+                    format!("[{key}] ")
+                } else if v.keytips.is_some() {
                     format!("[{key}]{label} ")
                 } else {
                     format!(" {label} ")
@@ -490,7 +536,8 @@ impl TextFrame<'_> {
             if c.formula.is_some() && !v.show_formulas && !c.formula_hidden {
                 text.push('ƒ');
             }
-            let (s, value, fg, bg, align) = super::grid_pixel::styled(v, c, rect.width as usize);
+            let (s, value, fg, bg, align, bar) =
+                super::grid_pixel::styled(v, c, rect.width as usize);
             if let Some(fg) = fg {
                 style = style.fg(color(fg))
             }
@@ -522,6 +569,22 @@ impl TextFrame<'_> {
                 }
                 put(self.buf, r, &t, style);
             }
+            if let Some(bar) = bar {
+                let (x, w, axis, fill) = bar.span(rect.width as f32);
+                let r = Rect::new(rect.x + x as u16, rect.y, w.round() as u16, rect.height)
+                    .intersection(rect);
+                self.buf.set_style(r, Style::default().bg(color(fill)));
+                if axis > 0. {
+                    self.buf[(rect.x + (axis as u16).min(rect.width - 1), rect.y)].set_style(
+                        Style::default().bg(color(
+                            bar.axis_color
+                                .as_ref()
+                                .and_then(super::grid_pixel::rgb)
+                                .unwrap_or(v.palette.ink),
+                        )),
+                    );
+                }
+            }
             let b = s.border;
             for (edge, x, y, ch) in [
                 (b.top, rect.right(), rect.y, "▀"),
@@ -546,6 +609,7 @@ impl TextFrame<'_> {
         for (line, (label, id, kind)) in rail.rows().zip([
             ("File", ViewToggleFilesDrawer, DrawerKind::Files),
             ("Shts", ViewToggleSheetsDrawer, DrawerKind::Sheets),
+            ("Rev", ReviewDrawer, DrawerKind::Review),
         ]) {
             let active = v.drawer.is_some_and(|d| d.kind == kind);
             put(
@@ -576,8 +640,12 @@ impl TextFrame<'_> {
         for r in content.rows() {
             put(self.buf, r, "│", fs.rule);
         }
-        for title in v.drawer_titles(drawer.kind) {
-            put(self.buf, lines.next().unwrap_or_default(), &title, fs.title);
+        for (i, title) in v.drawer_titles(drawer.kind).into_iter().enumerate() {
+            let r = lines.next().unwrap_or_default();
+            put(self.buf, r, &title, fs.title);
+            if let Some(id) = file_action(drawer.kind, i) {
+                self.hits.push(r, Action(id));
+            }
         }
         for (i, r) in (drawer.offset..).zip(lines) {
             let label = v.drawer_label(drawer.kind, i);
@@ -811,7 +879,9 @@ pub fn render_modal(
             let fs = FrameStyles::from_semantic(styles);
             let (title, items, selected): (String, Vec<String>, usize) = match m {
                 Input(id, s) => {
-                    let title = if *id == SheetRename {
+                    let title = if *id == ImportCsv {
+                        "Import CSV · path"
+                    } else if *id == SheetRename {
                         "Rename sheet"
                     } else {
                         "Name = Sheet!A1"
@@ -892,16 +962,127 @@ pub fn render_modal(
                         .collect();
                     (format!("Error checking · {}", e.message), rows, e.selected)
                 }
-                CfRulesManager(_)
-                | ValidationEditor(_)
-                | ValidationDropdown(_)
-                | CommentEditor(_)
-                | HyperlinkEditor(_)
-                | ChartInspector(_)
-                | ProtectionDialog(_)
-                | PrintPreview(_)
-                | ExportDialog(_)
-                | CsvImportDialog(_) => return None,
+                CfRulesManager(d) => (
+                    "Conditional formatting · + Bar  c Scale  ← → Priority  Space Stop  Del".into(),
+                    d.rules
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{} {:?} Stop={} {}",
+                                r.priority,
+                                r.kind,
+                                r.stop_if_true,
+                                r.ranges
+                                    .iter()
+                                    .copied()
+                                    .map(ops::range_a1)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        })
+                        .collect(),
+                    d.selected,
+                ),
+                ValidationEditor(d) => (
+                    format!(
+                        "Validation {:?} · Tab {:?} · Del remove",
+                        d.rule.kind, d.rule.error_style
+                    ),
+                    vec![
+                        format!("{}▏", d.rule.formula1.as_deref().unwrap_or("")),
+                        "Enter comma-separated options or a range for lists".into(),
+                    ],
+                    0,
+                ),
+                ValidationDropdown(d) => ("Validation list".into(), d.options.clone(), d.selected),
+                CommentEditor(d) => (
+                    format!("Comment · {:?} · {} · F4 Resolve · Del", d.mode, d.author),
+                    vec![format!("{}▏", d.text)],
+                    0,
+                ),
+                HyperlinkEditor(d) => (
+                    "Hyperlink · URL or #Sheet!A1 · Del remove".into(),
+                    vec![format!("{}▏", d.link.target.as_deref().unwrap_or(""))],
+                    0,
+                ),
+                ChartInspector(d) => {
+                    let mut lines = vec![format!(
+                        "Title  {}▏",
+                        d.chart.title.as_deref().unwrap_or("")
+                    )];
+                    lines.extend(super::charts_render::chart_text_summary(
+                        view.session.workbook(),
+                        view.active_sheet_id,
+                        &d.chart,
+                        70,
+                        14,
+                    ));
+                    (
+                        format!("Chart · Tab {:?} · F4 By rows {}", d.chart.kind, d.by_rows),
+                        lines,
+                        0,
+                    )
+                }
+                ProtectionDialog(d) => (
+                    "Protection · Confirm changes with Enter".into(),
+                    vec![format!(
+                        "s Sheet {} · w Workbook structure {}",
+                        d.sheet.protected, d.workbook.lock_structure
+                    )]
+                    .into_iter()
+                    .chain(wrap_plain_text(&d.summary(), 65))
+                    .collect(),
+                    0,
+                ),
+                PrintPreview(d) => {
+                    let diagram = d
+                        .plan(view.session, Some(&super::chart_builder(view.session)))
+                        .and_then(|p| d.diagram(&p))
+                        .unwrap_or_else(|e| e.to_string());
+                    (
+                        "Print preview · ← → Page · e Export · p Print page · a Print all".into(),
+                        diagram.lines().map(str::to_owned).collect(),
+                        0,
+                    )
+                }
+                ExportDialog(d) => {
+                    let mut lines = vec![
+                        format!("{}▏", d.path),
+                        format!(
+                            "F2 All pages · F3 Escape formulas {} · F4 Overwrite {}",
+                            d.text.escape_formulas, d.overwrite
+                        ),
+                    ];
+                    if matches!(
+                        d.format,
+                        super::print_preview::ExportFormat::Csv
+                            | super::print_preview::ExportFormat::Tsv
+                            | super::print_preview::ExportFormat::Gfm
+                    ) {
+                        let mut r = view.view.selection.range;
+                        r.end.row = r.end.row.min(r.start.row + 4);
+                        r.end.col = r.end.col.min(r.start.col + 6);
+                        lines.extend(
+                            d.sample(view.session, r)
+                                .unwrap_or_else(|e| e.to_string())
+                                .lines()
+                                .map(str::to_owned),
+                        );
+                    }
+                    (
+                        format!("Export · Tab {:?} · Destination path", d.format),
+                        lines,
+                        0,
+                    )
+                }
+                CsvImportDialog(d) => (
+                    "Import CSV · Preview".into(),
+                    match d.preview(view.session) {
+                        Ok(rows) => rows.iter().map(|r| format!("{r:?}")).collect(),
+                        Err(e) => vec![e.to_string()],
+                    },
+                    0,
+                ),
                 _ => unreachable!(),
             };
             fill_surface(buf, area, fs.sidebar);

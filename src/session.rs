@@ -177,6 +177,7 @@ struct State {
 }
 
 struct HistoryEntry {
+    paste_format: Option<Box<HistoryEntry>>,
     label: &'static str,
     before: State,
     after: State,
@@ -188,6 +189,26 @@ struct HistoryEntry {
 impl HistoryEntry {
     /// Return touched edits for incremental refresh, or None for a full grid rebuild.
     fn apply(&self, wb: &mut XlsxWorkbook, redo: bool) -> Result<Option<(&[XlsxEdit], &CalcDiff)>> {
+        if let Some(style) = &self.paste_format {
+            let (first, last) = if redo {
+                (self, style.as_ref())
+            } else {
+                (style.as_ref(), self)
+            };
+            first.apply_one(wb, redo)?;
+            if let Err(e) = last.apply_one(wb, redo) {
+                first.apply_one(wb, !redo)?;
+                return Err(e);
+            }
+            return Ok(None);
+        }
+        self.apply_one(wb, redo)
+    }
+    fn apply_one(
+        &self,
+        wb: &mut XlsxWorkbook,
+        redo: bool,
+    ) -> Result<Option<(&[XlsxEdit], &CalcDiff)>> {
         match &self.replay {
             BatchReplay::PartDelta {
                 before,
@@ -217,6 +238,10 @@ impl HistoryEntry {
 }
 
 pub struct WorkbookSession {
+    #[cfg(test)]
+    pub(crate) calc_calls: (usize, usize),
+    // Clipboard selects the trusted HTML/internal/TSV plan before calling apply_edits.
+    pub(crate) paste_plan: Option<Vec<XlsxEdit>>,
     wb: XlsxWorkbook,
     calc: Option<CalcSession>,
     path: Option<PathBuf>,
@@ -269,6 +294,9 @@ impl WorkbookSession {
             },
         };
         Ok(Self {
+            #[cfg(test)]
+            calc_calls: (0, 0),
+            paste_plan: None,
             disk_source_bytes: wb.source_bytes().to_owned(),
             wb,
             calc: None,
@@ -516,6 +544,10 @@ impl WorkbookSession {
         opts: EditOptions,
         after: SessionPosition,
     ) -> Result<()> {
+        if let Some(plan) = &mut self.paste_plan {
+            plan.extend_from_slice(edits);
+            return Ok(());
+        }
         let mut calc = self.calc.take();
         // Non-cell batches are staged and evaluated once on the final grid by the engine.
         if edits
@@ -540,6 +572,11 @@ impl WorkbookSession {
         let diff = if formats || plain_1904 {
             CalcDiff::default()
         } else {
+            #[cfg(test)]
+            {
+                self.calc_calls.0 += usize::from(calc.is_none());
+                self.calc_calls.1 += 1;
+            }
             if calc.is_none() {
                 calc = Some(CalcSession::open(&self.wb).map_err(evaluation_error)?);
             }
@@ -550,6 +587,44 @@ impl WorkbookSession {
         };
         self.commit(edits, diff, opts, after)?;
         self.calc = calc;
+        Ok(())
+    }
+
+    /// Keep the warm cell evaluator for a uniformly styled paste. The engine stages
+    /// mixed edits one by one, so apply the rectangle once and replay both as one step.
+    pub(crate) fn paste_rectangle(
+        &mut self,
+        values: &[XlsxEdit],
+        format: XlsxEdit,
+        after: SessionPosition,
+    ) -> Result<()> {
+        let wb = XlsxWorkbook::from_bytes(self.wb.source_bytes().to_vec(), Default::default())?;
+        let mut staged = Self::load(wb, None, None)?;
+        staged.hidden = self.hidden.clone();
+        staged.position = self.position.clone();
+        staged.current_state_id = self.current_state_id;
+        staged.next_state_id = self.next_state_id;
+        staged.deferred_recalc = self.deferred_recalc;
+        staged.calc = self.calc.take();
+        staged.apply_edits(values, Default::default(), after.clone())?;
+        staged.commit(&[format], CalcDiff::default(), Default::default(), after)?;
+        let mut entry = staged.undo_stack.pop_front().unwrap();
+        entry.paste_format = staged.undo_stack.pop_back().map(Box::new);
+        self.wb = staged.wb;
+        self.cached_sheets = staged.cached_sheets;
+        self.calc = staged.calc;
+        #[cfg(test)]
+        {
+            self.calc_calls.0 += staged.calc_calls.0;
+            self.calc_calls.1 += staged.calc_calls.1;
+        }
+        self.next_state_id = staged.next_state_id;
+        self.restore(&entry.after);
+        if self.undo_stack.len() == MAX_UNDO_STEPS {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(entry);
+        self.redo_stack.clear();
         Ok(())
     }
 
@@ -705,6 +780,7 @@ impl WorkbookSession {
             self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(HistoryEntry {
+            paste_format: None,
             label,
             before,
             after,
@@ -819,6 +895,13 @@ impl WorkbookSession {
     pub fn reload(&mut self) -> Result<()> {
         *self = Self::open(self.path().ok_or(SessionError::NeedsPath)?)?;
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn compare_original(&self) -> Result<bool> {
+        Ok(matches_source(
+            self.path().unwrap(),
+            &self.disk_source_bytes,
+        )?)
     }
     pub fn save(&mut self) -> Result<SaveOutcome> {
         let path = self.path.clone().ok_or(SessionError::NeedsPath)?;

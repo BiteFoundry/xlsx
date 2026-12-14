@@ -12,6 +12,7 @@ impl Chrome<'_, '_> {
         for (kind, id) in [
             (DrawerKind::Files, ActionId::ViewToggleFilesDrawer),
             (DrawerKind::Sheets, ActionId::ViewToggleSheetsDrawer),
+            (DrawerKind::Review, ActionId::ReviewDrawer),
         ] {
             if area.height < 2 {
                 break;
@@ -45,6 +46,9 @@ impl Chrome<'_, '_> {
         for (i, t) in view.drawer_titles(drawer.kind).iter().enumerate() {
             let r = if i == 0 { header } else { rows(&mut area, 1) };
             self.label(r, t, p.ink);
+            if let Some(id) = super::super::text_ui::file_action(drawer.kind, i) {
+                self.hits.push(r, StudioHit::Action(id));
+            }
         }
         for index in drawer.offset.. {
             if area.is_empty() {
