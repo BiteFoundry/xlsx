@@ -125,6 +125,15 @@ pub fn info(path: &Path) -> Result<WorkbookInfo> {
     Ok(open(path)?.info().clone())
 }
 
+/// Whether a Save As destination would lose the macro-enabled extension.
+pub fn is_macro_format_mismatch(src: Option<&Path>, dst: &Path) -> bool {
+    src.and_then(Path::extension)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsm"))
+        && dst
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+}
+
 /// DrawerItem indices are relative to this listing, including the parent at zero.
 pub fn list_workbook_dir(dir: &Path) -> Result<Vec<PathBuf>> {
     let root = PathScope::default().resolve_path(dir)?;
@@ -381,12 +390,30 @@ impl PathScope {
         self.write_target(Path::new(raw))
     }
 
+    pub fn resolve_dir(&self, raw: &str) -> Result<PathBuf> {
+        // A trailing slash can make symlink_metadata follow a directory link.
+        let components: PathBuf = Path::new(raw).components().collect();
+        let path = fs::canonicalize(self.checked_path(&components, true)?)?;
+        self.resolve_path(&path)
+    }
+
     pub(crate) fn write_target(&self, raw: &Path) -> Result<WriteTarget> {
+        let raw_path = self.checked_path(raw, false)?;
+        let canonical = canonicalize_existing_ancestor(&raw_path);
+        Ok(WriteTarget {
+            raw_path,
+            canonical,
+            scope: self.clone(),
+        })
+    }
+
+    // Inspect the original components before canonicalization can hide links.
+    fn checked_path(&self, raw: &Path, directory: bool) -> Result<PathBuf> {
         self.resolve_path(raw)?;
         // Joining a verbatim Windows root can erase a link followed by "..".
         if self.root.is_some() && raw.components().any(|c| c == Component::ParentDir) {
             return Err(OpsError::Forbidden(
-                "parent traversal in output path".into(),
+                "parent traversal in scoped path".into(),
             ));
         }
         let raw_path = self
@@ -395,9 +422,17 @@ impl PathScope {
             .map_or_else(|| raw.to_owned(), |r| r.join(raw));
         let forbidden = || {
             OpsError::Forbidden(
-                "output requires a regular file and unlinked parent directories".into(),
+                if directory {
+                    "expected an existing directory without links"
+                } else {
+                    "output requires a regular file and unlinked parent directories"
+                }
+                .into(),
             )
         };
+        if raw.as_os_str().is_empty() {
+            return Err(forbidden());
+        }
         let ancestors: Vec<_> = raw_path
             .ancestors()
             .filter(|p| !p.as_os_str().is_empty())
@@ -405,7 +440,9 @@ impl PathScope {
         for part in ancestors.into_iter().rev() {
             let meta = match fs::symlink_metadata(part) {
                 Ok(meta) => meta,
-                Err(e) if e.kind() == io::ErrorKind::NotFound && part == raw_path => break,
+                Err(e) if !directory && e.kind() == io::ErrorKind::NotFound && part == raw_path => {
+                    break
+                }
                 Err(_) => return Err(forbidden()),
             };
             #[cfg(windows)]
@@ -416,7 +453,7 @@ impl PathScope {
                 }
             }
             if meta.is_symlink()
-                || (if part == raw_path {
+                || (if !directory && part == raw_path {
                     !meta.is_file()
                 } else {
                     !meta.is_dir()
@@ -425,15 +462,10 @@ impl PathScope {
                 return Err(forbidden());
             }
         }
-        if raw_path.file_name().is_none() {
+        if !directory && raw_path.file_name().is_none() {
             return Err(forbidden());
         }
-        let canonical = canonicalize_existing_ancestor(&raw_path);
-        Ok(WriteTarget {
-            raw_path,
-            canonical,
-            scope: self.clone(),
-        })
+        Ok(raw_path)
     }
 
     pub fn set(
@@ -482,10 +514,8 @@ impl PathScope {
             {
                 return Err(changed());
             }
-        } else if dst.raw_path.try_exists()? && same_file::is_same_file(&src, &dst.raw_path)? {
-            return Err(OpsError::Forbidden(
-                "output aliases the input workbook".into(),
-            ));
+        } else {
+            dst.check_not_same_file(&src)?;
         }
         write_atomic_no_follow(&dst.raw_path, &bytes)?;
         Ok((shown(&dst.raw_path), outcome))
@@ -528,6 +558,16 @@ pub struct WriteTarget {
 }
 
 impl WriteTarget {
+    /// Pass a resolved input path. Identity checks also catch hard links.
+    pub fn check_not_same_file(&self, src: &Path) -> Result<()> {
+        if self.raw_path.try_exists()? && same_file::is_same_file(src, &self.raw_path)? {
+            return Err(OpsError::Forbidden(
+                "output aliases the input workbook".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn write_lock(&self) -> Arc<Mutex<()>> {
         let mut map = self.scope.locks.0.lock().unwrap();
         map.retain(|_, lock| lock.strong_count() > 0);
@@ -582,4 +622,57 @@ fn create_exclusive(dst: &WriteTarget, bytes: &[u8]) -> Result<()> {
         return Err(e.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_scope_and_export_identity() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let scope = PathScope::new(Some(root.path()))?;
+        let sub = root.path().join("sub");
+        fs::create_dir(&sub)?;
+        let src = root.path().join("input.xlsx");
+        fs::write(&src, [])?;
+        assert_eq!(scope.resolve_dir(".")?, root.path().canonicalize()?);
+        assert_eq!(scope.resolve_dir("sub/")?, sub.canonicalize()?);
+        for path in ["..", "missing", "input.xlsx", ""] {
+            assert!(scope.resolve_dir(path).is_err(), "{path}");
+        }
+        fs::hard_link(&src, sub.join("alias.xlsx"))?;
+        for path in ["input.xlsx", "sub/alias.xlsx"] {
+            assert!(matches!(
+                scope.resolve_write(path)?.check_not_same_file(&src),
+                Err(OpsError::Forbidden(_))
+            ));
+        }
+        scope
+            .resolve_write("sub/out.csv")?
+            .check_not_same_file(&src)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sub, root.path().join("link"))?;
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd.exe")
+            .current_dir(root.path())
+            .args(["/D", "/C", "mklink", "/J", "link", "sub"])
+            .output()?
+            .status
+            .success());
+        for path in ["link", "link/"] {
+            assert!(scope.resolve_dir(path).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn macro_extension_warning_is_directional() {
+        let macros = Path::new("budget.XlsM");
+        let plain = Path::new("budget.XLSX");
+        assert!(is_macro_format_mismatch(Some(macros), plain));
+        assert!(!is_macro_format_mismatch(Some(plain), macros));
+        assert!(!is_macro_format_mismatch(Some(macros), macros));
+        assert!(!is_macro_format_mismatch(None, plain));
+    }
 }
