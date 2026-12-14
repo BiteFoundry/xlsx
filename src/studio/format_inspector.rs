@@ -45,7 +45,7 @@ pub enum Field {
     Hidden,
 }
 
-const FIELDS: [&[Field]; 6] = {
+pub(super) const FIELDS: [&[Field]; 6] = {
     use Field::*;
     [
         &[Number, Decimals],

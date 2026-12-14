@@ -297,6 +297,8 @@ pub struct FormatPainterState {
 }
 
 pub enum ModalView {
+    QuickPopover(super::popovers::QuickPopover, ActionId),
+    Input(ActionId, String),
     FormatInspector(Box<FormatInspector>),
     SortModal(SortModal),
     AutoFilterPopover(AutoFilterPopover),
@@ -498,19 +500,9 @@ impl<'a> FreezeGeom<'a> {
         }
     }
 
-    fn range(&self, c: CellCoord) -> CellRange {
-        self.merges
-            .iter()
-            .copied()
-            .find(|r| {
-                (r.start.row..=r.end.row).contains(&c.row)
-                    && (r.start.col..=r.end.col).contains(&c.col)
-            })
-            .unwrap_or_else(|| CellRange::single(c))
-    }
     pub fn hit_test(&self, col: u16, row: u16) -> Option<CellCoord> {
         let c = cell_at(&self.cols, &self.rows, col.into(), row.into())?;
-        Some(self.range(c).start)
+        Some(merged(self.merges, c).start)
     }
     /// Visible extent of a cell or merge. Intersect with each quadrant for clipping.
     pub fn cell_rect(&self, coord: CellCoord) -> Option<Rect> {
@@ -520,7 +512,7 @@ impl<'a> FreezeGeom<'a> {
             let start = visible.first()?.1;
             Some((start as u16, (visible.last()?.2 - start) as u16))
         }
-        let r = self.range(coord);
+        let r = merged(self.merges, coord);
         let (x, w) = span(&self.cols, r.start.col, r.end.col)?;
         let (y, h) = span(&self.rows, r.start.row, r.end.row)?;
         Some(Rect::new(x, y, w, h))
@@ -540,6 +532,7 @@ fn cell_at(cols: &[AxisBand], rows: &[AxisBand], x: u32, y: u32) -> Option<CellC
 
 #[derive(Debug, Default)]
 pub struct GridGeom {
+    pub merges: Vec<CellRange>,
     pub area: Rect,
     pub cell: (u16, u16),
     pub header_width: u32,
@@ -548,6 +541,13 @@ pub struct GridGeom {
     pub cols: Vec<AxisBand>,
     pub vertical: Option<ScrollbarGeom>,
     pub horizontal: Option<HorizontalScrollbarGeom>,
+}
+pub(super) fn merged(merges: &[CellRange], c: CellCoord) -> CellRange {
+    merges
+        .iter()
+        .copied()
+        .find(|r| super::popovers::contains(*r, c))
+        .unwrap_or(CellRange::single(c))
 }
 impl GridGeom {
     pub fn hit_test(&self, col: u16, row: u16) -> Option<StudioHit> {
@@ -593,7 +593,9 @@ impl GridGeom {
                     ColumnHeader(c)
                 }
             }),
-            (false, false) => cell_at(&self.cols, &self.rows, x, y).map(Cell),
+            (false, false) => {
+                cell_at(&self.cols, &self.rows, x, y).map(|c| Cell(merged(&self.merges, c).start))
+            }
         }
     }
 }
@@ -625,6 +627,7 @@ pub struct StudioUiState {
     pub mouse_captured: bool,
     pub files_dir: PathBuf,
     pub file_entries: Vec<PathBuf>,
+    pub tab_colors: BTreeMap<u32, StyleColor>,
     pub visible_sheets: Vec<SheetTabInfo>,
     pub array_ranges: Vec<(CellCoord, CellRange, bool)>,
 }
@@ -658,6 +661,7 @@ impl Default for StudioUiState {
             mouse_captured: true,
             files_dir: ".".into(),
             file_entries: vec!["..".into()],
+            tab_colors: Default::default(),
             visible_sheets: Vec::new(),
             array_ranges: Vec::new(),
         }
@@ -667,9 +671,12 @@ impl Default for StudioUiState {
 impl StudioUiState {
     pub fn from_session(session: &WorkbookSession) -> Self {
         let pos = &session.position;
-        let meta = session
-            .view_meta()
-            .sheets
+        let sheets = session.view_meta().sheets;
+        let tab_colors = sheets
+            .iter()
+            .filter_map(|s| Some((s.sheet_id, s.tab_color.clone()?)))
+            .collect();
+        let meta = sheets
             .into_iter()
             .find(|s| s.sheet_id == pos.active_sheet_id)
             .unwrap();
@@ -680,6 +687,7 @@ impl StudioUiState {
                 left_col: pos.anchor.col,
                 ..meta.into()
             },
+            tab_colors,
             visible_sheets: session.visible_sheets(),
             array_ranges: session.array_ranges(pos.active_sheet_id),
             ..Self::default()
@@ -688,6 +696,13 @@ impl StudioUiState {
 }
 
 pub struct StudioFrameView<'a> {
+    pub session: &'a WorkbookSession,
+    pub tab_colors: &'a BTreeMap<u32, StyleColor>,
+    pub mdw: Option<f64>,
+    pub resize: Option<(bool, u32, f64)>,
+    pub phase: bool,
+    pub ghost: Option<u32>,
+    pub filter_index: usize,
     pub grid: &'a SheetGridData,
     pub active_sheet_id: u32,
     pub file_entries: &'a [PathBuf],
@@ -744,6 +759,13 @@ impl<'a> StudioFrameView<'a> {
         let id = session.position.active_sheet_id;
         let grid = session.active_grid(id).expect("active sheet");
         Self {
+            session,
+            mdw: None,
+            resize: None,
+            phase: false,
+            ghost: None,
+            filter_index: 0,
+            tab_colors: &ui.tab_colors,
             grid,
             active_sheet_id: id,
             file_entries: &ui.file_entries,

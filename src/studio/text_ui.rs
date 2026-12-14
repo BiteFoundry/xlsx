@@ -1,6 +1,6 @@
-use super::actions::{ActionId::*, RibbonTabId, QUICK_ACCESS};
+use super::actions::{ActionId::*, QUICK_ACCESS};
 use super::geom::{
-    AxisBand, AxisMetrics, DrawerKind, EditMode, FocusArea, GridGeom, ModalView, StudioFrameView,
+    DrawerKind, EditMode, FocusArea, GridGeom, ModalView, StudioFrameView,
     StudioHit::{self, *},
 };
 use crate::ops::{self, ExternalChangeStatus};
@@ -21,17 +21,60 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
+fn color([r, g, b, _]: [u8; 4]) -> ratatui::style::Color {
+    ratatui::style::Color::Rgb(r, g, b)
+}
+impl StudioFrameView<'_> {
+    pub(super) fn tab_label(&self, id: u32, name: &str) -> String {
+        if self.ghost == Some(id) {
+            format!("↔ {}", self.grid.name)
+        } else {
+            name.into()
+        }
+    }
+    pub(super) fn drawer_titles(&self, k: DrawerKind) -> Vec<String> {
+        let f = self.find_state;
+        match k {
+            DrawerKind::Find => vec![
+                "Find  [Tab] Replace".into(),
+                format!("{} {}", if f.replace_tab { "Find" } else { ">" }, f.query),
+                format!(
+                    "{} {}",
+                    if f.replace_tab { ">" } else { "With" },
+                    f.replacement
+                ),
+                if f.replace_tab {
+                    "Enter · Replace all"
+                } else {
+                    "F3 · Next"
+                }
+                .into(),
+            ],
+            DrawerKind::Names => vec!["Names".into(), "+ Add  F2 Edit  Del".into()],
+            _ => vec![format!("{k:?}")],
+        }
+    }
+    pub(super) fn drawer_label(&self, k: DrawerKind, i: usize) -> Option<String> {
+        Some(match k {
+            DrawerKind::Find => {
+                let m = self.find_state.matches.get(i)?;
+                format!("{}!{} {}", m.sheet_id, m.coord.to_a1(), m.text)
+            }
+            DrawerKind::Names => {
+                let n = self.names_state.names.get(i)?;
+                format!("{} = {}", n.name, n.formula)
+            }
+            DrawerKind::Files => self.file_entries.get(i)?.to_string_lossy().into(),
+            DrawerKind::Sheets => self.visible_sheets.get(i)?.name.clone(),
+        })
+    }
+}
 pub fn modal_rect(area: Rect, modal: &ModalView) -> Rect {
     // Chrome centers its cards with two columns and one row of breathing room.
     match modal {
         ModalView::ContextMenu(menu) => menu.popup_rect(area),
-        ModalView::FormatInspector(_)
-        | ModalView::SortModal(_)
-        | ModalView::AutoFilterPopover(_)
-        | ModalView::PasteSpecial(_)
-        | ModalView::ErrorInspector(_) => centered_modal_rect(area, 76, 22),
         ModalView::Help(_) => centered_modal_rect(area, 128, 28),
-        ModalView::Palette(_) => centered_modal_rect(area, 76, 22),
+
         ModalView::List(s) => centered_modal_rect(area, 82, s.items.len().clamp(1, 16) as u16 + 6),
         ModalView::PathInput(s) => {
             centered_modal_rect(area, 82, if s.show_caption { 11 } else { 8 })
@@ -40,6 +83,7 @@ pub fn modal_rect(area: Rect, modal: &ModalView) -> Rect {
             let lines = wrap_plain_text(&s.summary, 62).len() + s.blast_radius.len();
             centered_modal_rect(area, 76, (lines + 8).min(area.height as usize) as u16)
         }
+        _ => centered_modal_rect(area, 76, 22),
     }
 }
 
@@ -64,6 +108,35 @@ pub fn render_text(
     };
     frame.top(view, editor);
     frame.grid(view, editor, geom);
+    super::grid_pixel::overlays(view, geom, frame.hits, |[x, y, w, h], c, t| {
+        let r = Rect::new(
+            geom.area.x + x as u16,
+            geom.area.y + y as u16,
+            w as u16,
+            h as u16,
+        );
+        let ink = Style::default().fg(color(c));
+        match t {
+            "▪" => frame.buf.set_style(r, ink.add_modifier(Modifier::REVERSED)),
+            "" | "-" => {
+                frame
+                    .buf
+                    .set_style(r, ink.add_modifier(Modifier::UNDERLINED));
+                for y in r.top()..r.bottom() {
+                    frame.buf[(r.right() - 1, y)].set_symbol(if t == "-" {
+                        if view.phase {
+                            "┊"
+                        } else {
+                            "┋"
+                        }
+                    } else {
+                        "┃"
+                    });
+                }
+            }
+            _ => put(frame.buf, r, t, frame.fs.selected),
+        }
+    });
     frame.left(view);
     frame.tabs(view);
     frame.status(view);
@@ -203,13 +276,7 @@ impl TextFrame<'_> {
     }
 
     fn ribbon(&mut self, v: &StudioFrameView<'_>, ribbon: &[Rect], title: Rect) {
-        use RibbonTabId::*;
-        let tabs = [
-            (File, "File", 'F'),
-            (Home, "Home", 'H'),
-            (Formulas, "Formulas", 'M'),
-            (View, "View", 'W'),
-        ];
+        let tabs = super::actions::TABS;
         let mut line = ribbon.first().copied().unwrap_or(title);
         let leader = v
             .keytips
@@ -257,28 +324,16 @@ impl TextFrame<'_> {
         let per_row = commands.len().div_ceil(rows.len().max(1)).max(1);
         for (mut line, group) in rows.iter().copied().zip(commands.chunks(per_row)) {
             fill_surface(self.buf, line, self.fs.bar);
-            let width = line.width as usize / group.len();
             for a in group {
-                let label = match a.id {
-                    ViewZoomIn => "+ Zoom",
-                    ViewZoomOut => "− Zoom",
-                    ViewZoomReset => "100%",
-                    ViewToggleRibbonDensity => "Density",
-                    ViewToggleRibbonCollapse => "Ribbon",
-                    ViewToggleFormulaBarExpand => "Expand fx",
-                    ViewToggleMouseCapture => "Mouse",
-                    ViewCommandPalette => "Palette",
-                    _ => a.label,
-                };
                 let label = if leader.is_some() {
-                    format!(
-                        "[{}]{} ",
-                        a.chord.unwrap(),
-                        truncate_width(label, width.saturating_sub(4))
-                    )
+                    format!("[{}]{} ", a.chord.unwrap(), a.label)
                 } else {
-                    format!(" {} ", truncate_width(label, width.saturating_sub(2)))
+                    format!(" {} ", a.label)
                 };
+                if label.width() + 3 > line.width as usize {
+                    self.button(&mut line, " … ", self.fs.keycap, RibbonOverflow);
+                    break;
+                }
                 self.button(&mut line, &label, self.fs.pill_keycap, Action(a.id));
             }
         }
@@ -297,34 +352,16 @@ impl TextFrame<'_> {
         if area.width < 2 || area.height < 2 {
             return;
         }
-        let rows = AxisMetrics::new(
-            1.,
-            state
-                .row_heights
-                .iter()
-                .map(|(&i, &s)| (i, s))
-                .chain(state.hidden_rows.iter().map(|&i| (i, 0.))),
-        );
-        let cols = AxisMetrics::new(
-            10.,
-            state
-                .col_widths
-                .iter()
-                .map(|(&i, &s)| (i, s))
-                .chain(state.hidden_cols.iter().map(|&i| (i, 0.))),
-        );
-        geom.rows = bands(&rows, state.top_row, CellCoord::MAX_ROW, 1, area.height - 1);
-        let last = geom.rows.last().map_or(state.top_row, |b| b.0);
-        let header = (last.to_string().len().max(4) as u16 + 1).min(area.width - 1);
+        let header = (state
+            .top_row
+            .saturating_add(area.height.into())
+            .to_string()
+            .len()
+            .max(4) as u16
+            + 1)
+        .min(area.width - 1);
         geom.header_width = header.into();
-        geom.cols = bands(
-            &cols,
-            state.left_col,
-            CellCoord::MAX_COL,
-            header,
-            area.width - 1,
-        );
-
+        super::grid_pixel::project(v, geom, area.width - 1, area.height - 1, 1.);
         let corner = Rect::new(area.x, area.y, header, 1);
         put(
             self.buf,
@@ -338,6 +375,8 @@ impl TextFrame<'_> {
             let label = format!("{:^w$}│", col_to_letters(col), w = rect.width as usize - 1);
             put(self.buf, rect, &label, fs.pill_keycap);
             self.hits.push(rect, ColumnHeader(col));
+            self.hits
+                .push(Rect::new(rect.right() - 1, rect.y, 1, 1), ColumnResize(col));
         }
         for &(row, y, bottom) in &geom.rows {
             let r = Rect::new(area.x, area.y + y as u16, header, (bottom - y) as u16);
@@ -348,33 +387,35 @@ impl TextFrame<'_> {
                 fs.pill_label,
             );
             self.hits.push(r, RowHeader(row));
-            for &(col, x, end) in &geom.cols {
-                let coord = CellCoord { row, col };
-                let mut rect = Rect::new(area.x + x as u16, r.y, (end - x) as u16, r.height);
-                self.hits.push(rect, Cell(coord));
-                if rect.width > 1 {
-                    rect.width -= 1;
-                    for y in rect.y..rect.bottom() {
-                        self.buf[(rect.right(), y)]
-                            .set_symbol("│")
-                            .set_style(fs.rule);
-                    }
+            self.hits
+                .push(Rect::new(r.right() - 1, r.y, 1, r.height), RowResize(row));
+        }
+        for (coord, [x, y, w, h]) in super::grid_pixel::cells(geom) {
+            let mut rect = Rect::new(area.x + x as u16, area.y + y as u16, w as u16, h as u16);
+            self.hits.push(rect, Cell(coord));
+            if rect.width > 1 {
+                rect.width -= 1;
+                for y in rect.y..rect.bottom() {
+                    self.buf[(rect.right(), y)]
+                        .set_symbol("│")
+                        .set_style(fs.rule);
                 }
-                if coord == state.selection.active
-                    && v.focus == FocusArea::Grid
-                    && !matches!(v.mode, EditMode::Ready)
-                {
-                    editor.draw(
-                        self.buf,
-                        rect,
-                        &sanitize_terminal_inline(v.draft),
-                        &fs,
-                        true,
-                        rect.height > 1,
-                    );
-                } else {
-                    self.cell(v, coord, rect);
-                }
+            }
+            if coord == state.selection.active
+                && v.point.is_none_or(|p| p.active_ref.is_none())
+                && v.focus == FocusArea::Grid
+                && !matches!(v.mode, EditMode::Ready)
+            {
+                editor.draw(
+                    self.buf,
+                    rect,
+                    &sanitize_terminal_inline(v.draft),
+                    &fs,
+                    true,
+                    rect.height > 1,
+                );
+            } else {
+                self.cell(v, coord, rect);
             }
         }
 
@@ -421,7 +462,7 @@ impl TextFrame<'_> {
         let CellCoord { row, col } = coord;
         let selection = &v.view.selection;
         let mut text = String::new();
-        let style = if coord == selection.active {
+        let mut style = if coord == selection.active {
             self.fs
                 .selected
                 .add_modifier(Modifier::REVERSED | Modifier::BOLD)
@@ -445,28 +486,57 @@ impl TextFrame<'_> {
             if c.formula_hidden {
                 text.push('L');
             }
-            if c.formula.is_some() || c.formula_hidden {
-                if v.deferred_recalc {
-                    text.push('~');
-                }
-                if !v.show_formulas || c.formula_hidden {
-                    text.push('ƒ');
+            if c.formula.is_some() && !v.show_formulas && !c.formula_hidden {
+                text.push('ƒ');
+            }
+            let (s, value, fg, bg, align) = super::grid_pixel::styled(v, c, rect.width as usize);
+            if let Some(fg) = fg {
+                style = style.fg(color(fg))
+            }
+            if let Some(bg) = bg {
+                style = style.bg(color(bg))
+            }
+            for (on, m) in [
+                (s.font.bold, Modifier::BOLD),
+                (s.font.italic, Modifier::ITALIC),
+                (s.font.underline, Modifier::UNDERLINED),
+            ] {
+                if on {
+                    style = style.add_modifier(m)
                 }
             }
-            match &c.formula {
-                Some(f) if v.show_formulas && !c.formula_hidden => {
-                    text.push_str(&ops::formula_text(f))
+            text.push_str(&value);
+            self.buf.set_style(rect, style);
+            let lines = if s.alignment.wrap_text {
+                wrap_plain_text(&text, rect.width as usize)
+            } else {
+                vec![text]
+            };
+            let top = (rect.height.saturating_sub(lines.len() as u16) as f32
+                * super::grid_pixel::vertical(s.alignment.vertical)) as usize;
+            for (mut r, t) in rect.rows().skip(top).zip(lines) {
+                if c.style_index.is_some() {
+                    let pad = (f32::from(r.width.saturating_sub(t.width() as u16)) * align) as u16;
+                    take(&mut r, pad);
                 }
-                _ if c.display.is_empty() => text.push_str(&ops::plain(&c.value)),
-                _ => text.push_str(&c.display),
+                put(self.buf, r, &t, style);
             }
-        }
-        if !text.is_empty() || selection.contains(coord) {
+            let b = s.border;
+            for (edge, x, y, ch) in [
+                (b.top, rect.right(), rect.y, "▀"),
+                (b.bottom, rect.right(), rect.bottom() - 1, "▄"),
+                (b.left, rect.x - 1, rect.y, "┃"),
+                (b.right, rect.right(), rect.y, "┃"),
+            ] {
+                if edge.style != bitefoundry_xlsx::BorderLineStyle::None {
+                    self.buf[(x, y)].set_symbol(ch).set_style(style);
+                }
+            }
+        } else if !text.is_empty() || selection.contains(coord) {
             self.buf.set_style(rect, style);
             put(self.buf, rect, &text, style);
         }
     }
-
     fn left(&mut self, v: &StudioFrameView<'_>) {
         let mut dock = v.layout.left;
         let rail = take(&mut dock, v.layout.rail_cols);
@@ -505,24 +575,11 @@ impl TextFrame<'_> {
         for r in content.rows() {
             put(self.buf, r, "│", fs.rule);
         }
-        let heading = match drawer.kind {
-            DrawerKind::Files => "Files",
-            DrawerKind::Sheets => "Sheets",
-            DrawerKind::Find => "Find",
-            DrawerKind::Names => "Names",
-        };
-        put(
-            self.buf,
-            lines.next().unwrap_or_default(),
-            heading,
-            fs.title,
-        );
+        for title in v.drawer_titles(drawer.kind) {
+            put(self.buf, lines.next().unwrap_or_default(), &title, fs.title);
+        }
         for (i, r) in (drawer.offset..).zip(lines) {
-            let label = match drawer.kind {
-                DrawerKind::Find | DrawerKind::Names => None,
-                DrawerKind::Files => v.file_entries.get(i).map(|p| p.to_string_lossy()),
-                DrawerKind::Sheets => v.visible_sheets.get(i).map(|s| s.name.as_str().into()),
-            };
+            let label = v.drawer_label(drawer.kind, i);
             let Some(label) = label else { break };
             let selected = i == drawer.selected;
             let prefix = if selected { "> " } else { "  " };
@@ -549,6 +606,15 @@ impl TextFrame<'_> {
         ] {
             self.button(&mut line, label, self.fs.keycap, hit);
         }
+        let add = Rect::new(
+            line.right().saturating_sub(3).max(line.x),
+            line.y,
+            3.min(line.width),
+            1,
+        );
+        line.width -= add.width;
+        put(self.buf, add, "[+]", self.fs.keycap);
+        self.hits.push(add, StudioHit::SheetAdd);
         let active = v
             .visible_sheets
             .iter()
@@ -582,7 +648,17 @@ impl TextFrame<'_> {
             } else {
                 (format!(" {name} "), self.fs.pill)
             };
-            self.button(&mut line, &label, style, SheetTab(sheet.sheet_id));
+            let style = v
+                .tab_colors
+                .get(&sheet.sheet_id)
+                .and_then(super::grid_pixel::rgb)
+                .map_or(style, |c| style.fg(color(c)));
+            self.button(
+                &mut line,
+                &v.tab_label(sheet.sheet_id, &label),
+                style,
+                SheetTab(sheet.sheet_id),
+            );
         }
     }
 
@@ -649,29 +725,35 @@ impl TextFrame<'_> {
                 stats = format!("{mark}Σ{sum} C{count}");
             }
         }
+        self.hits.push(center, StatusStatsCopy);
         put(self.buf, center, &stats, fs.body);
     }
 }
 
-// Offsets in GridGeom are grid-local, independent of the terminal origin.
-fn bands(axis: &AxisMetrics, first: u32, max: u32, start: u16, end: u16) -> Vec<AxisBand> {
-    let mut out = Vec::new();
-    let mut pos = start as u32;
-    let mut index = first;
-    while index <= max && pos < end as u32 {
-        let size = axis.size_of(index);
-        if size == 0. {
-            index = axis.index_at(axis.offset_of(index)).max(index + 1);
-            continue;
+fn field_value(
+    f: &super::format_inspector::FormatInspector,
+    field: super::format_inspector::Field,
+) -> String {
+    use super::format_inspector::Field;
+    use bitefoundry_xlsx::PatchField::*;
+    macro_rules! values {
+        ($($key:ident: $patch:ident => $($path:ident).+),*)=>{
+            match field{$(Field::$key=>match &f.patch.$patch{
+                Keep if f.mixed.contains(&field)=>"Mixed".into(),
+                Keep=>format!("{:?}",f.active.$($path).+),
+                Set(v)=>format!("→ {v:?}"),
+                Clear=>"Clear".into(),
+            },)*}
         }
-        let next = pos
-            .saturating_add((size.round() as u32).max(1))
-            .min(end as u32);
-        out.push((index, pos, next));
-        pos = next;
-        index += 1;
     }
-    out
+    values!(Number:num_fmt=>num_fmt, Decimals:num_fmt=>num_fmt, Family:font_name=>font.name,
+        Size:font_size_pt=>font.size_pt, Bold:bold=>font.bold, Italic:italic=>font.italic,
+        Underline:underline=>font.underline, Strike:strike=>font.strike, FontColor:font_color=>font.color,
+        Fill:fill_color=>fill.fg_color, Preset:border_outline=>border, Left:border_left=>border.left,
+        Right:border_right=>border.right, Top:border_top=>border.top, Bottom:border_bottom=>border.bottom,
+        Horizontal:horizontal=>alignment.horizontal, Vertical:vertical=>alignment.vertical,
+        Wrap:wrap_text=>alignment.wrap_text, Indent:indent=>alignment.indent, Rotation:text_rotation=>alignment.text_rotation,
+        Locked:locked=>protection.locked, Hidden:hidden=>protection.hidden)
 }
 
 pub fn render_modal(
@@ -693,11 +775,6 @@ pub fn render_modal(
             hits.push(buttons.ok_button, ConfirmYes);
             hits.push(buttons.cancel_button, ConfirmNo);
         }
-        ModalView::FormatInspector(_)
-        | ModalView::SortModal(_)
-        | ModalView::AutoFilterPopover(_)
-        | ModalView::PasteSpecial(_)
-        | ModalView::ErrorInspector(_) => {}
         ModalView::Help(config) => {
             render_help_modal(buf, area, view.actions, config, styles);
         }
@@ -726,6 +803,128 @@ pub fn render_modal(
         ModalView::List(state) => {
             let r = render_list_modal(buf, area, state, styles);
             modal_rows(hits, r, 1, state.selected, state.items.len());
+        }
+        m => {
+            use super::format_inspector::{FIELDS, TABS};
+            use ModalView::*;
+            let fs = FrameStyles::from_semantic(styles);
+            let (title, items, selected): (String, Vec<String>, usize) = match m {
+                Input(id, s) => {
+                    let title = if *id == SheetRename {
+                        "Rename sheet"
+                    } else {
+                        "Name = Sheet!A1"
+                    };
+                    (title.into(), vec![format!("{s}▏")], 0)
+                }
+                QuickPopover(q, id) => (
+                    format!("{id:?}"),
+                    q.items.iter().map(|x| format!("{x:?}")).collect(),
+                    q.selected,
+                ),
+                FormatInspector(f) => {
+                    let fields = FIELDS[f.tab];
+                    let rows = fields
+                        .iter()
+                        .map(|field| format!("{field:?}  {}", field_value(f, *field)))
+                        .collect();
+                    let title = format!(
+                        "Format cells · {} · Sample {}",
+                        TABS[f.tab],
+                        f.sample().text
+                    );
+                    (
+                        title,
+                        rows,
+                        fields.iter().position(|x| *x == f.focused()).unwrap(),
+                    )
+                }
+                SortModal(s) => {
+                    let e = &s.edit;
+                    let start = e.range.start;
+                    let title = format!(
+                        "Sort {} · H header {} · C case {} · + Del ← →",
+                        ops::range_a1(e.range),
+                        e.has_header,
+                        e.case_sensitive
+                    );
+                    let keys = e
+                        .keys
+                        .iter()
+                        .map(|k| {
+                            let col = col_to_letters(start.col + k.col_offset);
+                            let order = if k.descending { "Z–A" } else { "A–Z" };
+                            format!("{col}    {order}")
+                        })
+                        .collect();
+                    (title, keys, s.selected)
+                }
+                AutoFilterPopover(f) => (
+                    format!("Filter · Search {}", f.search),
+                    std::iter::once("Select all".into())
+                        .chain(f.visible_indices().map(|i| {
+                            let (t, n, on) = &f.options[i];
+                            format!("[{}] {t} ({n})", if *on { "x" } else { " " })
+                        }))
+                        .collect(),
+                    view.filter_index,
+                ),
+                PasteSpecial(p) => (
+                    "Paste special".into(),
+                    super::input::PASTES.map(|m| format!("{m:?}")).into(),
+                    *p as usize,
+                ),
+                ErrorInspector(e) => {
+                    let rows = e
+                        .errors
+                        .iter()
+                        .map(|x| {
+                            let formula = x.formula.as_deref().unwrap_or("");
+                            format!(
+                                "{}!{} {} {} {formula}",
+                                x.sheet_id,
+                                x.coord.to_a1(),
+                                x.error,
+                                x.message
+                            )
+                        })
+                        .collect();
+                    (format!("Error checking · {}", e.message), rows, e.selected)
+                }
+                _ => unreachable!(),
+            };
+            fill_surface(buf, area, fs.sidebar);
+            let mut lines = area.rows();
+            put(buf, lines.next()?, &title, fs.title);
+            if let FormatInspector(f) = m {
+                let mut row = lines.next()?;
+                for (i, t) in TABS.iter().enumerate() {
+                    let r = take(&mut row, 11);
+                    put(buf, r, t, if i == f.tab { fs.selected } else { fs.body });
+                    hits.push(r, FormatTab(i));
+                }
+            }
+            let footer = lines.next_back()?;
+            let visible = area.height as usize - 2 - usize::from(matches!(m, FormatInspector(_)));
+            let offset = selection_offset(selected, items.len(), visible, 0);
+            for (r, (i, item)) in lines.zip(items.iter().enumerate().skip(offset)) {
+                put(
+                    buf,
+                    r,
+                    item,
+                    if i == selected { fs.selected } else { fs.body },
+                );
+                hits.push(r, ModalItem(i));
+            }
+            put(
+                buf,
+                footer,
+                "Enter · Apply     Esc · Cancel     ↑ ↓ · Select    Space · Change",
+                fs.keycap,
+            );
+            let mut line = footer;
+            hits.push(take(&mut line, 16), ConfirmYes);
+            hits.push(take(&mut line, 17), ConfirmNo);
         }
     }
     editor.cursor
@@ -880,20 +1079,29 @@ mod tests {
             }
             assert!(text(&buf, l.top).contains("[×][✓] fx "));
             assert!(text(&buf, l.sheet_tabs).contains("[‹][›][☰][Sheet1]"));
-            assert!(!text(&buf, l.sheet_tabs).contains('+'));
+            assert!(text(&buf, l.sheet_tabs).contains("[+]"));
+            for h in [StudioHit::SheetAdd, StatusStatsCopy] {
+                let r = target(&hits, h);
+                assert_eq!(hits.hit(r.x, r.y), Some(h));
+            }
             assert!(text(&buf, l.status).contains("Sum — · Avg — · Count 0 · Min — · Max —"));
             for &(r, hit) in hits.entries() {
                 assert_eq!(r.intersection(area), r);
                 if r.intersects(l.sheet_tabs) {
                     assert!(matches!(
                         hit,
-                        SheetPrev | SheetNext | SheetTab(_) | Action(ViewToggleSheetsDrawer)
+                        StudioHit::SheetAdd
+                            | SheetPrev
+                            | SheetNext
+                            | SheetTab(_)
+                            | Action(ViewToggleSheetsDrawer)
                     ));
                 }
                 if r.intersects(l.status) {
                     assert!(matches!(
                         hit,
-                        Action(ViewToggleHangul | ViewZoomIn | ViewZoomOut | ViewZoomReset)
+                        StatusStatsCopy
+                            | Action(ViewToggleHangul | ViewZoomIn | ViewZoomOut | ViewZoomReset)
                     ));
                 }
             }

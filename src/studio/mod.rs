@@ -80,6 +80,9 @@ pub struct StudioApp {
     pub hits: HitMap<StudioHit>,
     pub geom: GridGeom,
     editor: Editor,
+    fonts: Option<StudioFonts>,
+    pub clipboard: Box<dyn clipboard::ClipboardIo>,
+    pub osc52: Box<dyn Write>,
     input: input::Input,
     styles: SemanticStyles,
     palette: StudioPalette,
@@ -116,6 +119,9 @@ impl StudioApp {
             hits: HitMap::new(),
             geom: GridGeom::default(),
             editor: Editor::new(flags.ko),
+            fonts: None,
+            clipboard: Box::<clipboard::OsClipboard>::default(),
+            osc52: Box::new(io::stdout()),
             input: input::Input::default(),
             palette: StudioPalette::from_semantic(&styles, !styles.tokens().is_light),
             styles,
@@ -158,13 +164,17 @@ impl StudioApp {
             v.undo_label = (!input.undo.is_empty()).then_some("Typing");
             v.redo_label = (!input.redo.is_empty()).then_some("Typing");
         }
+        v.resize = input.resize_preview();
+        v.phase = input.phase;
+        v.ghost = input.ghost;
+        v.filter_index = input.filter_index;
         v.toast = toasts.current().map(|t| (t.message.as_str(), t.level));
         v
     }
 
     fn render_text(&mut self, buf: &mut Buffer) -> Option<(u16, u16)> {
         self.area = buf.area;
-        let view = Self::view(
+        let mut view = Self::view(
             &self.session,
             &self.ui,
             StudioLayout::compute(self.area, &self.ui),
@@ -173,6 +183,12 @@ impl StudioApp {
             &self.toasts,
             &self.input,
         );
+        if !view.view.col_widths.is_empty() || !view.view.row_heights.is_empty() {
+            view.mdw = Some(popovers::measure_mdw(
+                &mut self.fonts.get_or_insert_with(StudioFonts::default).fonts,
+                &self.session.normal_font_spec(),
+            ));
+        }
         text_ui::render_text(
             buf,
             self.area,
@@ -194,7 +210,7 @@ impl StudioApp {
 struct Display {
     compositor: PixelCompositor<5>,
     tracker: PixelLayerTracker,
-    fonts: Option<StudioFonts>,
+
     caps: TerminalGraphicsCaps,
     prev_modal_buf: Option<Buffer>,
     prev_text: Option<Buffer>,
@@ -274,7 +290,7 @@ impl Display {
         if !compositor.layout(specs, cell) {
             return Ok(false);
         }
-        let view = StudioApp::view(
+        let mut view = StudioApp::view(
             &app.session,
             &app.ui,
             layout,
@@ -283,7 +299,11 @@ impl Display {
             &app.toasts,
             &app.input,
         );
-        let fonts = self.fonts.get_or_insert_with(StudioFonts::default);
+        let fonts = app.fonts.get_or_insert_with(StudioFonts::default);
+        view.mdw = Some(popovers::measure_mdw(
+            &mut fonts.fonts,
+            &app.session.normal_font_spec(),
+        ));
         let mut cursor = None;
         for (slot, area) in rects.into_iter().enumerate() {
             if area.is_empty() {
@@ -316,7 +336,8 @@ impl Display {
                         app.input.scroll_state(),
                         hits,
                     )
-                    .or(cursor)
+                    .or(cursor);
+                    grid_pixel::pixel_overlays(&mut ctx, &view, &app.geom, hits);
                 }
                 SLOT_SHEET_TABS => chrome::render_sheet_tabs(&mut ctx, area, cell, &view, hits),
                 SLOT_STATUS => chrome::render_status(&mut ctx, area, cell, &view, hits),
@@ -384,6 +405,7 @@ fn next_loop_deadline(app: &StudioApp, frame: Option<Instant>) -> Option<Instant
         app.toasts.next_expiry(),
         app.input.burst_due,
         app.input.drag_due,
+        app.input.ants_due,
     ]
     .into_iter()
     .flatten()
@@ -583,6 +605,177 @@ mod tests {
     }
 
     #[test]
+    fn wave3_style_palette_and_clipboard_animation() {
+        use bitefoundry_xlsx::StyleColor::*;
+        assert_eq!(grid_pixel::rgb(&Indexed(42)), Some([204, 255, 204, 255]));
+        assert_eq!(grid_pixel::rgb(&Indexed(64)), None);
+        assert_eq!(
+            grid_pixel::rgb(&Theme {
+                theme: 1,
+                tint: Some(0.5)
+            }),
+            Some([128, 128, 128, 255])
+        );
+        assert_eq!(
+            grid_pixel::rgb(&Theme {
+                theme: 4,
+                tint: Some(-0.5)
+            }),
+            Some([32, 56, 100, 255])
+        );
+        let mut a = StudioApp::blank().unwrap();
+        a.clipboard = Box::<clipboard::MemoryClipboard>::default();
+        a.execute(actions::ActionId::Copy);
+        assert!(a.tick(Instant::now()));
+        let phase = a.input.phase;
+        assert!(a.tick(a.input.ants_due.unwrap()));
+        assert_ne!(phase, a.input.phase);
+        a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        a.tick(Instant::now());
+        assert!(a.input.ants_due.is_none());
+    }
+
+    #[test]
+    fn wave3_display_paints_and_dispatches_real_targets() {
+        use bitefoundry_xlsx::{CellCoord, CellRange};
+        use geom::{CellSelection, A1};
+        use ratatui::crossterm::event::{MouseButton::Left, MouseEvent, MouseEventKind as M};
+        let cell = |s| CellCoord::from_a1(s).unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let down = |a: &mut StudioApp, x, y| {
+            a.handle_event(Event::Mouse(MouseEvent {
+                kind: M::Down(Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+        let target = |a: &StudioApp, t| {
+            let r = a
+                .hits
+                .find_rect(|h| *h == t)
+                .unwrap_or_else(|| panic!("{t:?}"));
+            assert_eq!(a.hits.hit(r.x, r.y), Some(t));
+            r
+        };
+        let click = |a: &mut StudioApp, t| {
+            let r = target(a, t);
+            down(a, r.x, r.y);
+        };
+        for (protocol, marker) in [
+            (Protocol::Kitty, "\x1b_G"),
+            (Protocol::Sixel, "\x1bP"),
+            (Protocol::ITerm2, "1337;File="),
+        ] {
+            let mut d = Display::default();
+            let mut a = StudioApp::blank().unwrap();
+            a.clipboard = Box::<clipboard::MemoryClipboard>::default();
+            d.probe(&mut a, || {
+                (
+                    TerminalGraphicsCaps {
+                        protocol,
+                        cell_px: (8, 16),
+                        cell_px_exact: true,
+                    },
+                    false,
+                )
+            });
+            a.paste("City\tCount\nSeoul\t3\nTokyo\t5");
+            a.ui.view.selection.range = CellRange::parse("A1:B3").unwrap();
+            a.execute(AutoFilter);
+            a.ui.view.selection = CellSelection::single(cell("B2"));
+            a.execute(FreezePanes);
+            a.ui.view.selection = CellSelection::single(cell("C1"));
+            a.execute(FillColor);
+            if let Some(ModalView::QuickPopover(q, _)) = &mut a.ui.modal {
+                q.selected = 16
+            } else {
+                panic!()
+            }
+            a.handle_key(key(KeyCode::Enter));
+            a.ui.view.selection = CellSelection::single(cell("E2"));
+            a.ui.view.top_row = 4;
+            let image = frame(&mut d, &mut a, AREA);
+            assert!(image.contains(marker), "{protocol:?}");
+            assert_eq!(a.geom.rows[0].0, 1);
+            assert_eq!(a.geom.rows[1].0, 4);
+            assert_eq!(a.geom.cols[0].0, 1);
+            let (_, x, right) = a.geom.cols[2];
+            let (_, top, bottom) = a.geom.rows[0];
+            let region = d.compositor.region(SLOT_GRID);
+            let mid =
+                ((top + bottom) / 2 * region.rect.width as u32 * 8 + (x + right) / 2) as usize * 4;
+            assert_eq!(&region.base_rgba[mid..mid + 4], &[0xff, 0, 0, 255]);
+            target(&a, StudioHit::SheetAdd);
+            click(&mut a, StudioHit::StatusStatsCopy);
+            assert!(a.clipboard.read_text().unwrap().contains('\t'));
+            click(
+                &mut a,
+                StudioHit::FilterArrow {
+                    owner_idx: 0,
+                    col_id: 1,
+                },
+            );
+            assert!(matches!(a.ui.modal, Some(ModalView::AutoFilterPopover(_))));
+            frame(&mut d, &mut a, AREA);
+            target(&a, StudioHit::ModalItem(0));
+            a.handle_key(key(KeyCode::Esc));
+            a.execute(FormatCells);
+            frame(&mut d, &mut a, AREA);
+            click(&mut a, StudioHit::FormatTab(2));
+            assert!(matches!(&a.ui.modal,Some(ModalView::FormatInspector(f)) if f.tab==2));
+            a.handle_key(key(KeyCode::Esc));
+            a.execute(FindReplace);
+            a.paste("Seoul");
+            frame(&mut d, &mut a, AREA);
+            target(&a, StudioHit::DrawerItem(0));
+            a.handle_key(key(KeyCode::Esc));
+            for c in "=SU".chars() {
+                a.handle_key(key(KeyCode::Char(c)))
+            }
+            frame(&mut d, &mut a, AREA);
+            click(&mut a, StudioHit::PopoverItem(0));
+            assert_eq!(a.ui.draft, "=SUM(");
+            frame(&mut d, &mut a, AREA);
+            target(&a, StudioHit::PopoverArea);
+            let g = &a.geom;
+            let (x, y) = (
+                g.area.x + ((g.cols[0].1 + g.cols[0].2) / 16) as u16,
+                g.area.y + ((g.rows[0].1 + g.rows[0].2) / 32) as u16,
+            );
+            assert_eq!(g.hit_test(x, y), Some(StudioHit::Cell(A1)));
+            down(&mut a, x, y);
+            assert_eq!(a.ui.draft, "=SUM(A1");
+            frame(&mut d, &mut a, AREA);
+            assert!(d
+                .compositor
+                .region(SLOT_GRID)
+                .base_rgba
+                .as_chunks::<4>()
+                .0
+                .contains(&[0x27, 0x8a, 0xff, 0xff]));
+            a.handle_key(key(KeyCode::Esc));
+            a.handle_key(key(KeyCode::Esc));
+            a.ui.view.selection = CellSelection::single(A1);
+            a.execute(AutoFitColumn);
+            let width = a.ui.view.col_widths[&1];
+            a.execute(EditUndo);
+            frame(&mut d, &mut a, AREA);
+            let g = &a.geom;
+            let (x, y) = (g.area.x + (g.cols[0].2 / 8) as u16, g.area.y);
+            assert_eq!(g.hit_test(x, y), Some(StudioHit::ColumnResize(1)));
+            down(&mut a, x, y);
+            down(&mut a, x, y);
+            assert_eq!(a.ui.view.col_widths[&1], width);
+            frame(&mut d, &mut a, AREA);
+            click(&mut a, StudioHit::SheetAdd);
+            assert_eq!(a.ui.visible_sheets.len(), 2);
+            a.execute(EditUndo);
+            assert_eq!(a.ui.visible_sheets.len(), 1);
+        }
+    }
+
+    #[test]
     fn p1_halfblock_timeout_extreme_geometry_and_fallback() {
         let mut app = StudioApp::launch(InteractiveLaunch::Blank {
             open_files_drawer: false,
@@ -597,7 +790,7 @@ mod tests {
         assert!(app.text_ui && app.ui.hangul);
         app.execute(ViewToggleTextUi);
         assert!(frame(&mut d, &mut app, AREA).contains("Untitled"));
-        assert!(d.fonts.is_none() && !d.tracker.was_kitty_used());
+        assert!(app.fonts.is_none() && !d.tracker.was_kitty_used());
         assert!(frame(&mut d, &mut app, Rect::ZERO).is_empty());
         assert!(frame(&mut d, &mut app, Rect::new(0, 0, 400, 200)).contains("Sheet1"));
         let mut app = StudioApp::blank().unwrap();

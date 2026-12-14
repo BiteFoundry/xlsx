@@ -42,35 +42,19 @@ impl Chrome<'_, '_> {
         }
         let header = rows(&mut area, 2);
         self.line(header, false);
-        let files = drawer.kind == DrawerKind::Files;
-        let heading = match drawer.kind {
-            DrawerKind::Files => "Files",
-            DrawerKind::Sheets => "Sheets",
-            DrawerKind::Find => "Find",
-            DrawerKind::Names => "Names",
-        };
-        self.label(header, heading, p.ink);
-        if matches!(drawer.kind, DrawerKind::Find | DrawerKind::Names) {
-            return;
+        for (i, t) in view.drawer_titles(drawer.kind).iter().enumerate() {
+            let r = if i == 0 { header } else { rows(&mut area, 1) };
+            self.label(r, t, p.ink);
         }
         for index in drawer.offset.. {
             if area.is_empty() {
                 break;
             }
-            let (label, active) = if files {
-                let Some(item) = view.file_entries.get(index) else {
-                    break;
-                };
-                (item.to_string_lossy(), false)
-            } else {
-                let Some(tab) = view.visible_sheets.get(index) else {
-                    break;
-                };
-                (
-                    tab.name.as_str().into(),
-                    tab.sheet_id == view.active_sheet_id,
-                )
+            let Some(label) = view.drawer_label(drawer.kind, index) else {
+                break;
             };
+            let active = drawer.kind == DrawerKind::Sheets
+                && view.visible_sheets[index].sheet_id == view.active_sheet_id;
             let mut r = rows(&mut area, 1);
             self.hits.push(r, StudioHit::DrawerItem(index));
             if drawer.selected == index {

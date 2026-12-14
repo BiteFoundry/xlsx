@@ -905,23 +905,41 @@ fn u3_draft_mode_ime_and_external_paste() {
     app.handle_key(key(Enter));
     assert_eq!(cell(&app, 1, 1).value, CellValue::Text("=1+2".into()));
     assert!(cell(&app, 1, 1).formula.is_none());
-    for k in [
-        Char('='),
-        Char('1'),
-        Char('+'),
-        Char('2'),
-        Tab,
-        Char('b'),
-        Enter,
-        Char('c'),
-    ] {
-        app.handle_event(Event::Key(key(k)));
-        app.handle_event(Event::Key(KeyEvent {
-            kind: KeyEventKind::Release,
-            ..key(k)
-        }));
+    let burst = |app: &mut StudioApp| {
+        for k in [
+            Char('='),
+            Char('1'),
+            Char('+'),
+            Char('2'),
+            Tab,
+            Char('b'),
+            Enter,
+            Char('c'),
+        ] {
+            app.handle_event(Event::Key(key(k)));
+            app.handle_event(Event::Key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..key(k)
+            }));
+        }
+        app.tick(std::time::Instant::now() + std::time::Duration::from_millis(20));
+    };
+    burst(&mut app);
+    assert!(!app.is_editing(), "{:?}", app.toasts.current());
+    for (row, col, t) in [(2, 1, "=1+2"), (2, 2, "b"), (3, 1, "c")] {
+        assert_eq!(cell(&app, row, col).value, CellValue::Text(t.into()));
     }
-    app.tick(std::time::Instant::now() + std::time::Duration::from_millis(20));
+    assert!(cell(&app, 2, 1).formula.is_none());
+    app.handle_key(ctrl(Char('z')));
+    assert!(app
+        .session
+        .active_grid(1)
+        .unwrap()
+        .cells
+        .keys()
+        .all(|&(r, _)| r < 2));
+    app.handle_key(key(F(2)));
+    burst(&mut app);
     assert_eq!(app.ui.draft, "=1+2\tb\nc");
     app.handle_event(Event::Key(key(Tab)));
     app.handle_event(Event::FocusGained);
@@ -1538,4 +1556,821 @@ fn studio_files_cached_until_focus_and_nested_open() {
     app.handle_event(Event::Paste("Show formulas".into()));
     app.handle_key(key(KeyCode::Enter));
     assert!(app.ui.show_formulas);
+}
+
+mod wave3 {
+    use super::*;
+    use bitefoundry_xlsx::{AxisEdit, CellRange, FilterOwner, XlsxEdit};
+    use ratatui::crossterm::event::{KeyCode::*, MouseButton as B, MouseEventKind as M};
+    use xlsx_cli::studio::{
+        actions::ActionId as A,
+        clipboard::{MemoryClipboard, PasteSpecial},
+        geom::{AutoFillOption, FormatPainterMode, StudioHit as H},
+    };
+    fn at(s: &str) -> CellCoord {
+        CellCoord::from_a1(s).unwrap()
+    }
+    fn app() -> StudioApp {
+        let mut a = StudioApp::blank().unwrap();
+        a.clipboard = Box::<MemoryClipboard>::default();
+        a
+    }
+    fn press(a: &mut StudioApp, k: KeyCode) {
+        a.handle_key(key(k))
+    }
+    fn hit(a: &StudioApp, h: H) -> ratatui::layout::Rect {
+        a.hits
+            .find_rect(|t| *t == h)
+            .unwrap_or_else(|| panic!("missing {h:?} {:?}", a.toasts.current()))
+    }
+    fn pointer(a: &mut StudioApp, h: H, k: M) {
+        let r = hit(a, h);
+        assert_eq!(a.hits.hit(r.x, r.y), Some(h));
+        mouse(a, r.x, r.y, k, KeyModifiers::NONE)
+    }
+    fn click(a: &mut StudioApp, h: H) {
+        studio_screen(a);
+        pointer(a, h, M::Down(B::Left));
+        pointer(a, h, M::Up(B::Left));
+    }
+    fn drag(a: &mut StudioApp, from: H, to: H) {
+        studio_screen(a);
+        pointer(a, from, M::Down(B::Left));
+        pointer(a, to, M::Drag(B::Left));
+        pointer(a, to, M::Up(B::Left));
+    }
+    fn tip(a: &mut StudioApp, keys: &str) {
+        press(a, F(1));
+        type_in(a, keys);
+        assert!(a.ui.keytips.is_none());
+    }
+    fn style(a: &StudioApp, s: &str) -> bitefoundry_xlsx::ResolvedStyle {
+        a.session
+            .cell_style(a.session.position.active_sheet_id, at(s))
+            .unwrap()
+    }
+
+    #[test]
+    fn u5_format_painter_and_resize() {
+        let mut a = app();
+        a.handle_key(ctrl(Char('1')));
+        assert!(matches!(a.ui.modal, Some(ModalView::FormatInspector(_))));
+        assert!(studio_screen(&mut a).contains("Format cells"));
+        for code in [Tab, Tab, Down, Down, Char(' '), Enter] {
+            press(&mut a, code)
+        }
+        assert!(style(&a, "A1").font.bold);
+        for key in ['i', 'u'] {
+            a.handle_key(ctrl(Char(key)))
+        }
+        assert!(style(&a, "A1").font.italic && style(&a, "A1").font.underline);
+        tip(&mut a, "hh");
+        assert!(matches!(a.ui.modal, Some(ModalView::QuickPopover(..))));
+        press(&mut a, Down);
+        press(&mut a, Enter);
+        assert!(style(&a, "A1").fill.fg_color.is_some());
+        a.execute(A::FormatPainter);
+        assert_eq!(a.ui.format_painter.unwrap().mode, FormatPainterMode::Once);
+        click(&mut a, H::Cell(at("B2")));
+        assert!(style(&a, "B2").font.bold && a.ui.format_painter.is_none());
+        a.execute(A::FormatPainter);
+        a.execute(A::FormatPainter);
+        assert_eq!(a.ui.format_painter.unwrap().mode, FormatPainterMode::Locked);
+        for c in ["C2", "C3"] {
+            click(&mut a, H::Cell(at(c)));
+            assert!(style(&a, c).font.bold);
+        }
+        press(&mut a, Esc);
+        assert!(a.ui.format_painter.is_none());
+        go(&mut a, "A1");
+        enter(&mut a, "a fairly long column value here");
+        click(&mut a, H::ColumnResize(1));
+        click(&mut a, H::ColumnResize(1));
+        let w = a.ui.view.col_widths[&1];
+        assert!(w > 10.);
+        a.execute(A::EditUndo);
+        assert!(a.ui.view.col_widths.is_empty());
+        a.execute(A::AutoFitColumn);
+        assert_eq!(a.ui.view.col_widths[&1], w);
+        a.execute(A::AutoFitRow);
+        assert!(a.ui.view.row_heights.contains_key(&2));
+        studio_screen(&mut a);
+        pointer(&mut a, H::RowResize(2), M::Down(B::Left));
+        pointer(&mut a, H::RowHeader(5), M::Drag(B::Left));
+        let before = a.ui.view.row_heights[&2];
+        studio_screen(&mut a);
+        assert_eq!(a.ui.view.row_heights[&2], before);
+        mouse(&mut a, 10, 10, M::Up(B::Left), KeyModifiers::NONE);
+        assert!(a.ui.view.row_heights[&2] > before);
+        a.execute(A::EditUndo);
+        assert_eq!(a.ui.view.row_heights[&2], before);
+    }
+    #[test]
+    fn u5_freeze_and_merge_across_all_quadrants() {
+        let mut a = app();
+        a.paste("a\tb\nc\td");
+        go(&mut a, "B2");
+        tip(&mut a, "w3");
+        let f = a.ui.view.freeze.unwrap();
+        assert_eq!((f.rows, f.cols), (1, 1));
+        studio_screen(&mut a);
+        for k in [M::ScrollDown, M::ScrollRight] {
+            pointer(&mut a, H::Cell(at("B2")), k);
+        }
+        studio_screen(&mut a);
+        for address in ["A1", "E1", "A5", "E5"] {
+            let c = H::Cell(at(address));
+            let r = hit(&a, c);
+            assert_eq!(a.geom.hit_test(r.x, r.y), Some(c));
+        }
+        go(&mut a, "A1:B2");
+        a.execute(A::MergeCenter);
+        let Some(ModalView::Confirm(c)) = &a.ui.modal else {
+            panic!("{:?}", a.toasts.current())
+        };
+        for addr in ["B1", "A2", "B2"] {
+            assert!(c.summary.contains(addr));
+        }
+        press(&mut a, Esc);
+        assert_eq!(cell(&a, 2, 2).value, CellValue::Text("d".into()));
+        a.execute(A::MergeCenter);
+        press(&mut a, Enter);
+        assert_eq!(a.ui.view.merges.len(), 1, "{:?}", a.toasts.current());
+        a.ui.view.top_row = 2;
+        a.ui.view.left_col = 2;
+        studio_screen(&mut a);
+        let r = hit(&a, H::Cell(at("A1")));
+        assert_eq!(r.height, 2);
+        for x in [r.x, r.right() - 2] {
+            for y in [r.y, r.bottom() - 1] {
+                assert_eq!(a.geom.hit_test(x, y), Some(H::Cell(at("A1"))));
+            }
+        }
+        press(&mut a, Right);
+        assert_eq!(a.ui.view.selection.active, at("C1"));
+        a.execute(A::EditUndo);
+        assert_eq!(cell(&a, 2, 2).value, CellValue::Text("d".into()));
+        a.execute(A::EditRedo);
+        assert_eq!(a.ui.view.merges.len(), 1);
+        a.execute(A::Unmerge);
+        assert!(a.ui.view.merges.is_empty());
+        a.execute(A::UnfreezePanes);
+        assert!(a.ui.view.freeze.is_none());
+    }
+    #[test]
+    fn u5_sheet_actions_and_tab_drag() {
+        let mut a = app();
+        click(&mut a, H::SheetAdd);
+        assert_eq!(a.sheet_name(), "Sheet2");
+        a.execute(A::EditUndo);
+        assert_eq!(a.ui.visible_sheets.len(), 1);
+        a.execute(A::EditRedo);
+        studio_screen(&mut a);
+        pointer(&mut a, H::SheetTab(2), M::Down(B::Right));
+        assert!(studio_screen(&mut a).contains("Rename sheet"));
+        press(&mut a, Esc);
+        a.execute(A::SheetRename);
+        enter(&mut a, "Data");
+        assert_eq!(a.sheet_name(), "Data");
+        a.execute(A::SheetDuplicate);
+        assert_eq!(a.ui.visible_sheets.len(), 3);
+        a.execute(A::SheetTabColor);
+        press(&mut a, Down);
+        press(&mut a, Enter);
+        assert!(a.ui.view.tab_color.is_some());
+        drag(&mut a, H::SheetTab(3), H::SheetTab(1));
+        assert_eq!(
+            a.ui.visible_sheets[0].sheet_id,
+            3,
+            "{:?}",
+            a.toasts.current()
+        );
+        a.execute(A::SheetHide);
+        assert_eq!(a.ui.visible_sheets.len(), 2);
+        a.execute(A::SheetUnhide);
+        press(&mut a, Enter);
+        assert_eq!(a.ui.visible_sheets.len(), 3);
+        a.execute(A::SheetDelete);
+        press(&mut a, Enter);
+        assert_eq!(a.ui.visible_sheets.len(), 2);
+        a.execute(A::EditUndo);
+        assert_eq!(a.ui.visible_sheets.len(), 3);
+    }
+    #[test]
+    fn u6_scenario_a_point_mouse_and_cross_sheet_keyboard() {
+        for keyboard in [false, true] {
+            let mut a = app();
+            if keyboard {
+                a.execute(A::SheetAdd);
+            }
+            enter(&mut a, "10");
+            enter(&mut a, "20");
+            if keyboard {
+                go(&mut a, "A1");
+                click(&mut a, H::SheetTab(1));
+            }
+            go(&mut a, "E2");
+            type_in(&mut a, "=SU");
+            assert!(studio_screen(&mut a).contains("SUM("));
+            press(&mut a, Down);
+            press(&mut a, Up);
+            press(&mut a, Tab);
+            assert_eq!(a.ui.draft, "=SUM(");
+            assert!(a
+                .ui
+                .autocomplete
+                .as_ref()
+                .unwrap()
+                .active_signature()
+                .is_some());
+            if keyboard {
+                press(&mut a, Left);
+                assert_eq!(a.ui.draft, "=SUM(D2");
+                click(&mut a, H::SheetTab(2));
+                a.handle_key(KeyEvent::new(Down, KeyModifiers::SHIFT));
+                assert_eq!(a.ui.draft, "=SUM('Sheet2'!A1:A2");
+            } else {
+                drag(&mut a, H::Cell(at("A1")), H::Cell(at("A2")));
+                assert_eq!(a.ui.draft, "=SUM(A1:A2");
+            }
+            let draft = a.ui.draft.clone();
+            press(&mut a, F(4));
+            assert!(a.ui.draft.contains('$'), "{}", a.ui.draft);
+            for _ in 0..3 {
+                press(&mut a, F(4))
+            }
+            assert_eq!(draft, a.ui.draft);
+            enter(&mut a, ")");
+            assert_eq!(a.sheet_name(), "Sheet1");
+            assert_eq!(
+                a.ui.view.selection.active,
+                at("E3"),
+                "{:?}",
+                a.toasts.current()
+            );
+            assert_eq!(cell(&a, 2, 5).value, CellValue::Number(30.));
+            press(&mut a, Up);
+            tip(&mut a, "mp");
+            assert_eq!(
+                a.ui.trace.as_ref().unwrap().precedents[0].1,
+                CellRange::parse("A1:A2").unwrap()
+            );
+            if keyboard {
+                click(&mut a, H::SheetTab(2));
+            }
+            go(&mut a, "A1");
+            a.execute(A::TraceDependents);
+            assert_eq!(a.ui.trace.as_ref().unwrap().dependents[0].1.start, at("E2"));
+            a.execute(A::RemoveArrows);
+            assert!(a.ui.trace.is_none());
+        }
+    }
+    #[test]
+    fn u6_point_enter_and_ime_flush() {
+        let mut a = app();
+        enter(&mut a, "5");
+        go(&mut a, "E2");
+        type_in(&mut a, "=SU");
+        press(&mut a, Tab);
+        click(&mut a, H::Cell(at("A1")));
+        press(&mut a, Enter);
+        assert_eq!(
+            a.ui.view.selection.active,
+            at("E3"),
+            "{:?}",
+            a.toasts.current()
+        );
+        assert_eq!(cell(&a, 2, 5).value, CellValue::Number(5.));
+        press(&mut a, F(8));
+        type_in(&mut a, "ㅎㅏ");
+        press(&mut a, Esc);
+        assert!(a.is_editing());
+        press(&mut a, Esc);
+        assert!(!a.is_editing());
+        press(&mut a, F(8));
+        type_in(&mut a, "=A1");
+        press(&mut a, F(4));
+        assert_eq!(a.ui.draft, "=$A$1");
+        a.execute(A::EditUndo);
+        assert_eq!(a.ui.draft, "=A1");
+    }
+    #[test]
+    fn u6_layered_escape_and_completion_tail() {
+        let mut a = app();
+        a.execute(A::Copy);
+        a.execute(A::FormatPainter);
+        type_in(&mut a, "=SU");
+        press(&mut a, Esc);
+        assert_eq!(a.ui.draft, "=SU");
+        assert!(a.ui.autocomplete.is_none());
+        type_in(&mut a, "M(");
+        press(&mut a, Down);
+        assert_eq!(a.ui.draft, "=SUM(A2");
+        press(&mut a, Esc);
+        assert_eq!(a.ui.draft, "=SUM(");
+        press(&mut a, Esc);
+        assert!(!a.is_editing());
+        press(&mut a, Esc);
+        assert!(a.ui.format_painter.is_none() && a.ui.clipboard_marker.is_some());
+        press(&mut a, Esc);
+        assert!(a.ui.clipboard_marker.is_none());
+        type_in(&mut a, "=SU+42");
+        for _ in 0..3 {
+            press(&mut a, Left)
+        }
+        press(&mut a, Enter);
+        assert_eq!(a.ui.draft, "=SUM(+42");
+    }
+
+    #[test]
+    fn u7_fill_series_formula_save_swap() {
+        let mut a = app();
+        enter(&mut a, "1");
+        enter(&mut a, "2");
+        go(&mut a, "B1");
+        enter(&mut a, "=A1*3");
+        enter(&mut a, "=A2*3");
+        go(&mut a, "A1:B2");
+        studio_screen(&mut a);
+        pointer(&mut a, H::AutoFillHandle, M::Down(B::Left));
+        pointer(&mut a, H::Cell(at("B5")), M::Drag(B::Left));
+        assert_eq!(a.ui.autofill_preview.as_ref().unwrap().target.end, at("B5"));
+        pointer(&mut a, H::Cell(at("B5")), M::Up(B::Left));
+        assert_eq!(
+            a.ui.autofill_option,
+            Some(AutoFillOption::FillSeries),
+            "{:?}",
+            a.toasts.current()
+        );
+        assert_eq!(cell(&a, 5, 1).value, CellValue::Number(5.));
+        assert_eq!(cell(&a, 5, 2).formula.as_deref(), Some("A5*3"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filled.xlsx");
+        a.execute(A::FileSave);
+        submit(&mut a, &path);
+        assert!(!a.session.is_dirty());
+        click(&mut a, H::PopoverItem(0));
+        assert!(a.session.is_dirty(), "{:?}", a.toasts.current());
+        assert_eq!(cell(&a, 5, 1).value, CellValue::Number(1.));
+        a.execute(A::FileSave);
+        assert!(!a.session.is_dirty());
+        a.execute(A::EditUndo);
+        assert!(a.ui.autofill_option.is_none());
+        assert!(!a
+            .session
+            .active_grid(1)
+            .unwrap()
+            .cells
+            .contains_key(&(5, 1)));
+        a.execute(A::EditRedo);
+        assert!(!a.session.is_dirty());
+        assert_eq!(
+            ops::open(&path)
+                .unwrap()
+                .read_sheet("Sheet1")
+                .unwrap()
+                .cells[&(5, 2)]
+                .value,
+            CellValue::Number(3.)
+        );
+        go(&mut a, "A2:C2");
+        a.handle_key(ctrl(Char('r')));
+        assert_eq!(cell(&a, 2, 3).value, CellValue::Number(2.));
+        go(&mut a, "C2:C5");
+        a.handle_key(ctrl(Char('d')));
+        assert_eq!(cell(&a, 5, 3).value, CellValue::Number(2.));
+    }
+    #[test]
+    fn u7_clipboard_safety_stats_and_osc52() {
+        let mut a = app();
+        a.handle_event(Event::Paste("1\t2\n3\t4".into()));
+        go(&mut a, "A1:B2");
+        a.handle_key(ctrl(Char('c')));
+        assert!(!a.ui.clipboard_marker.unwrap().is_cut);
+        go(&mut a, "E1");
+        a.handle_key(KeyEvent::new(
+            Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert!(studio_screen(&mut a).contains("Paste special"));
+        press(&mut a, Up);
+        assert!(matches!(
+            a.ui.modal,
+            Some(ModalView::PasteSpecial(PasteSpecial::Transpose))
+        ));
+        press(&mut a, Enter);
+        assert_eq!(cell(&a, 1, 6).value, cell(&a, 2, 1).value);
+        go(&mut a, "B1");
+        a.handle_key(ctrl(Char('x')));
+        assert!(a.ui.clipboard_marker.unwrap().is_cut);
+        go(&mut a, "H1");
+        enter(&mut a, "10");
+        assert!(a.ui.clipboard_marker.unwrap().is_cut);
+        go(&mut a, "D5");
+        a.handle_key(ctrl(Char('v')));
+        assert_eq!(cell(&a, 5, 4).value, CellValue::Text("2".into()));
+        assert!(a
+            .session
+            .active_grid(1)
+            .unwrap()
+            .cells
+            .get(&(1, 2))
+            .is_none_or(|c| c.value == CellValue::Empty));
+        assert!(a.ui.clipboard_marker.is_none());
+        go(&mut a, "A1");
+        a.execute(A::Cut);
+        enter(&mut a, "55");
+        assert!(a.ui.clipboard_marker.is_none());
+        go(&mut a, "D6");
+        a.execute(A::Paste);
+        assert_eq!(cell(&a, 1, 1).value, CellValue::Number(55.));
+        go(&mut a, "A1");
+        a.execute(A::Cut);
+        a.clipboard = Box::new(MemoryClipboard {
+            text: Some("55".into()),
+            ..Default::default()
+        });
+        go(&mut a, "E7");
+        a.execute(A::Paste);
+        assert_eq!(cell(&a, 1, 1).value, CellValue::Number(55.));
+        go(&mut a, "A1");
+        click(&mut a, H::StatusStatsCopy);
+        assert_eq!(a.clipboard.read_text().unwrap(), "55\t55\t1\t55\t55");
+        let mut out = tempfile::tempfile().unwrap();
+        a.osc52 = Box::new(out.try_clone().unwrap());
+        a.clipboard = Box::new(MemoryClipboard {
+            headless: true,
+            ..Default::default()
+        });
+        a.execute(A::Copy);
+        use std::io::{Read, Seek};
+        out.rewind().unwrap();
+        let mut s = String::new();
+        out.read_to_string(&mut s).unwrap();
+        assert!(s.contains("]52;"), "{s:?}");
+    }
+    #[test]
+    fn u8_sort_filter_manual_rows_and_skip_filtered_fill() {
+        let mut a = app();
+        a.paste("Group\tValue\nalpha\t1\nbeta\t2\nalpha\t3\nother\t4");
+        go(&mut a, "A1:B5");
+        tip(&mut a, "as");
+        assert!(studio_screen(&mut a).contains("Sort A1:B5"));
+        press(&mut a, Char('h'));
+        press(&mut a, Char(' '));
+        press(&mut a, Enter);
+        assert_eq!(cell(&a, 2, 1).value, CellValue::Text("other".into()));
+        a.execute(A::EditUndo);
+        let hide = XlsxEdit::Rows(AxisEdit::SetHidden {
+            sheet_id: 1,
+            start: 5,
+            end: 5,
+            hidden: true,
+        });
+        a.session
+            .apply_edits(&[hide], Default::default(), a.session.position.clone())
+            .unwrap();
+        a.handle_key(KeyEvent::new(
+            Char('l'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(a.ui.view.auto_filters.len(), 1, "{:?}", a.toasts.current());
+        click(
+            &mut a,
+            H::FilterArrow {
+                owner_idx: 0,
+                col_id: 0,
+            },
+        );
+        type_in(&mut a, "ph");
+        press(&mut a, Char(' '));
+        if let Some(ModalView::AutoFilterPopover(f)) = &a.ui.modal {
+            assert_eq!(f.owner, FilterOwner::Worksheet);
+            assert_eq!(f.options[0], ("alpha".into(), 2, false));
+            assert!(f.options[1].2);
+        } else {
+            panic!()
+        }
+        press(&mut a, Enter);
+        let reasons = a.session.hidden_row_reasons(1);
+        assert_eq!(reasons.filter, [2, 4].into());
+        assert!(reasons.manual.contains(&5));
+        go(&mut a, "B1");
+        a.handle_key(KeyEvent::new(Down, KeyModifiers::ALT));
+        if let Some(ModalView::AutoFilterPopover(f)) = &a.ui.modal {
+            assert_eq!(f.options.len(), 2)
+        } else {
+            panic!()
+        }
+        press(&mut a, Esc);
+        a.execute(A::EditUndo);
+        assert_eq!(a.ui.view.hidden_rows, [5].into());
+        a.execute(A::EditRedo);
+        assert_eq!(a.ui.view.hidden_rows, [2, 4, 5].into());
+        go(&mut a, "C1");
+        enter(&mut a, "7");
+        go(&mut a, "C1:C6");
+        a.handle_key(ctrl(Char('d')));
+        assert_eq!(cell(&a, 3, 3).value, CellValue::Number(7.));
+        assert!(!a
+            .session
+            .active_grid(1)
+            .unwrap()
+            .cells
+            .contains_key(&(4, 3)));
+        go(&mut a, "A1");
+        a.execute(A::ClearFilters);
+        assert_eq!(a.ui.view.hidden_rows, [5].into());
+    }
+    #[test]
+    fn u8_find_replace_and_name_manager() {
+        let mut a = app();
+        enter(&mut a, "hello");
+        enter(&mut a, "hello");
+        go(&mut a, "E4");
+        a.handle_key(ctrl(Char('f')));
+        type_in(&mut a, "hellx");
+        a.handle_key(ctrl(Char('h')));
+        type_in(&mut a, "o");
+        assert_eq!(a.ui.find_state.query, "hello");
+        assert!(studio_screen(&mut a).contains("Replace"));
+        press(&mut a, F(3));
+        assert_eq!(a.ui.view.selection.active, at("A2"));
+        a.handle_key(KeyEvent::new(F(3), KeyModifiers::SHIFT));
+        assert_eq!(a.ui.view.selection.active, at("A1"));
+        press(&mut a, Tab);
+        a.paste("New\r\ntext");
+        press(&mut a, Enter);
+        assert!(studio_screen(&mut a).contains("Replace all"));
+        press(&mut a, Enter);
+        assert_eq!(cell(&a, 2, 1).value, CellValue::Text("New text".into()));
+        press(&mut a, Esc);
+        assert_eq!(a.ui.view.selection.active, at("E4"));
+        a.handle_key(ctrl(F(3)));
+        press(&mut a, Insert);
+        enter(&mut a, "Report=Sheet1!A1");
+        assert!(
+            studio_screen(&mut a).contains("Report"),
+            "{:?}",
+            a.toasts.current()
+        );
+        press(&mut a, Enter);
+        assert_eq!(a.ui.view.selection.active, at("A1"));
+        a.handle_key(ctrl(F(3)));
+        press(&mut a, F(2));
+        press(&mut a, Backspace);
+        enter(&mut a, "2");
+        press(&mut a, Esc);
+        go(&mut a, "Report");
+        assert_eq!(a.ui.view.selection.active, at("A2"));
+        a.handle_key(ctrl(F(3)));
+        press(&mut a, Delete);
+        press(&mut a, Enter);
+        assert!(a.session.defined_names().is_empty());
+        press(&mut a, Esc);
+        a.execute(A::SheetAdd);
+        enter(&mut a, "secret");
+        a.execute(A::SheetHide);
+        a.handle_key(ctrl(Char('f')));
+        for _ in 0..5 {
+            press(&mut a, Backspace)
+        }
+        type_in(&mut a, "secret");
+        press(&mut a, F(3));
+        assert!(
+            matches!(a.ui.modal, Some(ModalView::Confirm(_))),
+            "{:?}",
+            a.ui.find_state
+        );
+        press(&mut a, Enter);
+        assert_eq!(a.sheet_name(), "Sheet2");
+        press(&mut a, Esc);
+        assert_eq!(a.sheet_name(), "Sheet1");
+    }
+
+    #[test]
+    fn u8_table_filter_and_u6_protected_error_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table.xlsx");
+        let bytes: Vec<_> = (0..TABLE_BOOK.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&TABLE_BOOK[i..i + 2], 16).unwrap())
+            .collect();
+        fs::write(&path, bytes).unwrap();
+        let mut a = StudioApp::open(&path, SemanticStyles::new(editorial_dark())).unwrap();
+        click(
+            &mut a,
+            H::FilterArrow {
+                owner_idx: 0,
+                col_id: 1,
+            },
+        );
+        let Some(ModalView::AutoFilterPopover(f)) = &a.ui.modal else {
+            panic!("{:?}", a.toasts.current())
+        };
+        assert!(matches!(f.owner, FilterOwner::Table { .. }));
+        assert_eq!(f.options.len(), 2);
+        type_in(&mut a, "red");
+        press(&mut a, Char(' '));
+        press(&mut a, Enter);
+        assert!(
+            a.ui.view.hidden_rows.contains(&2),
+            "{:?}",
+            a.toasts.current()
+        );
+        a.execute(A::EditUndo);
+        assert!(a.ui.view.hidden_rows.is_empty());
+        click(&mut a, H::SheetTab(2));
+        assert!(cell(&a, 1, 1).formula_hidden);
+        a.execute(A::ErrorChecking);
+        let Some(ModalView::ErrorInspector(e)) = &a.ui.modal else {
+            panic!()
+        };
+        assert!(e
+            .errors
+            .iter()
+            .any(|e| e.coord == at("A1") && e.formula.is_none() && e.related.is_empty()));
+        let screen = studio_screen(&mut a);
+        assert!(screen.contains("Error checking") && !screen.contains("12345"));
+    }
+
+    #[test]
+    fn u5_styled_cells_text_backend_and_real_chords() {
+        use ratatui::style::{Color, Modifier};
+        use xlsx_cli::studio::actions::WAVE3_ACTIONS;
+        let mut a = app();
+        let mut chords = std::collections::HashSet::new();
+        for action in WAVE3_ACTIONS {
+            let pair = (action.leader.unwrap(), action.chord.unwrap());
+            assert!(chords.insert(pair));
+            press(&mut a, F(1));
+            press(&mut a, Char(pair.0));
+            assert_eq!(a.ui.keytips.unwrap().leader, Some(pair.0));
+            press(&mut a, Char(pair.1));
+            assert!(a.ui.keytips.is_none());
+            match action.id {
+                A::Sort => assert!(matches!(a.ui.modal, Some(ModalView::SortModal(_)))),
+                A::FormatCells => {
+                    assert!(matches!(a.ui.modal, Some(ModalView::FormatInspector(_))))
+                }
+                A::PasteSpecial => assert!(matches!(a.ui.modal, Some(ModalView::PasteSpecial(_)))),
+                A::SheetAdd => assert_eq!(a.sheet_name(), "Sheet2"),
+                A::FileQuit => assert!(a.quit),
+                _ => {}
+            }
+            a = app();
+        }
+        enter(&mut a, "-12");
+        go(&mut a, "A1:B1");
+        let patch = bitefoundry_xlsx::StylePatch {
+            num_fmt: bitefoundry_xlsx::PatchField::Set("0;[Red]0".into()),
+            fill_color: bitefoundry_xlsx::PatchField::Set(bitefoundry_xlsx::StyleColor::Rgb(
+                "FF12A2CD".into(),
+            )),
+            ..Default::default()
+        };
+        let edit = XlsxEdit::Format {
+            sheet_id: 1,
+            range: a.ui.view.selection.range,
+            patch,
+        };
+        a.session
+            .apply_edits(&[edit], Default::default(), a.session.position.clone())
+            .unwrap();
+        a.handle_key(ctrl(Char('b')));
+        a.handle_key(ctrl(Char('i')));
+        a.handle_key(ctrl(Char('u')));
+        go(&mut a, "C3");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| a.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let b = hit(&a, H::Cell(at("B1")));
+        assert_eq!(buf[(b.x, b.y)].bg, Color::Rgb(0x12, 0xa2, 0xcd));
+        let p = &buf[(b.x - 2, b.y)];
+        assert_eq!(p.fg, Color::Rgb(255, 0, 0));
+        assert!(p
+            .modifier
+            .contains(Modifier::BOLD | Modifier::ITALIC | Modifier::UNDERLINED));
+    }
+    // Opaque XlsxWriter 3.3.6 fixture with a two-column table and protected error formula.
+    const TABLE_BOOK:&str="\
+504b03041400000008000000210076978a435d01000097050000130000005b436f6e74656e745f54797065735d2e786d6cc594cf6e022110\
+87ef7d8a0dd76617f5d0348dab87fe39b626b50f8030ba44600833daf5ed9bdd55d334566b34e9853930fcbe0f020cc7b577d91a12590ca5\
+e8173d9141d0686c5894e263fa92df8b8c5805a31c0628c506488c4737c3e9260265b577814a5131c707294957e015151821d4decd3179c5\
+54605ac8a8f4522d400e7abd3ba9313004ceb9c910a3e113ccd5ca71f65c33844e248123913d768d0dab142a4667b5628b41ae83f941c9b7\
+8422816b7ba8b2916e6bef843c4868667e076cd7bdad21256b209ba8c4afca4329a4413d491849aa188be3290734713eb71a0cea9587c005\
+3442064c1e1346486c61ef7c94ad31c1f9f0dd1935abff48ac9d24de38a08bb74a3181325401b07745177a82cc1578e8c6fec5fc36e604f0\
+13d37286b8bcf6669b5a7865c31ff86d33c9b6f4af2cb2cf3fd363f04f1eac660ea82bd73e8b36f4d4d5af5402f3cec986c5d55fc0f7ec9d\
+876cffd5d117504b030414000000080000002100f29f49dae90000004b0200000b0000005f72656c732f2e72656c73add2c14a03311006e0\
+bb4f11e6decdb6828874b717117a13591f604c6677c3269990899abebd2088566ae9c1fbcf3fdf0cb3ddd5e0d51b65711c3b58372d288a86\
+ad8b5307cfc3c3ea1694148c163d47eae04002bbfe6afb441e8be328b34ba26af0513a984b49775a8b9929a0349c28d6e047ce018b349c27\
+9dd02c3891deb4ed8dce3f3ba03fea547bdb41dedb35a8e190e8926e1e4767e89ecd6ba0584e8cf8950035609ea87450bd7ee7bcbc302f4d\
+0d1ef469cbe6724bfa734f1da8a0c582da70a655ca9c281747f2cdb16c1e3327f94c9c035dffe771a8168a96ec7912a6f425d2473fd07f00\
+504b030414000000080000002100b4a3cb2ef0000000460300001a000000786c2f5f72656c732f776f726b626f6f6b2e786d6c2e72656c73\
+bdd2cb6ac3301005d07dbf42cc3e96ed3e28257236a5906deb7e80b0c796881e46336dedbf2f24b47120982e4c5762ee62ee41cc76377a27\
+3e31918d414191e5203034b1b5a157f05ebf6c1e4110ebd06a17032a98906057dd6c5fd169b63190b10389d1bb400a0cf3f024253506bda6\
+2c0e1846efba98bc66ca62eae5a09b83ee519679fe20d37c0754173bc5be5590f66d01a29e06fccbeed875b6c1e7d87c780c7ca5427ec574\
+2083c8206a9d7a6405bf11c9e35364a37720af63ca7fc6944b98db35316cd0e319721c4fe1e287dcad69209e1cd219719a97eaef57ad373a\
+61fbc6c9867eae98c73f187971fed537504b03041400000008000000210051dfc3b68d0100005103000018000000786c2f776f726b736865\
+6574732f7368656574312e786d6c8d934b6fd43010c7ef7c0a6beeacf3d8028a6257adaa8a1e902aa0dcbdf124b16a7b22dbbb59be3d4a42\
+97688910b779f8ff9b87edfaf6ec2c3b618886bc807c970143df9036be13f0f2fdf1fd27603129af95258f027e62845bf9ae1e29bcc61e31\
+b1b3b33e0ae8531a2ace63d3a353714703fab3b32d05a752dc51e8781c022a3d8b9ce545967de04e190f0ba10affc3a0b6350d3e507374e8\
+d30209685532e4636f8608b2d6c6a19fe661015b01777975bf072eebb9f20f83635cd92ca9c337b4d824d4027260d36007a2d729f9a40564\
+9394ffa57d9c9b7a0e4c63ab8e367da5f1339aae4f02f29b4bb5079594ac038d2cccf038a86957795580ac9b297897034b02a6be4f32abf9\
+49d6bcf99dbb5fe7f24b8e071a2fd062135a5c49165cb1c215dbb87213575e49165cb9c295dbb8fd266e7f255970fb7f74b7ec7fd9e6a03a\
+fca242677c6416db2420db7d041696e5cf76a261b66e801d2825726f5e8f4a6398bc12584b94de1c2eeba40e169f5548913574f4d345c22a\
+ca4265b480f0a4f3f945fc392e6b7ef90df217504b030414000000080000002100560aa022600100004a02000018000000786c2f776f726b\
+7368656574732f7368656574322e786d6c8d92414fdc301085effd15ee70ee3a816e412bdb086985e050095585bbd7992486d813d9c366fb\
+ef2b3b5a54a9176eef8dc79fe78dac6e4f6112474cd953d4d06e1a10181d753e0e1a9e7fdf7fbb0191d9c6ce4e1451c31fcc706bbea885d2\
+5b1e11599cc214b3869179de4999dd88c1e60dcd184f61ea2905cb79436990794e68bb7a294cf2b2697ec8607d8495b04b9f6150df7b877b\
+72ef0123af908493654f318f7ece6054e703c6924724ec35dcb5208daacfbe785cf23f5a941407a2b7621e3b0d4d6995fff5ded7099e92e8\
+b0b7ef13ffa2e501fd30b28676fb41df5bb646255a44d2d082c8b32d8b69772d18e54af1ae54eb196b4030aa37ede5d5f7ad6c94ec8d3a9a\
+8bfde38b6cbe2a79344a3aa364a2e53cd08aaff22911a32b9945f51549875774bce2b3c36893a7eaa451b31df0a74d838f594cd8b3866673\
+0d22ad19aa669aabda8238103385b31bd176988abb02d113f1d994557d7c03f317504b03041400000008000000210031ee99f05701000052\
+0200000f000000786c2f776f726b626f6f6b2e786d6c8d90cd4ec3301084ef3c85b5779ac44a225ad5a9042da212821ea03d9b78d358f54f\
+643b247d7b945429e5c6693dab996f355eae7aadc8373a2fad6190cc6220684a2ba43932f8fc78be7f00e20337822b6b90c1193dac8abb65\
+67dde9cbda13e9b5329e411d42b388225fd6a8b99fd9064daf55659de6c1cfac3b46be71c885af118356118de33cd25c1ab81016ee3f0c5b\
+55b2c4b52d5b8d265c200e150fd21a5fcbc643b1aca4c2fda510e14df3c63532e81510c57dd808195030488128dbe19f856b9bc756aa4164\
+710651712db9734460c55b153e6ad4139d4142534af3c139b8f6123bff1b1a24e90fd208db31a0690ce43ca92403d28def8314a16690e4f1\
+fcba7b4179ac0383799ec7033cbaa18fff374d62c6726b1e389071b3150c12206e210503b715c990bff56e9cb3cedfb8e98d9b8ed7a61325\
+57e5ce91618c589a66c91c48d52af5c455f96e5e2d1fcf0da1a975f103504b030414000000080000002100300c9fa907010000d101000014\
+000000786c2f7461626c65732f7461626c65312e786d6c658fd14ec2401045dffd8acdbccbb6c418256c89929098a80f821fb0d0816eb23b\
+d3ec4c05fedeb418017d3d39f7e6dee9ec90a2f9c22c81c941392ac0206db80eb473f0b95adc3e8011f554fbc8840e8e2830ab6ea6ead711\
+cd214512078d6a3bb156360d262f236e910e296e3927af32e2bcb3d266f4b534889aa21d17c5bd4d3e1098503b28c1904fe860d5979660ea\
+206df4c7f72b9871ebe0a99c3cdf8151561fe583f7cb86f7e4a0806aea3be545888af952b5d569ea9c639748cc863b520763b8e2d733e6bd\
+f3273918e3b311b9cbbd622fdb7f124b3d467ca12d5fde1ae01bd6a14b8f60a4e1fd2264d153b27f30b057ff0ff52f3587166598d8a393f1\
+4b8bf390ea1b504b0304140000000800000021006aea6bb8a3000000f100000014000000786c2f736861726564537472696e67732e786d6c\
+5dc841aac2301000d0bda708b3b7a9a21f91245d089e400f90df8e36904c6a6622f5f6a2f2f9e0f23dd3cd29aa3b160e992cac9a1614529f\
+8740570be7d371b903c5e269f031135a782043e7168659d49c22b1855164da6bcdfd88c9739327a439c54b2ec90b37b95c354f05fdc023a2\
+a4a8d76dfba3930f04aacf95c4c21654a570ab78f87803ce707046dc3b8c1667f42bfe32e65abeb7e0f05dbfb1e2ff6966714f504b030414\
+000000080000002100b92124a4b2010000d10300000d000000786c2f7374796c65732e786d6ca5534d8bdc300cbdf75718df779c04bab4c5\
+f11e0a030b6d59d829f4ea8995c420dbc15686a4bfbe38c96666a050d89e243f3d3d7d44914f93437681986cf0352f0f0567e09b60acef6a\
+fef3747cf8c45922ed8dc6e0a1e63324fea43ec84433c26b0f406c72e853cd7ba2e18b10a9e9c1e9740803f8c9611ba2d3940e2176220d11\
+b44939c9a1a88ae251386d3d57b20d9e126bc2e8a9e6e50628997eb38bc69a9725174a36014364d483834c124a7aed60657cd568cfd166b0\
+d5cee2bcc25506968e369eb33ec40c8ab5c2629292ad45dc1ba872031651c9411341f4478bc836ff340f50731f3cac320bef1fec2eeab9ac\
+3ede242c2629790ed140bc1b7d859444684928196dd7674b61103948149c50d258dd05af314bbe656c4e52b201c4d7fc857eb577da53cbfc\
+e88e8e9e4dcd0bcef2f46fae45dcdc55667d64fd5bb555fb46b67a972c9bda5dff3fb2991e069c5f62206868bd60aee4b0bf596f8d8105ce\
+834ced36cd3ec832d6dd8a7694e5ebaaf98f7cc07853f23c5a24ebffb29ea4a499ae9b59a2a4cf08f7550ace0cb47a443aedc19a5ffdef60\
+ece83eefac177b09b4b1aefeb77c17e5e3d2c1f567547f00504b03041400000008000000210018fa4654b6050000521b000013000000786c\
+2f7468656d652f7468656d65312e786d6ced594f6fdb3614bfef5310bcb792fc274d822a45edd8edd6a40d12b7438fcf122db2a14881a493\
+f836b4c701038675c32e0376db61d856a00576e93e4db70e5b07f42b0c94645b8ae9d669336c43eb434252bff77eef0fdf33295fbe729272\
+74449466528438b8e86344442463269210df1ef42fac63a40d8818b81424c413a2f195ad0f2ec3a6a12425e824e5426f4288a931d9a6e7e9\
+889214f44599117192f2915429187d51aac48b151c3391a4dc6bf8fe9a97021318094849886f8d462c22686055e2ada9f21e27291146db85\
+88ab03ab9ad424726c7c18d87f7aa2bb5ca123e0213e662296c703726230e2a04d97ab10fbf9077b5b97bd9910374b642b72fdfc53ca9502\
+f161239753c9702618f45b1b97b667fa7300378bb85eafd7ed05337d3900a28888d2962ab6d55f0f3a539d1550315cd4ddf5db7eab8eafe8\
+6f2ee0373a9d4e7ba386cf41c5b0b5805ff7d75a571b357c0e2a86ed45fb3b57bbddb51a3e0715c3b5057cffd2c65aab8ecf41943371b880\
+b6f99c65660619497edd095ff77d7f7dba01e628afb2bb0a796196edb514ee49d597c2e4c905c30432938c8c202221ee423a540c2c016c12\
+a83c299622bdb064b9908e14cb4c883fca40e00ae4e5d31f5e3e7d8c5e3e7df4ecfe9367f77f7ef6e0c1b3fb3f3904af8348aa822fbefbfc\
+af6f3e417f3efef6c5c32fdd785dc5fff6e3a7bffef2851b68aac0e75f3dfafdc9a3e75f7ff6c7f70f1df0ab0a8655f880a544a39be418ed\
+cb14848b800cd5d9240614584d02a84cc101ec195a03de9c0077e13aa41ebc3b8a89d805bc36be57b3f580aab1610ee00d9ad680bb52f28e\
+544e776e58aeaa3b6391b8c9d5b88adb07387271774fa5b637ce2849a79bb20ea5a466e61e076120218218649fc943421c627719abc57597\
+454a6a3932e82e431d60ce900cd8d0b885aeb314384c5c060e28d462b37b07752477a9df264775248804b84b25e1b5305e83b181d46931a4\
+bc8adc01435d461e4c54540bb8360a4442b844bd9868ed92b9a52635736f0067eeb4eff2495a472ac30e5dc81d90b28adc96875d0a69e6b4\
+99095ac57ea80fa5e480f6a4711a21eb1562e79233104bd37d871173b6b2becd12eade20f6c958955dbbd67f53265ed58c391baad2b8f7cd\
+d8ce99b3244eb7e065b8ff61e3dd86b1d82382beefbbeffbee3bd97797d5f2aadd76de60bdeab938d7972e3d248f18e70766c2c98ece5bb3\
+969cc57dc6793ec9856667f28c76f994ae864b14e463a4a4f998197a402123210e72864497aa138d32a943ece3a5baf3eb2413a6586b4fef\
+80b0a9c1eccab8586e56ef863335f92cd155a2a655b02a59f3d2db9105057045b6a0ed666bbf92cdab44933381c05efc83b546418d74049c\
+c436ee8582695ace3d459a424cca1c054e4782e68a61b3f7bcd5d9369a6fc7b64a92aa74ad2574ed73c892bf90256fb11cb9a8cfd0718837\
+da8d36461164211e7130184569168758db06043c11218e4ce9ca6b8bf9b4c3ee6d19f84b1dae51644a9b6dd0b490ca1f4d5f9d88b9fd8d76\
+cbc6e17c1cf0ded48ae67af02f5ae19d4e2d198d486496accca7e5333936441dd0f8180df958ed431c62bb557d8c62a64d881bd3890ab18d\
+763eab577e5905a75fd194d5013ca350f6245ba2530f0b783e9ed990cf2ae6794b6c7f43579ae7e84afbdd75c5ee5c224833ce2f54901205\
+c8eed1104b65a84c146494457d2585c9b994348883b126216edf375b5bc9d1bc6f153a8a269750b3cf12a45812624315217ba6f4f335ca82\
+b22b9695512a2afbcccc5c9d15ff87e488f081adde35eb3f4674da4dca40e4b8d349abcfcb600c93fe7ff8e4536c9bb31e0fe64485fcaa64\
+95a65ff92ad8783b13cef8555b74ac05ba467be5afda0c0c45f64f8823a6223e3fdf0ee43e890c9a9d289109f185e2e0816c2916a3618883\
+62b160b3aafed963d43c0533de7ff0f05909767349b0fd954f9f670b7639aac5baba8f1ca1f6164bd41e8fa617997cb6f0c3931cde2391d9\
+26231873a38bb74927464177fa93c18e3605632ebaf537504b030414000000080000002100697a98c4b60000002401000023000000786c2f\
+776f726b7368656574732f5f72656c732f7368656574312e786d6c2e72656c738dcfb16ac4301004d03e5f21b68f645f1142b07c4d38b836\
+f83e6023af6d1169576895e0fbfb1497220729d2cec01b6638ee39992faa1a853df4b603431c648ebc7ab84ca7c76730da90674cc2e4e14a\
+0ac7f16178a3842d0aeb168b9a3d27560f5b6be5c5390d1b65542b8578cf69919ab1a995baba82e103577287ae7b72f5b701e39d69ceb387\
+7a9e7b30d3b5d07f6c599618e855c267266e7f4cb886ef89c04c58576a1eacbd253f456ff79cc08d83bb3b377e03504b0304140000000800\
+00002100c96a40e8260100005002000011000000646f6350726f70732f636f72652e786d6c9d924d6b02311086effd154beebbc9ae624bd8\
+5da12d9e2a146a69e92d24a386e68b4cda5dff7d71d555c1538fc93cef333321f5bcb726fb8588dabb869405231938e995769b86bcaf16f9\
+03c93009a784f10e1ab20324f3f6ae96814b1fe135fa003169c0acb7c62197a121db9402a714e516acc0c20770bd356b1fad4858f8b8a141\
+c86fb1015a3136a31692502209ba17e6613492a352c951197ea219044a523060c125a46551d2339b205abc19182a17a4d56917e0267a2a8e\
+748f7a04bbae2bbac980568c95f473f9f236ac9a6bb77f2a09a4ad95e43282483eb635bd3cc8c08dc0b4f44aaf35a8c75d5bd31b77c7450e\
+3950598f9a1fc63d553e264fcfab05692b56cdf2b2cacbe98a4df8f49e57d3af7dcbabfc59688f4dfe6d3c090e735f7f82f60f504b030414\
+0000000800000021001a78fe437f0100002903000010000000646f6350726f70732f6170702e786d6c9d92416be3301085effd1546f7466e\
+28cb12649512b7f4b04b0349bb67ad3c8e45658dd04c8ddd5f5f1c13d76d0f0b7b7bf3e631fa188dbae95b9f7590c86128c4d52a1719048b\
+950bc7423c1dee2f7f8a8cd884ca780c50880148dce80bb54b1821b103cafad6072a44c31c3752926da035b4c208a16f7d8da9354c2b4c47\
+8975ed2c94685f5b082cd779fe4342cf102aa82ee33c504c13371dffefd00aedc847cf87210209ad6e63f4ce1a7618f46f671312d69cddf5\
+16bc92cba62ad1eec1be26c783ce955c966a6f8d876dc2a86be30994fc30d4039871673be31269d5f1a603cb9832726f5088b5c8fe1a8211\
+a7109d49ce0416536c2a4eda47e2a4ff607aa1068049c9d93cc96576a9ddb55e9f02eefa4b50ce205ac9cf8807c71ee8b1de99c4ff22f623\
+c3c43be19486cd926e56772961fa0e7e46f8f2e816db68c2a0959cd52f175ee8291eb0340ce73d7f36d5be3109aa12edfc0fb3a11e8608c9\
+8ff96d63c211aa73e67b63bc8ae7e9f2f5d57a95e7797e3a86b3a7e4c791eb77504b010214001400000008000000210076978a435d010000\
+970500001300000000000000000000008001000000005b436f6e74656e745f54797065735d2e786d6c504b01021400140000000800000021\
+00f29f49dae90000004b0200000b000000000000000000000080018e0100005f72656c732f2e72656c73504b010214001400000008000000\
+2100b4a3cb2ef0000000460300001a00000000000000000000008001a0020000786c2f5f72656c732f776f726b626f6f6b2e786d6c2e7265\
+6c73504b010214001400000008000000210051dfc3b68d010000510300001800000000000000000000008001c8030000786c2f776f726b73\
+68656574732f7368656574312e786d6c504b0102140014000000080000002100560aa022600100004a020000180000000000000000000000\
+80018b050000786c2f776f726b7368656574732f7368656574322e786d6c504b010214001400000008000000210031ee99f0570100005202\
+00000f0000000000000000000000800121070000786c2f776f726b626f6f6b2e786d6c504b0102140014000000080000002100300c9fa907\
+010000d10100001400000000000000000000008001a5080000786c2f7461626c65732f7461626c65312e786d6c504b010214001400000008\
+00000021006aea6bb8a3000000f10000001400000000000000000000008001de090000786c2f736861726564537472696e67732e786d6c50\
+4b0102140014000000080000002100b92124a4b2010000d10300000d00000000000000000000008001b30a0000786c2f7374796c65732e78\
+6d6c504b010214001400000008000000210018fa4654b6050000521b00001300000000000000000000008001900c0000786c2f7468656d65\
+2f7468656d65312e786d6c504b0102140014000000080000002100697a98c4b6000000240100002300000000000000000000008001771200\
+00786c2f776f726b7368656574732f5f72656c732f7368656574312e786d6c2e72656c73504b0102140014000000080000002100c96a40e8\
+260100005002000011000000000000000000000080016e130000646f6350726f70732f636f72652e786d6c504b0102140014000000080000\
+0021001a78fe437f010000290300001000000000000000000000008001c3140000646f6350726f70732f6170702e786d6c504b0506000000\
+000d000d0059030000701600000000";
 }
