@@ -2743,6 +2743,15 @@ impl StudioApp {
         self.input.drag = None;
         self.input.drag_due = None;
     }
+    /// Whether queued drags may collapse to the latest one: a sheet tab only once past its
+    /// move threshold, and a link only after its first drag turned it into a selection.
+    pub(super) fn is_drag_active(&self) -> bool {
+        match self.input.drag {
+            Some(StudioHit::SheetTab(_)) => self.input.tabs.0.is_active(),
+            Some(StudioHit::LinkCell(_)) | None => false,
+            Some(_) => true,
+        }
+    }
     fn mouse(&mut self, m: MouseEvent) -> Result<()> {
         use StudioHit::*;
         let (x, y) = (m.column, m.row);

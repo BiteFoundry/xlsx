@@ -29,13 +29,21 @@ pub const SLOT_KITTY_BASES: [u32; 5] = [15000, 15200, 4300, 15400, 15600];
 pub struct StudioFonts {
     pub fonts: cosmic_text::FontSystem,
     pub swash: cosmic_text::SwashCache,
+    /// Shaped fixed chrome and header labels. Bump `font_gen` whenever `fonts` changes.
+    pub text_cache: TextShapeCache,
+    pub font_gen: u64,
 }
+
+/// The fixed-label shaping cache with the font generation its entries belong to.
+pub type LabelCache<'a> = (&'a mut TextShapeCache, u64);
 
 impl Default for StudioFonts {
     fn default() -> Self {
         Self {
             fonts: cosmic_text::FontSystem::new(),
             swash: cosmic_text::SwashCache::new(),
+            text_cache: TextShapeCache::default(),
+            font_gen: 0,
         }
     }
 }
@@ -52,19 +60,23 @@ use bitefoundry_media::{
     refresh_cell_pixel_size_with_passthrough, PixelLayerTracker, TerminalGraphicsCaps,
     TerminalImageProtocol as Protocol,
 };
-use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette};
+use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette, TextShapeCache};
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
 use bitefoundry_tui_chrome::{
     is_safe_terminal_area, refresh_cell_px_paused, write_chrome, Editor, EventReader, FramePacer,
-    SyncGuard, TerminalGuard, TerminalOptions, ToastQueue, FRAME_MIN_INTERVAL,
+    SyncGuard, TerminalGuard, TerminalOptions, ToastQueue, BATCH_EVENT_CAP, BATCH_TIME_CAP,
+    FRAME_MIN_INTERVAL,
 };
 use bitefoundry_tui_mouse::HitMap;
 use geom::{GridGeom, StudioFrameView, StudioHit, StudioUiState};
 use layout::StudioLayout;
 use ratatui::{
     buffer::Buffer,
-    crossterm::{event::Event, terminal},
+    crossterm::{
+        event::{Event, MouseEventKind},
+        terminal,
+    },
     layout::Rect,
     Frame,
 };
@@ -294,15 +306,25 @@ impl StudioApp {
                 fonts: &mut fonts.fonts,
                 swash: &mut fonts.swash,
             };
+            let labels = (&mut fonts.text_cache, fonts.font_gen);
             let hits = &mut self.hits;
             match slot {
                 SLOT_TOP => {
-                    cursor = chrome::render_top(&mut ctx, area, cell, &view, &mut self.editor, hits)
+                    cursor = chrome::render_top(
+                        &mut ctx,
+                        labels,
+                        area,
+                        cell,
+                        &view,
+                        &mut self.editor,
+                        hits,
+                    )
                 }
-                SLOT_LEFT => chrome::render_left(&mut ctx, area, cell, &view, hits),
+                SLOT_LEFT => chrome::render_left(&mut ctx, labels, area, cell, &view, hits),
                 SLOT_GRID => {
                     cursor = grid_pixel::render_grid(
                         &mut ctx,
+                        labels,
                         area,
                         cell,
                         safe_height,
@@ -315,8 +337,10 @@ impl StudioApp {
                     .or(cursor);
                     grid_pixel::pixel_overlays(&mut ctx, &view, &self.geom, hits);
                 }
-                SLOT_SHEET_TABS => chrome::render_sheet_tabs(&mut ctx, area, cell, &view, hits),
-                SLOT_STATUS => chrome::render_status(&mut ctx, area, cell, &view, hits),
+                SLOT_SHEET_TABS => {
+                    chrome::render_sheet_tabs(&mut ctx, labels, area, cell, &view, hits)
+                }
+                SLOT_STATUS => chrome::render_status(&mut ctx, labels, area, cell, &view, hits),
                 _ => unreachable!(),
             }
         }
@@ -329,7 +353,8 @@ impl StudioApp {
                     fonts: &mut fonts.fonts,
                     swash: &mut fonts.swash,
                 };
-                chrome::render_drawer_overlay(&mut ctx, rect, cell, &view, &mut self.hits)
+                let labels = (&mut fonts.text_cache, fonts.font_gen);
+                chrome::render_drawer_overlay(&mut ctx, labels, rect, cell, &view, &mut self.hits)
             }) {
                 return None;
             }
@@ -528,6 +553,52 @@ fn next_loop_deadline(app: &StudioApp, frame: Option<Instant>) -> Option<Instant
     .min()
 }
 
+/// Whether `next` only supersedes `last`: another resize or hover, or an active drag
+/// continuing with the same button and modifiers.
+fn supersedes(last: &StudioEvent, next: &StudioEvent, drag_active: bool) -> bool {
+    use StudioEvent::Terminal as T;
+    match (last, next) {
+        (T(Event::Resize(..)), T(Event::Resize(..))) => true,
+        (T(Event::Mouse(a)), T(Event::Mouse(b))) => match (a.kind, b.kind) {
+            (MouseEventKind::Moved, MouseEventKind::Moved) => true,
+            (MouseEventKind::Drag(x), MouseEventKind::Drag(y)) => {
+                drag_active && x == y && a.modifiers == b.modifiers
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Collapse the queued run that `first` supersedes into its latest `(receipt, event)`. The
+/// first other event waits in `pending`. Keys, pastes, clicks, wheels, focus and file
+/// results never merge, so paste-burst timing and ordering stay intact.
+fn coalesce_queued(
+    first: (Instant, StudioEvent),
+    pending: &mut Option<(Instant, StudioEvent)>,
+    drag_active: bool,
+    deadline: Instant,
+    mut try_next: impl FnMut() -> Option<(Instant, StudioEvent)>,
+) -> (Instant, StudioEvent) {
+    let mut last = first;
+    // Only an event that would supersede its own repeat starts a run.
+    if !supersedes(&last.1, &last.1, drag_active) {
+        return last;
+    }
+    for _ in 1..BATCH_EVENT_CAP {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Some(next) = try_next() else { break };
+        if !supersedes(&last.1, &next.1, drag_active) {
+            *pending = Some(next);
+            break;
+        }
+        last = next;
+    }
+    last
+}
+
 pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
     let mut guard = TerminalGuard::enter_with_options(TerminalOptions {
         mouse: false,
@@ -558,6 +629,8 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
         let mut area = Rect::new(0, 0, w, h);
         let mut was_text = app.text_ui;
         let mut received = None;
+        let mut pending: Option<(Instant, StudioEvent)> = None;
+        let mut force_draw = false;
         while !app.quit {
             let now = Instant::now();
             // Drain already queued keys on their arrival timeline before timing out a burst.
@@ -576,7 +649,11 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
             if guard.mouse_capture_enabled() != app.ui.mouse_captured {
                 guard.set_mouse_capture(app.ui.mouse_captured)?;
             }
-            let frame = if dirty {
+            // A pointer queued behind a resize must hit the new layout, so skip the pacer once.
+            let pointer_next = pending
+                .as_ref()
+                .is_some_and(|(_, e)| matches!(e, StudioEvent::Terminal(Event::Mouse(_))));
+            let frame = if dirty && !(force_draw && pointer_next) {
                 pacer.next_render_deadline(now)
             } else {
                 None
@@ -588,21 +665,32 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
                 sync.finish()?;
                 pacer.mark_rendered(now);
                 dirty = false;
+                force_draw = false;
             }
             was_text = app.text_ui;
-            let (at, event) = match next_loop_deadline(&app, frame) {
-                Some(at) => match reader.recv_timeout(at.saturating_duration_since(Instant::now()))
-                {
-                    Ok(ev) => ev,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(e) => return Err(e.into()),
+            let first = match pending.take() {
+                Some(queued) => queued,
+                None => match next_loop_deadline(&app, frame) {
+                    Some(at) => {
+                        match reader.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                            Ok(ev) => ev,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    None => reader.recv()?,
                 },
-                None => reader.recv()?,
             };
+            let deadline = Instant::now() + BATCH_TIME_CAP;
+            let (at, event) =
+                coalesce_queued(first, &mut pending, app.is_drag_active(), deadline, || {
+                    reader.try_recv().ok()
+                });
 
             let event = match event {
                 StudioEvent::Terminal(event) => event,
                 StudioEvent::Files(g, paths) => {
+                    received = Some(at);
                     dirty |= app.receive_files(g, paths);
                     continue;
                 }
@@ -618,6 +706,7 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
                         )
                     });
                 }
+                force_draw = true;
             }
             received = Some(at);
             dirty |= app.handle_at(event, at);
@@ -1528,5 +1617,125 @@ mod tests {
         assert_eq!(app.ui.view.selection.active.col, 2);
         assert!(app.tick(next_loop_deadline(&app, None).unwrap()));
         assert_eq!(next_loop_deadline(&app, None), None);
+    }
+
+    #[test]
+    fn one_slot_coalescing_keeps_latest_receipt_and_input_order() {
+        use ratatui::crossterm::event::{MouseButton as B, MouseEvent, MouseEventKind as M};
+        use std::collections::VecDeque;
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let ev = StudioEvent::Terminal;
+        let mouse = |kind, modifiers| {
+            ev(Event::Mouse(MouseEvent {
+                kind,
+                column: 1,
+                row: 1,
+                modifiers,
+            }))
+        };
+        let moved = || mouse(M::Moved, KeyModifiers::NONE);
+        let drag = |b, m| mouse(M::Drag(b), m);
+        let key = |c| ev(Event::Key(KeyEvent::new(c, KeyModifiers::NONE)));
+        let files = || StudioEvent::Files(0, Ok((Vec::new(), Vec::new())));
+        // Event n arrives at n ms; Files shows as None.
+        let shown = |(at, e): (Instant, StudioEvent)| match e {
+            StudioEvent::Terminal(e) => ((at - t0).as_millis(), Some(e)),
+            StudioEvent::Files(..) => ((at - t0).as_millis(), None),
+        };
+        let queue = |events: Vec<StudioEvent>| (0..).map(ms).zip(events).collect::<VecDeque<_>>();
+        // Deliver the way run_studio does: the pending slot first, then the queue.
+        let run = |events: Vec<StudioEvent>, drag_active: bool| {
+            let (mut queue, mut pending, mut out) = (queue(events), None, Vec::new());
+            while let Some(first) = pending.take().or_else(|| queue.pop_front()) {
+                let far = ms(3_600_000);
+                out.push(shown(coalesce_queued(
+                    first,
+                    &mut pending,
+                    drag_active,
+                    far,
+                    || queue.pop_front(),
+                )));
+            }
+            out
+        };
+        let only = |events: Vec<StudioEvent>, keep: &[usize]| {
+            let all: Vec<_> = queue(events).into_iter().map(shown).collect();
+            keep.iter().map(|&i| all[i].clone()).collect::<Vec<_>>()
+        };
+
+        let storm = || (0..5).map(|_| moved()).collect();
+        assert_eq!(run(storm(), false), only(storm(), &[4]));
+
+        let mut pending = None;
+        let down = || mouse(M::Down(B::Left), KeyModifiers::NONE);
+        let mut rest = queue(vec![
+            ev(Event::Resize(80, 24)),
+            ev(Event::Resize(90, 30)),
+            down(),
+        ]);
+        let first = rest.pop_front().unwrap();
+        let resized = coalesce_queued(first, &mut pending, false, ms(1000), || rest.pop_front());
+        assert_eq!(shown(resized), (1, Some(Event::Resize(90, 30))));
+        assert_eq!(
+            pending.map(shown),
+            only(vec![moved(), moved(), down()], &[2]).pop()
+        );
+
+        let ordered = || {
+            vec![
+                ev(Event::Resize(80, 24)),
+                key(KeyCode::Char('a')),
+                ev(Event::Resize(90, 30)),
+            ]
+        };
+        assert_eq!(run(ordered(), true), only(ordered(), &[0, 1, 2]));
+
+        let drags = || {
+            vec![
+                drag(B::Left, KeyModifiers::NONE),
+                drag(B::Left, KeyModifiers::NONE),
+                drag(B::Left, KeyModifiers::SHIFT),
+                drag(B::Right, KeyModifiers::NONE),
+                drag(B::Right, KeyModifiers::NONE),
+            ]
+        };
+        assert_eq!(run(drags(), false), only(drags(), &[0, 1, 2, 3, 4]));
+        assert_eq!(run(drags(), true), only(drags(), &[1, 2, 4]));
+
+        let keys = || {
+            vec![
+                key(KeyCode::Char('a')),
+                key(KeyCode::Tab),
+                key(KeyCode::Char('b')),
+            ]
+        };
+        for active in [false, true] {
+            assert_eq!(run(keys(), active), only(keys(), &[0, 1, 2]));
+        }
+        let mixed = || vec![moved(), moved(), files(), files(), moved()];
+        assert_eq!(run(mixed(), true), only(mixed(), &[1, 2, 3, 4]));
+
+        let mut rest = queue(vec![moved()]);
+        let (at, _) = coalesce_queued((t0, moved()), &mut None, true, t0, || rest.pop_front());
+        assert!(
+            at == t0 && rest.len() == 1,
+            "an expired batch reads nothing more"
+        );
+    }
+
+    #[test]
+    fn sheet_tab_drags_coalesce_only_past_the_move_threshold() {
+        use ratatui::crossterm::event::{MouseButton as B, MouseEventKind as M};
+        let mut a = StudioApp::blank().unwrap();
+        frame(&mut Display::default(), &mut a, AREA);
+        let tab = target(&a, StudioHit::SheetTab(1));
+        pointer(&mut a, M::Down(B::Left), tab.x, tab.y);
+        pointer(&mut a, M::Drag(B::Left), tab.x + 1, tab.y);
+        assert!(!a.is_drag_active());
+        pointer(&mut a, M::Drag(B::Left), tab.x + 3, tab.y);
+        assert!(a.is_drag_active());
+        pointer(&mut a, M::Up(B::Left), tab.x + 3, tab.y);
+        assert!(!a.is_drag_active());
     }
 }

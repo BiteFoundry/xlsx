@@ -2,6 +2,7 @@
 use super::{
     actions::{ActionId, RibbonTabId, QUICK_ACCESS},
     geom::{zoom_from_slider_offset, DrawerKind, EditMode, FocusArea, StudioFrameView, StudioHit},
+    LabelCache,
 };
 use crate::ops::{self, ExternalChangeStatus};
 use bitefoundry_pixel_ui::{cell_pixels, ui_font_px, DrawCtx, PxRect, Rgba, Toast, UiFontRole};
@@ -19,6 +20,7 @@ pub use left_rail::file_drawer_entries;
 
 struct Chrome<'a, 'b> {
     ctx: &'a mut DrawCtx<'b>,
+    labels: LabelCache<'a>,
     area: Rect,
     cell: (u16, u16),
     hits: &'a mut HitMap<StudioHit>,
@@ -60,17 +62,25 @@ impl Chrome<'_, '_> {
     }
 
     fn width(&mut self, text: &str, role: UiFontRole) -> u16 {
-        let advance = self.ctx.measure_text(text, self.size(role), Attrs::new());
+        let size = self.size(role);
+        let (cache, font_gen) = (&mut *self.labels.0, self.labels.1);
+        let advance = self
+            .ctx
+            .measure_text_cached(cache, font_gen, text, size, Attrs::new());
         (advance / f32::from(self.cell.0)).ceil() as u16
     }
 
     fn center(&mut self, r: Rect, text: &str, color: Rgba, role: UiFontRole) {
         let [x, y, w, h] = self.px(r);
         let size = self.size(role);
-        let advance = self.ctx.measure_text(text, size, Attrs::new());
+        let (cache, font_gen) = (&mut *self.labels.0, self.labels.1);
+        let advance = self
+            .ctx
+            .measure_text_cached(cache, font_gen, text, size, Attrs::new());
         let pad = ((w - advance) / 2.).max(0.).floor();
+        let rect = [x + pad, y, w - pad, h];
         self.ctx
-            .draw_text(text, [x + pad, y, w - pad, h], size, color, Attrs::new());
+            .draw_text_cached(cache, font_gen, text, rect, size, color, Attrs::new());
     }
 
     fn label(&mut self, r: Rect, text: &str, color: Rgba) {
@@ -187,6 +197,7 @@ impl Chrome<'_, '_> {
 
 pub fn render_top(
     ctx: &mut DrawCtx<'_>,
+    labels: LabelCache<'_>,
     area: Rect,
     cell: (u16, u16),
     view: &StudioFrameView<'_>,
@@ -198,6 +209,7 @@ pub fn render_top(
     }
     let mut bar = Chrome {
         ctx,
+        labels,
         area,
         cell,
         hits,
@@ -216,6 +228,7 @@ pub fn render_top(
 
 pub fn render_left(
     ctx: &mut DrawCtx<'_>,
+    labels: LabelCache<'_>,
     area: Rect,
     cell: (u16, u16),
     view: &StudioFrameView<'_>,
@@ -223,6 +236,7 @@ pub fn render_left(
 ) {
     let mut bar = Chrome {
         ctx,
+        labels,
         area,
         cell,
         hits,
@@ -237,6 +251,7 @@ pub fn render_left(
 /// Paint on the surface supplied by composite_overlay, after registering grid hits.
 pub fn render_drawer_overlay(
     ctx: &mut DrawCtx<'_>,
+    labels: LabelCache<'_>,
     area: Rect,
     cell: (u16, u16),
     view: &StudioFrameView<'_>,
@@ -244,6 +259,7 @@ pub fn render_drawer_overlay(
 ) {
     Chrome {
         ctx,
+        labels,
         area,
         cell,
         hits,
@@ -253,6 +269,7 @@ pub fn render_drawer_overlay(
 
 pub fn render_sheet_tabs(
     ctx: &mut DrawCtx<'_>,
+    labels: LabelCache<'_>,
     area: Rect,
     cell: (u16, u16),
     view: &StudioFrameView<'_>,
@@ -260,6 +277,7 @@ pub fn render_sheet_tabs(
 ) {
     Chrome {
         ctx,
+        labels,
         area,
         cell,
         hits,
@@ -269,6 +287,7 @@ pub fn render_sheet_tabs(
 
 pub fn render_status(
     ctx: &mut DrawCtx<'_>,
+    labels: LabelCache<'_>,
     area: Rect,
     cell: (u16, u16),
     view: &StudioFrameView<'_>,
@@ -276,6 +295,7 @@ pub fn render_status(
 ) {
     Chrome {
         ctx,
+        labels,
         area,
         cell,
         hits,
@@ -320,7 +340,7 @@ mod tests {
     fn paint(
         fonts: &mut StudioFonts,
         area: Rect,
-        render: impl FnOnce(&mut DrawCtx<'_>, &mut HitMap<StudioHit>),
+        render: impl FnOnce(&mut DrawCtx<'_>, LabelCache<'_>, &mut HitMap<StudioHit>),
     ) -> (HitMap<StudioHit>, Vec<u8>) {
         let w = u32::from(area.width * CELL.0);
         let h = u32::from(area.height * CELL.1);
@@ -333,7 +353,7 @@ mod tests {
             swash: &mut fonts.swash,
         };
         let mut hits = HitMap::new();
-        render(&mut ctx, &mut hits);
+        render(&mut ctx, (&mut fonts.text_cache, fonts.font_gen), &mut hits);
         let pixels = rgba.as_chunks::<4>().0;
         assert!(pixels.iter().any(|px| *px != pixels[0]));
         for (rect, _) in hits.entries() {
@@ -350,8 +370,8 @@ mod tests {
     ) -> (HitMap<StudioHit>, Option<(u16, u16)>) {
         let area = view.layout.top;
         let mut cursor = None;
-        let (hits, _) = paint(fonts, area, |ctx, hits| {
-            cursor = render_top(ctx, area, CELL, view, editor, hits);
+        let (hits, _) = paint(fonts, area, |ctx, labels, hits| {
+            cursor = render_top(ctx, labels, area, CELL, view, editor, hits);
         });
         for (i, (r, _)) in hits.entries().iter().enumerate() {
             assert!(hits.entries()[..i]
@@ -392,8 +412,8 @@ mod tests {
                     assert!(hits.find_rect(|t| *t == RibbonOverflow).is_some());
                     assert!(hits.find_rect(|t| *t == Action(ViewHelp)).is_none());
                 }
-                let (left, _) = paint(&mut fonts, layout.left, |ctx, hits| {
-                    render_left(ctx, layout.left, CELL, &view, hits)
+                let (left, _) = paint(&mut fonts, layout.left, |ctx, labels, hits| {
+                    render_left(ctx, labels, layout.left, CELL, &view, hits)
                 });
                 assert!(left
                     .find_rect(|t| *t == Action(ViewToggleFilesDrawer))
@@ -403,8 +423,8 @@ mod tests {
                     assert_eq!((edge.width, edge.right()), (1, layout.left.right()));
                     assert!(left.find_rect(|t| *t == DrawerItem(0)).is_some());
                 }
-                let (tabs, _) = paint(&mut fonts, layout.sheet_tabs, |ctx, hits| {
-                    render_sheet_tabs(ctx, layout.sheet_tabs, CELL, &view, hits)
+                let (tabs, _) = paint(&mut fonts, layout.sheet_tabs, |ctx, labels, hits| {
+                    render_sheet_tabs(ctx, labels, layout.sheet_tabs, CELL, &view, hits)
                 });
                 assert_eq!(
                     tabs.entries().iter().map(|e| e.1).collect::<Vec<_>>(),
@@ -420,8 +440,8 @@ mod tests {
                 if w == 100 {
                     view.toast = Some(("Saved", ToastLevel::Success));
                 }
-                let (status, _) = paint(&mut fonts, layout.status, |ctx, hits| {
-                    render_status(ctx, layout.status, CELL, &view, hits)
+                let (status, _) = paint(&mut fonts, layout.status, |ctx, labels, hits| {
+                    render_status(ctx, labels, layout.status, CELL, &view, hits)
                 });
                 assert_eq!(
                     status.find_rect(|t| *t == StatusStatsCopy).is_some(),
@@ -444,9 +464,9 @@ mod tests {
     fn overlay_blocks_grid_below_items_and_empty_space() {
         frame(80, 24, DrawerKind::Sheets, |view| {
             let area = view.layout.drawer_overlay.unwrap();
-            let (hits, _) = paint(&mut StudioFonts::default(), area, |ctx, hits| {
+            let (hits, _) = paint(&mut StudioFonts::default(), area, |ctx, labels, hits| {
                 hits.push(area, Grid);
-                render_drawer_overlay(ctx, area, CELL, &view, hits);
+                render_drawer_overlay(ctx, labels, area, CELL, &view, hits);
             });
             assert_eq!(hits.entries()[1], (area, ModalArea));
             let item = hits.find_rect(|t| *t == DrawerItem(0)).unwrap();
@@ -471,8 +491,8 @@ mod tests {
                 ..view
             };
             let area = view.layout.sheet_tabs;
-            let (hits, _) = paint(&mut StudioFonts::default(), area, |ctx, hits| {
-                render_sheet_tabs(ctx, area, CELL, &view, hits)
+            let (hits, _) = paint(&mut StudioFonts::default(), area, |ctx, labels, hits| {
+                render_sheet_tabs(ctx, labels, area, CELL, &view, hits)
             });
             for target in [SheetPrev, SheetNext, SheetTab(16)] {
                 assert!(hits.find_rect(|t| *t == target).is_some());
@@ -530,8 +550,9 @@ mod tests {
             let area = view.layout.top;
             let mut editor = Editor::default();
             let mut render = |frame: &StudioFrameView<'_>| {
-                paint(&mut fonts, area, |ctx, hits| {
-                    assert_eq!(render_top(ctx, area, CELL, frame, &mut editor, hits), None);
+                paint(&mut fonts, area, |ctx, labels, hits| {
+                    let cursor = render_top(ctx, labels, area, CELL, frame, &mut editor, hits);
+                    assert_eq!(cursor, None);
                 })
                 .1
             };
@@ -584,8 +605,8 @@ mod tests {
             let mut previous = None;
             for zoom in (50..=200).step_by(10) {
                 view.zoom = zoom;
-                let (hits, rgba) = paint(&mut fonts, area, |ctx, hits| {
-                    render_status(ctx, area, CELL, &view, hits)
+                let (hits, rgba) = paint(&mut fonts, area, |ctx, labels, hits| {
+                    render_status(ctx, labels, area, CELL, &view, hits)
                 });
                 let track = hits.find_rect(|t| matches!(t, ZoomSlider(_))).unwrap();
                 assert_eq!(*previous.get_or_insert(track), track);
