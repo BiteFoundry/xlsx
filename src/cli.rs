@@ -111,6 +111,9 @@ pub enum Command {
         force_unprotect: bool,
         #[arg(long)]
         confirm: bool,
+        /// Skip recalculation; Excel recalculates dependents on open
+        #[arg(long)]
+        defer: bool,
         #[arg(long)]
         json: bool,
     },
@@ -139,6 +142,9 @@ pub enum Command {
         /// Save to this file instead of overwriting FILE
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Skip recalculation; Excel recalculates dependents on open
+        #[arg(long)]
+        defer: bool,
         #[arg(long)]
         json: bool,
     },
@@ -302,6 +308,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 strip_signatures,
                 force_unprotect,
                 confirm,
+                defer,
                 json,
             }),
             _,
@@ -310,6 +317,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             let mut args = json!({"path":file,"edits":edits,"force_unprotect":force_unprotect,"strip_signatures":strip_signatures,"confirm":confirm});
             if let Some(output) = output {
                 args["output_path"] = json!(output)
+            }
+            if defer {
+                args["defer"] = json!(true)
             }
             let result = api::execute(&scope, "edit", &args, DEFAULT_MAX_OUTPUT_CHARS)?;
             if json {
@@ -383,12 +393,13 @@ pub async fn run(cli: Cli) -> Result<()> {
                 address,
                 value,
                 output,
+                defer,
                 json,
             }),
             _,
         ) => {
             let value = EditValue::parse_user_input(&value);
-            let result = ops::set(&file, &address, value, output.as_deref())?;
+            let result = ops::set_with_defer(&file, &address, value, output.as_deref(), defer)?;
             if json {
                 return print_json(&result);
             }
@@ -545,6 +556,14 @@ impl Subcommand for ApiCommand {
                             .required(name == "export"),
                     )
                 }
+                if method == Method::Write && api::schemas::is_edit(name) && name != "recalc" {
+                    sub = sub.arg(
+                        Arg::new("defer")
+                            .long("defer")
+                            .action(ArgAction::SetTrue)
+                            .help("Skip recalculation; Excel recalculates dependents on open"),
+                    )
+                }
             }
             if method == Method::Get {
                 for k in fields
@@ -595,7 +614,7 @@ impl ApiCommand {
             .args
             .ids()
             .map(|id| id.as_str())
-            .filter(|k| !matches!(*k, "json" | "JSON" | "max-output-chars"))
+            .filter(|k| !matches!(*k, "json" | "JSON" | "max-output-chars" | "defer"))
         {
             let v = self.args.get_one::<String>(k).unwrap();
             let value = if k == "offset" {
@@ -606,6 +625,12 @@ impl ApiCommand {
             if map.insert(k.into(), value).is_some() {
                 bail!("duplicate {k}")
             }
+        }
+        if self.args.ids().any(|id| id == "defer")
+            && self.args.get_flag("defer")
+            && map.insert("defer".into(), json!(true)).is_some()
+        {
+            bail!("duplicate defer")
         }
         let max = self
             .args

@@ -16,7 +16,7 @@ use bitefoundry_tui_mouse::{
     render_horizontal_scrollbar, render_scrollbar, HitMap, HorizontalScrollbarGeom, ScrollbarGeom,
     ScrollbarStyle,
 };
-use bitefoundry_xlsx::{col_to_letters, CellCoord, CellValue};
+use bitefoundry_xlsx::{col_to_letters, BorderLineStyle, BorderStyle, CellCoord, CellValue};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -141,7 +141,10 @@ pub fn render_text(
         buf,
         hits,
         fs: FrameStyles::from_semantic(view.styles),
+        styles: ops::StyleCache::default(),
     };
+    // Paint the theme's body colors so no cell keeps the terminal's default colors.
+    fill_surface(frame.buf, area, frame.fs.body);
     frame.top(view, editor);
     frame.grid(view, editor, geom);
     super::grid_pixel::objects(
@@ -217,6 +220,7 @@ struct TextFrame<'a> {
     buf: &'a mut Buffer,
     hits: &'a mut HitMap<StudioHit>,
     fs: FrameStyles,
+    styles: ops::StyleCache,
 }
 
 impl TextFrame<'_> {
@@ -541,7 +545,7 @@ impl TextFrame<'_> {
                 text.push('ƒ');
             }
             let (s, value, fg, bg, align, bar) =
-                super::grid_pixel::styled(v, c, rect.width as usize);
+                super::grid_pixel::styled(v, &mut self.styles, c, rect.width as usize);
             if let Some(fg) = fg {
                 style = style.fg(color(fg))
             }
@@ -559,10 +563,12 @@ impl TextFrame<'_> {
             }
             text.push_str(&value);
             self.buf.set_style(rect, style);
+            let wrapped;
             let lines = if s.alignment.wrap_text {
-                wrap_plain_text(&text, rect.width as usize)
+                wrapped = wrap_plain_text(&text, rect.width as usize);
+                &wrapped[..]
             } else {
-                vec![text]
+                std::slice::from_ref(&text)
             };
             let top = (rect.height.saturating_sub(lines.len() as u16) as f32
                 * super::grid_pixel::vertical(s.alignment.vertical)) as usize;
@@ -571,7 +577,7 @@ impl TextFrame<'_> {
                     let pad = (f32::from(r.width.saturating_sub(t.width() as u16)) * align) as u16;
                     take(&mut r, pad);
                 }
-                put(self.buf, r, &t, style);
+                put(self.buf, r, t, style);
             }
             if let Some(bar) = bar {
                 let (x, w, axis, fill) = bar.span(rect.width as f32);
@@ -589,20 +595,39 @@ impl TextFrame<'_> {
                     );
                 }
             }
-            let b = s.border;
-            for (edge, x, y, ch) in [
-                (b.top, rect.right(), rect.y, "▀"),
-                (b.bottom, rect.right(), rect.bottom() - 1, "▄"),
-                (b.left, rect.x - 1, rect.y, "┃"),
-                (b.right, rect.right(), rect.y, "┃"),
-            ] {
-                if edge.style != bitefoundry_xlsx::BorderLineStyle::None {
-                    self.buf[(x, y)].set_symbol(ch).set_style(style);
-                }
+            self.borders(rect, &s.border, style);
+        } else if let Some(s) = super::grid_pixel::blank_style(v, &mut self.styles, coord) {
+            // Inherited fills, borders and conditional formats of a blank cell.
+            if let Some(bg) = super::grid_pixel::fill_rgba(&s) {
+                style = style.bg(color(bg))
             }
+            self.buf.set_style(rect, style);
+            put(self.buf, rect, &text, style);
+            self.borders(rect, &s.border, style);
         } else if !text.is_empty() || selection.contains(coord) {
             self.buf.set_style(rect, style);
             put(self.buf, rect, &text, style);
+        }
+    }
+    /// Border marks on the gridlines beside `rect`; the scrollbars are painted over them later.
+    fn borders(&mut self, rect: Rect, b: &BorderStyle, style: Style) {
+        for (edge, x, y, ch) in [
+            (&b.top, Some(rect.right()), rect.y, "▀"),
+            (
+                &b.bottom,
+                Some(rect.right()),
+                rect.bottom().saturating_sub(1),
+                "▄",
+            ),
+            (&b.left, rect.x.checked_sub(1), rect.y, "┃"),
+            (&b.right, Some(rect.right()), rect.y, "┃"),
+        ] {
+            if edge.style == BorderLineStyle::None {
+                continue;
+            }
+            if let Some(cell) = x.and_then(|x| self.buf.cell_mut((x, y))) {
+                cell.set_symbol(ch).set_style(style);
+            }
         }
     }
     fn left(&mut self, v: &StudioFrameView<'_>) {
@@ -1311,6 +1336,53 @@ mod tests {
             style_index: None,
             num_fmt: None,
         }
+    }
+
+    #[test]
+    fn body_colors_inherited_fills_and_borders_stay_inside_the_grid() {
+        use bitefoundry_xlsx::{BorderEdge, BorderLineStyle, PatchField, StyleColor, StylePatch};
+        use bitefoundry_xlsx::{CellRange, EditOptions, XlsxEdit};
+        let area = Rect::new(0, 0, 120, 30);
+        let mut f = Fixture::new();
+        f.styles = SemanticStyles::new(bitefoundry_theme::editorial_dark());
+        let body = FrameStyles::from_semantic(&f.styles).body.fg;
+        let (plain, _, hits, _) = draw(&f.view(area));
+        let d5 = target(&hits, Cell(CellCoord { row: 5, col: 4 }));
+        assert_eq!(
+            (body.is_some(), plain[(d5.x, d5.y)].fg),
+            (true, body.unwrap_or_default())
+        );
+        let edge = PatchField::Set(BorderEdge {
+            style: BorderLineStyle::Thin,
+            color: None,
+        });
+        let patch = StylePatch {
+            fill_color: PatchField::Set(StyleColor::Rgb("FF00FF00".into())),
+            border_left: edge.clone(),
+            border_right: edge.clone(),
+            border_top: edge.clone(),
+            border_bottom: edge,
+            ..Default::default()
+        };
+        let all = CellCoord::new(CellCoord::MAX_ROW, CellCoord::MAX_COL).unwrap();
+        let range = CellRange::new(A1, all);
+        let format = XlsxEdit::Format {
+            sheet_id: 1,
+            range,
+            patch,
+        };
+        let position = f.session.position.clone();
+        f.session
+            .apply_edits(&[format], EditOptions::default(), position)
+            .unwrap();
+        assert!(f.session.workbook().has_axis_styles(1));
+        let view = f.view(area);
+        let (buf, _, _, _) = draw(&view);
+        let green = ratatui::style::Color::Rgb(0, 255, 0);
+        assert_eq!(buf[(d5.x, d5.y)].bg, green);
+        let grid = view.layout.grid;
+        let scrollbar = Rect::new(grid.right() - 1, grid.y, 1, grid.height);
+        assert_eq!(text(&buf, scrollbar), text(&plain, scrollbar));
     }
 
     #[test]

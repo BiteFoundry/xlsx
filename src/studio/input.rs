@@ -85,6 +85,8 @@ pub(super) struct Input {
     burst: PasteBurstDetector,
     pub(super) burst_due: Option<Instant>,
     pub(super) drag_due: Option<Instant>,
+    /// When the find query typed so far runs.
+    pub(super) search_due: Option<Instant>,
     drag: Option<StudioHit>,
     preview: Option<f64>,
     grab: u16,
@@ -256,10 +258,12 @@ impl StudioApp {
             Event::Key(key) => self.handle_key(key),
             Event::Paste(s) => self.paste(&s),
             Event::Mouse(m) if m.kind == Mouse::Moved => {
-                let hover = matches!(
-                    self.hits.hit(m.column, m.row),
-                    Some(StudioHit::ChartObject(_) | StudioHit::CommentBadge(_))
-                )
+                // Tooltips under a modal would draw over it.
+                let hover = (self.ui.modal.is_none()
+                    && matches!(
+                        self.hits.hit(m.column, m.row),
+                        Some(StudioHit::ChartObject(_) | StudioHit::CommentBadge(_))
+                    ))
                 .then_some((m.column, m.row));
                 let changed = self.input.hover != hover;
                 self.input.hover = hover;
@@ -294,6 +298,12 @@ impl StudioApp {
         }
         if self.input.burst_due.is_some_and(|d| now >= d) {
             changed |= self.flush_burst();
+        }
+        if self.input.search_due.is_some_and(|d| now >= d) {
+            if let Err(e) = self.flush_search() {
+                self.error(e);
+            }
+            changed = true;
         }
         if self.input.drag_due.is_some_and(|d| now >= d) {
             let (r, c) = self.input.edge;
@@ -433,7 +443,11 @@ impl StudioApp {
         if self.ui.modal.is_some() {
             return self.modal_key(key);
         }
-        if let Some(tip) = self.ui.keytips.take() {
+        // A modified key closes the key tips and runs its own shortcut.
+        let modified = key
+            .modifiers
+            .intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER | Mods::META);
+        if let Some(tip) = self.ui.keytips.take().filter(|_| !modified) {
             if let Char(c) = kit::normalize_ime_key(key).code {
                 if let Some(id) = actions::resolve_keytip(tip.leader, c) {
                     return self.action(id);
@@ -996,7 +1010,7 @@ impl StudioApp {
         self.ui.trace = None;
         self.ui.autofill_option = None;
         self.input.fill = None;
-        if let Some(c) = self.input.clip.as_mut().filter(|c| c.is_cut) {
+        if let Some(c) = self.input.clip.as_mut().filter(|c| c.has_pending_cut()) {
             if edits.is_empty() {
                 c.cancel();
             }
@@ -1014,7 +1028,7 @@ impl StudioApp {
                     _ => c.cancel(),
                 }
             }
-            if !c.is_cut {
+            if !c.has_pending_cut() {
                 self.ui.clipboard_marker = None;
             }
         }
@@ -1484,6 +1498,7 @@ impl StudioApp {
                 let c = InternalClip::capture(&self.session, sheet_id, selection, id == Cut)?;
                 if let Some(s) = c.publish(&mut *self.clipboard, in_tmux()) {
                     self.osc52.write_all(s.as_bytes())?;
+                    self.osc52.flush()?;
                 }
                 self.ui.clipboard_marker = Some(ClipboardMarker {
                     sheet_id,
@@ -1493,6 +1508,8 @@ impl StudioApp {
                 self.input.clip = Some(c);
             }
             Paste => self.paste_table(None, PasteMode::All)?,
+            PasteInternal => self.paste_internal_table(false)?,
+            PasteInternalMove => self.paste_internal_table(true)?,
             PasteSpecial => self.ui.modal = Some(ModalView::PasteSpecial(PasteMode::All)),
             FormatPainter => {
                 self.input.painter.click((0, 0).into(), sheet_id, range);
@@ -1789,12 +1806,23 @@ impl StudioApp {
                 Default::default(),
             ),
         };
-        if self
-            .input
-            .clip
-            .as_ref()
-            .is_some_and(|c| c.marker.is_empty())
-        {
+        self.finish_paste(result)
+    }
+    /// Paste the studio's own copy, or move its pending cut, without reading the OS clipboard.
+    fn paste_internal_table(&mut self, mov: bool) -> Result<()> {
+        let position = self.position();
+        let clip = (self.input.clip.as_mut()).ok_or_else(|| anyhow!("Copy or cut cells first"))?;
+        self.session.position = position;
+        self.session.paste_plan = Some(vec![]);
+        let result = match mov {
+            true => clip.paste_internal_move(&mut self.session, Default::default()),
+            false => clip.paste_internal(&mut self.session, PasteMode::All, Default::default()),
+        };
+        self.finish_paste(result)
+    }
+    fn finish_paste(&mut self, result: Result<()>) -> Result<()> {
+        let done = |c: &InternalClip| c.marker.is_empty() && !c.has_pending_cut();
+        if self.input.clip.as_ref().is_some_and(done) {
             self.ui.clipboard_marker = None
         }
         let edits = self.session.paste_plan.take().unwrap();
@@ -2427,7 +2455,16 @@ impl StudioApp {
         }
         self.input.unhide.clear();
         self.input.leave = None;
-        self.input.prompt = None;
+        // A declined paste does not keep its cut waiting.
+        if matches!(
+            self.input.prompt.take(),
+            Some(Prompt::Warning(..) | Prompt::Deferred(..))
+        ) {
+            if let Some(c) = self.input.clip.as_mut().filter(|c| c.has_pending_cut()) {
+                c.cancel();
+                self.ui.clipboard_marker = None;
+            }
+        }
         Ok(())
     }
 
@@ -2447,6 +2484,7 @@ impl StudioApp {
         Ok(())
     }
     fn find_step(&mut self, reverse: bool) -> Result<()> {
+        self.flush_search()?;
         let f = &mut self.ui.find_state;
         if reverse {
             f.prev_match();
@@ -2472,8 +2510,20 @@ impl StudioApp {
             text.push_str(s);
         }
         if !f.replace_tab {
-            f.refresh(&self.session)?;
-            self.ui.drawer.as_mut().unwrap().selected = 0;
+            // Keys typed within 50 ms share one search; without an event loop it runs now.
+            self.input.search_due = Some(Instant::now() + Duration::from_millis(50));
+            if self.events.is_none() {
+                self.flush_search()?;
+            }
+        }
+        Ok(())
+    }
+    fn flush_search(&mut self) -> Result<()> {
+        if self.input.search_due.take().is_some() {
+            self.ui.find_state.refresh(&self.session)?;
+            if let Some(d) = &mut self.ui.drawer {
+                d.selected = 0;
+            }
             self.drawer_move(0);
         }
         Ok(())
@@ -2547,6 +2597,7 @@ impl StudioApp {
     }
     fn close_drawer(&mut self) {
         if self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Find) {
+            self.input.search_due = None;
             if let Some((id, c)) = self.ui.find_state.restore_pre_search() {
                 if self.session.active_grid(id).is_some() {
                     self.goto(id, c);
@@ -2569,18 +2620,32 @@ impl StudioApp {
         Ok(())
     }
     pub(super) fn remember(&mut self, saved: bool) {
-        let Some(path) = self.session.path() else {
+        let Some(path) = self.session.path().map(std::path::Path::to_path_buf) else {
             return;
         };
-        if let Err(e) = XlsxIndex::open(&self.index_path).and_then(|db| {
-            db.record_opened(path)?;
+        let db = self.index_path.clone();
+        let update = move || -> Result<()> {
+            let db = XlsxIndex::open(&db)?;
+            db.record_opened(&path)?;
             if saved {
-                db.reindex_file(&Default::default(), path)?;
+                db.reindex_file(&Default::default(), &path)?;
             }
             Ok(())
-        }) {
-            self.toasts.warn(format!("Index: {e}"));
-        }
+        };
+        let Some(tx) = self.events.clone() else {
+            if let Err(e) = update() {
+                self.toasts.warn(format!("Index: {e}"));
+            }
+            return;
+        };
+        self.index_worker.run(Box::new(move || {
+            if let Err(e) = update() {
+                let _ = tx.send((
+                    Instant::now(),
+                    StudioEvent::IndexWarning(format!("Index: {e}")),
+                ));
+            }
+        }));
     }
     pub(super) fn receive_files(&mut self, g: u64, paths: Result<super::FileResults>) -> bool {
         if g != self.generation || self.ui.drawer.is_none_or(|d| d.kind != DrawerKind::Files) {
@@ -2606,7 +2671,10 @@ impl StudioApp {
         let query = self.ui.file_query.clone();
         let search = move || -> Result<super::FileResults> {
             let scope = ops::PathScope::default();
-            if let Some(a) = action {
+            // Clearing an index that was never created has nothing to clear.
+            let missing =
+                matches!(action, Some(ClearRecent | ClearFolderIndex)) && !path.try_exists()?;
+            if let Some(a) = action.filter(|_| !missing) {
                 let db = XlsxIndex::open(&path)?;
                 match a {
                     IndexFolder => {
@@ -2650,10 +2718,10 @@ impl StudioApp {
             Ok((matches, hits))
         };
         if let Some(tx) = self.events.clone() {
-            std::thread::spawn(move || {
+            self.index_worker.run(Box::new(move || {
                 let paths = search();
                 let _ = tx.send((Instant::now(), StudioEvent::Files(g, paths)));
-            });
+            }));
         } else {
             self.receive_files(g, search());
         }
@@ -2694,6 +2762,14 @@ impl StudioApp {
         }
     }
     fn drawer_item(&mut self, i: usize) -> Result<()> {
+        let Some(d) = &mut self.ui.drawer else {
+            return Ok(());
+        };
+        if d.kind == DrawerKind::Find && self.input.search_due.is_some() {
+            // The listed matches are stale: search now and go to the first match.
+            self.flush_search()?;
+            return self.find_jump();
+        }
         let Some(d) = &mut self.ui.drawer else {
             return Ok(());
         };

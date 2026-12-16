@@ -47,7 +47,8 @@ fn legacy() -> Vec<McpToolDef> {
                         "path": path,
                         "address": address,
                         "value": { "type": ["string", "number", "boolean"] },
-                        "output_path": { "type": "string", "description": "Save the edited workbook here instead of overwriting path" }
+                        "output_path": { "type": "string", "description": "Save the edited workbook here instead of overwriting path" },
+                        "defer": { "type": "boolean", "description": "Skip recalculation: clear dependent results and recalculate on open" }
                     }),
                     &["path", "address", "value"],
                 ),
@@ -371,7 +372,9 @@ fn property(name: &str, k: &str) -> Value {
         "offset" | "cursor" | "page" | "priority" | "index" | "paper" => "integer",
         "dpi" | "pt" | "width" | "step" => "number",
         "strip_signatures" | "force_unprotect" | "case_sensitive" | "whole_cell" | "confirm"
-        | "move" | "transpose" | "header" | "all" | "allow_blank" | "escape_formulas" => "boolean",
+        | "move" | "transpose" | "header" | "all" | "allow_blank" | "escape_formulas" | "defer" => {
+            "boolean"
+        }
         "keys" => {
             return json!({"type":"array","items":schema(json!({"column":{"type":"integer","minimum":1},"order":{"enum":["asc","desc"]}}),&["column","order"])})
         }
@@ -401,7 +404,8 @@ pub(crate) fn tools() -> Vec<McpToolDef> {
     let mut tools = legacy();
     for &(name, method, desc, fields) in &SPECS[4..] {
         let fields = if method == Write && is_edit(name) {
-            format!("path {fields} output_path? strip_signatures? force_unprotect?")
+            let defer = if name == "recalc" { "" } else { " defer?" };
+            format!("path {fields} output_path? strip_signatures? force_unprotect?{defer}")
         } else {
             fields.into()
         };

@@ -41,6 +41,8 @@ pub struct StudioFonts {
     /// Shaped fixed chrome and header labels. Bump `font_gen` whenever `fonts` changes.
     pub text_cache: TextShapeCache,
     pub font_gen: u64,
+    /// Shaped cell text, kept apart so scrolling cells do not evict the labels.
+    pub cell_text_cache: TextShapeCache,
 }
 
 /// The fixed-label shaping cache with the font generation its entries belong to.
@@ -53,6 +55,7 @@ impl Default for StudioFonts {
             swash: cosmic_text::SwashCache::new(),
             text_cache: TextShapeCache::default(),
             font_gen: 0,
+            cell_text_cache: TextShapeCache::default(),
         }
     }
 }
@@ -70,8 +73,9 @@ use bitefoundry_media::{
     TerminalImageProtocol as Protocol,
 };
 use bitefoundry_pixel_ui::{
-    paint_theme_picker_pixel, DrawCtx, PixelCompositor, RegionSpec, StudioPalette, TextShapeCache,
-    ThemePickerLabels,
+    paint_theme_picker_card_pixel, shadow_pad_rect, theme_picker_card_rect, DrawCtx,
+    PixelCompositor, RegionSpec, StudioPalette, TextShapeCache, ThemePickerLabels,
+    THEME_PICKER_SCRIM,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
@@ -128,11 +132,46 @@ type FileResults = (Vec<std::path::PathBuf>, Vec<crate::index::SearchHit>);
 enum StudioEvent {
     Terminal(Event),
     Files(u64, Result<FileResults>),
+    /// A background index update failed.
+    IndexWarning(String),
+}
+
+type IndexJob = Box<dyn FnOnce() + Send>;
+
+/// Runs index updates and file searches one at a time, in the order they were asked for.
+#[derive(Default)]
+struct IndexWorker {
+    tx: Option<std::sync::mpsc::Sender<IndexJob>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IndexWorker {
+    fn run(&mut self, job: IndexJob) {
+        let tx = self.tx.get_or_insert_with(|| {
+            let (tx, jobs) = std::sync::mpsc::channel::<IndexJob>();
+            self.handle = Some(std::thread::spawn(move || {
+                jobs.into_iter().for_each(|f| f())
+            }));
+            tx
+        });
+        // The worker only stops after this sender is dropped.
+        tx.send(job).expect("index worker running");
+    }
+}
+
+impl Drop for IndexWorker {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 pub struct StudioApp {
     pub index_path: std::path::PathBuf,
     generation: u64,
     events: Option<std::sync::mpsc::Sender<(Instant, StudioEvent)>>,
+    index_worker: IndexWorker,
     print_temps: Vec<tempfile::TempPath>,
     pub session: WorkbookSession,
     pub ui: StudioUiState,
@@ -150,6 +189,7 @@ pub struct StudioApp {
     palette: StudioPalette,
     area: Rect,
     protocol: ProtocolArg,
+    overlay: geom::SheetOverlay,
 }
 
 impl StudioApp {
@@ -175,6 +215,7 @@ impl StudioApp {
             session,
             index_path: crate::index::default_db_path(),
             events: None,
+            index_worker: IndexWorker::default(),
             generation: 0,
             print_temps: vec![],
             ui,
@@ -192,6 +233,20 @@ impl StudioApp {
             palette: studio_palette(&styles),
             styles,
             area: Rect::ZERO,
+            overlay: geom::SheetOverlay::default(),
+        }
+    }
+
+    /// Re-read the active sheet's overlays only after the workbook, sheet or view changed.
+    fn prepare_overlay_cache(&mut self, id: u32, view_mode: geom::ViewMode) {
+        let page_break = view_mode == geom::ViewMode::PageBreak;
+        if self.overlay.key == Some((self.session.generation(), id, page_break)) {
+            return;
+        }
+        let (overlay, warning) = geom::SheetOverlay::load(&self.session, id, page_break);
+        self.overlay = overlay;
+        if let Some(warning) = warning {
+            self.toasts.warn(warning);
         }
     }
 
@@ -222,6 +277,7 @@ impl StudioApp {
         Ok(app)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn view<'a>(
         session: &'a WorkbookSession,
         ui: &'a StudioUiState,
@@ -230,8 +286,10 @@ impl StudioApp {
         styles: &'a SemanticStyles,
         toasts: &'a ToastQueue,
         input: &input::Input,
+        overlay: &'a geom::SheetOverlay,
     ) -> StudioFrameView<'a> {
-        let mut v = StudioFrameView::from_parts(session, ui, layout, palette, styles);
+        let mut v =
+            StudioFrameView::from_parts_with(session, ui, layout, palette, styles, Some(overlay));
         if ui.mode != geom::EditMode::Ready || ui.focus == geom::FocusArea::NameBox {
             v.undo_label = (!input.undo.is_empty()).then_some("Typing");
             v.redo_label = (!input.redo.is_empty()).then_some("Typing");
@@ -247,6 +305,7 @@ impl StudioApp {
 
     fn render_text(&mut self, buf: &mut Buffer) -> Option<(u16, u16)> {
         self.area = buf.area;
+        self.prepare_overlay_cache(self.session.position.active_sheet_id, self.ui.view_mode);
         let mut view = Self::view(
             &self.session,
             &self.ui,
@@ -255,6 +314,7 @@ impl StudioApp {
             &self.styles,
             &self.toasts,
             &self.input,
+            &self.overlay,
         );
         if !view.view.col_widths.is_empty() || !view.view.row_heights.is_empty() {
             view.mdw = Some(popovers::measure_mdw(
@@ -300,6 +360,7 @@ impl StudioApp {
         if !compositor.layout(specs, cell) {
             return None;
         }
+        self.prepare_overlay_cache(self.session.position.active_sheet_id, self.ui.view_mode);
         let mut view = Self::view(
             &self.session,
             &self.ui,
@@ -308,6 +369,7 @@ impl StudioApp {
             &self.styles,
             &self.toasts,
             &self.input,
+            &self.overlay,
         );
         let fonts = self.fonts.get_or_insert_with(StudioFonts::default);
         view.mdw = Some(popovers::measure_mdw(
@@ -344,9 +406,10 @@ impl StudioApp {
                 }
                 SLOT_LEFT => chrome::render_left(&mut ctx, labels, area, cell, &view, hits),
                 SLOT_GRID => {
-                    cursor = grid_pixel::render_grid(
+                    cursor = grid_pixel::render_grid_cached(
                         &mut ctx,
                         labels,
+                        (&mut fonts.cell_text_cache, fonts.font_gen),
                         area,
                         cell,
                         safe_height,
@@ -383,27 +446,32 @@ impl StudioApp {
         }
         let mut cut = view.modal.map(|m| text_ui::modal_rect(self.area, m));
         if let Some(ModalView::ThemePicker(picker)) = view.modal {
-            // Dim every region under the card; past the surface limit the text card is cut in.
+            // Dim every region, then copy only the card and its shadow; past the surface
+            // limit the text card is cut in.
             let area = self.area;
+            let state = &picker.state;
+            let card = theme_picker_card_rect(area, state.filtered.len());
+            let pad = shadow_pad_rect(card, area, cell);
             let mut painted = None;
-            let composited = compositor.composite_overlay(area, |surf| {
-                let mut surf = surf;
-                let mut ctx = DrawCtx {
-                    surf: &mut surf,
-                    palette: view.palette,
-                    fonts: &mut fonts.fonts,
-                    swash: &mut fonts.swash,
-                };
-                let state = &picker.state;
-                painted = Some(paint_theme_picker_pixel(
-                    &mut ctx,
-                    area,
-                    cell,
-                    state,
-                    None,
-                    &THEME_LABELS,
-                ));
-            });
+            let composited = !card.is_empty()
+                && compositor.composite_overlay_scrim(pad, THEME_PICKER_SCRIM, |surf| {
+                    let mut surf = surf;
+                    let mut ctx = DrawCtx {
+                        surf: &mut surf,
+                        palette: view.palette,
+                        fonts: &mut fonts.fonts,
+                        swash: &mut fonts.swash,
+                    };
+                    painted = Some(paint_theme_picker_card_pixel(
+                        &mut ctx,
+                        pad,
+                        area,
+                        cell,
+                        state,
+                        None,
+                        &THEME_LABELS,
+                    ));
+                });
             if let (true, Some((layout, caret))) = (composited, painted) {
                 self.hits.push(layout.modal_area, StudioHit::ModalArea);
                 for (i, row) in layout.row_rects {
@@ -413,9 +481,16 @@ impl StudioApp {
                 cut = None;
             }
         }
+        // The text modal is written over the emitted pixels with this frame's view.
+        let modal_buf = cut.filter(|r| is_safe_terminal_area(*r)).map(|rect| {
+            let mut buf = Buffer::empty(rect);
+            cursor = text_ui::render_modal(&mut buf, rect, &view, &mut self.editor, &mut self.hits);
+            buf
+        });
         Some(PixelPaintOutcome {
             cursor,
             modal_cut: cut,
+            modal_buf,
         })
     }
 
@@ -466,6 +541,7 @@ impl StudioApp {
 struct PixelPaintOutcome {
     cursor: Option<(u16, u16)>,
     modal_cut: Option<Rect>,
+    modal_buf: Option<Buffer>,
 }
 
 #[derive(Default)]
@@ -476,6 +552,8 @@ struct Display {
     caps: TerminalGraphicsCaps,
     prev_modal_buf: Option<Buffer>,
     prev_text: Option<Buffer>,
+    /// The background and ink `write_cells` diffed the previous buffers against.
+    prev_defaults: Option<([u8; 4], [u8; 4])>,
 }
 
 impl Display {
@@ -484,6 +562,7 @@ impl Display {
         out.flush()?;
         self.prev_modal_buf = None;
         self.prev_text = None;
+        self.prev_defaults = None;
         Ok(())
     }
 
@@ -505,6 +584,13 @@ impl Display {
             return Ok(());
         }
         app.editor.cursor = None;
+        // A new theme changes the default colors, so no previous cell can be skipped.
+        let defaults = (app.palette.chrome_bg, app.palette.ink);
+        if self.prev_defaults != Some(defaults) {
+            self.prev_text = None;
+            self.prev_modal_buf = None;
+            self.prev_defaults = Some(defaults);
+        }
         if !app.text_ui && self.caps.protocol != Protocol::Halfblock && self.pixels(app, out)? {
             return Ok(());
         }
@@ -536,28 +622,17 @@ impl Display {
             ..
         } = self.caps;
         let Some(PixelPaintOutcome {
-            mut cursor,
+            cursor,
             modal_cut: cut,
+            modal_buf,
         }) = app.paint_pixel_regions(&mut self.compositor, protocol, cell)
         else {
             return Ok(false);
         };
         self.compositor
             .emit(out, protocol, &mut self.tracker, cut.as_slice())?;
-        if let Some(rect) = cut.filter(|r| is_safe_terminal_area(*r)) {
-            let layout = StudioLayout::compute(app.area, &app.ui);
-            let view = StudioApp::view(
-                &app.session,
-                &app.ui,
-                layout,
-                &app.palette,
-                &app.styles,
-                &app.toasts,
-                &app.input,
-            );
-            let mut buf = Buffer::empty(rect);
-            cursor = text_ui::render_modal(&mut buf, rect, &view, &mut app.editor, &mut app.hits);
-            write_cells(out, &buf, self.prev_modal_buf.as_ref(), view.palette)?;
+        if let Some(buf) = modal_buf {
+            write_cells(out, &buf, self.prev_modal_buf.as_ref(), &app.palette)?;
             self.prev_modal_buf = Some(buf);
         } else {
             self.prev_modal_buf = None;
@@ -599,6 +674,7 @@ fn next_loop_deadline(app: &StudioApp, frame: Option<Instant>) -> Option<Instant
         app.toasts.next_expiry(),
         app.input.burst_due,
         app.input.drag_due,
+        app.input.search_due,
         app.input.ants_due,
     ]
     .into_iter()
@@ -742,6 +818,11 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
                 StudioEvent::Files(g, paths) => {
                     received = Some(at);
                     dirty |= app.receive_files(g, paths);
+                    continue;
+                }
+                StudioEvent::IndexWarning(warning) => {
+                    app.toasts.warn(warning);
+                    dirty = true;
                     continue;
                 }
             };
@@ -1264,6 +1345,62 @@ mod tests {
     }
 
     #[test]
+    fn new_terminal_default_colors_repaint_the_whole_text_frame() -> Result<()> {
+        let mut a = StudioApp::blank()?;
+        a.text_ui = true;
+        let mut d = Display::default();
+        let full = frame(&mut d, &mut a, AREA).len();
+        let same = frame(&mut d, &mut a, AREA).len();
+        a.palette.ink = [1, 2, 3, 255];
+        let repaint = frame(&mut d, &mut a, AREA).len();
+        assert!(
+            same < full / 4 && repaint > full / 2,
+            "{full} {same} {repaint}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wave1_keytip_shortcuts_overlay_reuse_find_debounce_and_missing_index() -> Result<()> {
+        use KeyCode::*;
+        let dir = tempfile::tempdir()?;
+        let mut a = StudioApp::blank()?;
+        press(&mut a, Char('7'));
+        press(&mut a, Enter);
+        // A modified key leaves key tips for its own shortcut.
+        press(&mut a, F(1));
+        assert!(a.ui.keytips.is_some());
+        a.handle_key(KeyEvent::new(Char('z'), KeyModifiers::CONTROL));
+        assert!(a.ui.keytips.is_none() && !a.session.is_dirty());
+        // Overlays are read again only for a new session generation.
+        a.prepare_overlay_cache(1, a.ui.view_mode);
+        let cf = a.overlay.cf.clone();
+        a.prepare_overlay_cache(1, a.ui.view_mode);
+        assert!(std::sync::Arc::ptr_eq(&cf, &a.overlay.cf));
+        a.execute(EditRedo);
+        a.prepare_overlay_cache(1, a.ui.view_mode);
+        assert!(!std::sync::Arc::ptr_eq(&cf, &a.overlay.cf));
+        // Typed queries wait for the debounce, and closing Find drops a pending one.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        a.events = Some(tx);
+        a.execute(FindReplace);
+        press(&mut a, Char('7'));
+        assert!(a.input.search_due.is_some() && a.ui.find_state.matches.is_empty());
+        assert!(a.tick(Instant::now() + Duration::from_millis(60)));
+        assert_eq!(a.ui.find_state.matches.len(), 1);
+        press(&mut a, Backspace);
+        press(&mut a, Esc);
+        assert!(a.input.search_due.is_none());
+        // Clearing an index that was never created does not create one.
+        a.events = None;
+        a.ui.files_dir = dir.path().to_path_buf();
+        a.index_path = dir.path().join("missing.db");
+        a.execute(ClearRecent);
+        assert!(!a.index_path.exists(), "{:?}", a.toasts.current());
+        Ok(())
+    }
+
+    #[test]
     fn wave4_scenario_c_filtered_report_and_macro_guard() -> Result<()> {
         use KeyCode::*;
         let dir = tempfile::tempdir()?;
@@ -1691,7 +1828,7 @@ mod tests {
         // Event n arrives at n ms; Files shows as None.
         let shown = |(at, e): (Instant, StudioEvent)| match e {
             StudioEvent::Terminal(e) => ((at - t0).as_millis(), Some(e)),
-            StudioEvent::Files(..) => ((at - t0).as_millis(), None),
+            StudioEvent::Files(..) | StudioEvent::IndexWarning(_) => ((at - t0).as_millis(), None),
         };
         let queue = |events: Vec<StudioEvent>| (0..).map(ms).zip(events).collect::<VecDeque<_>>();
         // Deliver the way run_studio does: the pending slot first, then the queue.

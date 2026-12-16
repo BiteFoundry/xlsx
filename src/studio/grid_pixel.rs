@@ -2,19 +2,48 @@ use super::geom::{
     merged, AxisBand, AxisMetrics, EditMode, FocusArea, GridGeom, StudioFrameView, StudioHit,
 };
 use super::LabelCache;
-use bitefoundry_pixel_ui::{DrawCtx, OverlayScrollbars, PxRect, Rgba, ScrollbarAxisState};
+use crate::ops::{session::paints, StyleCache};
+use bitefoundry_pixel_ui::{
+    DrawCtx, OverlayScrollbars, PxRect, Rgba, ScrollbarAxisState, TextShapeCache,
+};
 use bitefoundry_tui_chrome::Editor;
 use bitefoundry_tui_mouse::{HitMap, HorizontalScrollbarGeom, ScrollbarGeom};
 use bitefoundry_xlsx::{col_to_letters, CellCoord, CellData, CellRange, CellValue, SheetGridData};
-use bitefoundry_xlsx::{BorderLineStyle, HorizontalAlign, StyleColor};
+use bitefoundry_xlsx::{BorderLineStyle, BorderStyle, HorizontalAlign, ResolvedStyle, StyleColor};
 use cosmic_text::{Attrs, Family};
 use ratatui::layout::Rect;
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_grid(
     ctx: &mut DrawCtx<'_>,
     labels: LabelCache<'_>,
+    area: Rect,
+    cell: (u16, u16),
+    safe_height: u32,
+    view: &StudioFrameView<'_>,
+    editor: &mut Editor,
+    geom: &mut GridGeom,
+    scroll_state: (ScrollbarAxisState, ScrollbarAxisState),
+    hits: &mut HitMap<StudioHit>,
+) -> Option<(u16, u16)> {
+    let mut texts = TextShapeCache::new();
+    let font_gen = labels.1;
+    #[rustfmt::skip]
+    let cursor = render_grid_cached(
+        ctx, labels, (&mut texts, font_gen), area, cell, safe_height, view, editor, geom,
+        scroll_state, hits,
+    );
+    cursor
+}
+
+/// [`render_grid`] keeping shaped cell text in `texts`, apart from the chrome labels.
+#[allow(clippy::too_many_arguments)]
+pub fn render_grid_cached(
+    ctx: &mut DrawCtx<'_>,
+    labels: LabelCache<'_>,
+    texts: LabelCache<'_>,
     area: Rect,
     cell: (u16, u16),
     safe_height: u32,
@@ -60,7 +89,15 @@ pub fn render_grid(
     let editing = view.point.is_none_or(|p| p.active_ref.is_none())
         && view.focus == FocusArea::Grid
         && matches!(view.mode, EditMode::Enter { .. } | EditMode::Edit { .. });
-    draw_cells(ctx, geom, view, font, canvas, editing.then_some(active));
+    draw_cells(
+        ctx,
+        texts,
+        geom,
+        view,
+        font,
+        canvas,
+        editing.then_some(active),
+    );
     for &(_, range, _) in view.array_ranges {
         if (range.start.row..=range.end.row).contains(&active.row)
             && (range.start.col..=range.end.col).contains(&active.col)
@@ -384,11 +421,18 @@ pub(super) fn objects(
     let style = Style::default().fg(super::text_ui::color(accent));
     let id = v.active_sheet_id;
     let book = v.session;
-    let links = book.hyperlinks(id).unwrap_or_default();
+    let page_break = v.view_mode == super::geom::ViewMode::PageBreak;
+    let owned;
+    let overlay = match v.overlay {
+        Some(o) => o,
+        None => {
+            owned = super::geom::SheetOverlay::load(book, id, page_break).0;
+            &owned
+        }
+    };
+    let links = &overlay.links;
     let mut tip = None;
-    let page = (v.view_mode == super::geom::ViewMode::PageBreak)
-        .then(|| book.page_setup(id).ok())
-        .flatten();
+    let page = overlay.page.as_ref().filter(|_| page_break);
     for (c, r @ [x, y, w, h]) in cells(g) {
         let t = rect(r);
         if page.as_ref().is_some_and(|p| {
@@ -447,10 +491,7 @@ pub(super) fn objects(
             }
         }
     }
-    for group in book.sparklines(id).unwrap_or_default() {
-        let Ok(axes) = book.sparkline_axes(id, &group.id) else {
-            continue;
-        };
+    for (group, axes) in &overlay.sparklines {
         for (i, item) in group.items.iter().enumerate() {
             let Some([x, y, w, h]) = project_range(g, CellRange::single(item.coord)) else {
                 continue;
@@ -458,12 +499,12 @@ pub(super) fn objects(
             match &mut canvas {
                 Canvas::Pixel(ctx) => blit(
                     ctx,
-                    &charts::build_sparkline_scene(book.workbook(), id, &group, &axes, i, w, h),
+                    &charts::build_sparkline_scene(book.workbook(), id, group, axes, i, w, h),
                     x,
                     y,
                 ),
                 Canvas::Text(buf) => {
-                    let s = charts::sparkline_text_bars(book.workbook(), id, &group, i, w as usize);
+                    let s = charts::sparkline_text_bars(book.workbook(), id, group, i, w as usize);
                     buf.set_stringn(area.x + x as u16, area.y + y as u16, s, w as usize, style);
                 }
             }
@@ -484,7 +525,7 @@ pub(super) fn objects(
             scopes.push(PrintScope::CurrentSheet)
         }
         for scope in scopes {
-            let Ok(plan) = PagePlan::new(book, scope, Some(&p), None) else {
+            let Ok(plan) = PagePlan::new(book, scope, Some(p), None) else {
                 continue;
             };
             let edge = |i, row| {
@@ -530,8 +571,8 @@ pub(super) fn objects(
             }
         }
         for (is_row, bands, manual) in [
-            (true, &g.rows, p.row_breaks),
-            (false, &g.cols, p.col_breaks),
+            (true, &g.rows, &p.row_breaks),
+            (false, &g.cols, &p.col_breaks),
         ] {
             for &(index, _, end) in bands {
                 let solid = manual.iter().any(|b| b.id == index);
@@ -590,8 +631,7 @@ pub(super) fn objects(
             }
         }
     }
-    let objects = book.charts(id).unwrap_or_default();
-    for (chart, c) in objects.iter().enumerate() {
+    for (chart, (c, display)) in overlay.charts.iter().enumerate() {
         let selected = v.selected_chart == Some(&c.id);
         // Keep cells accessible in text mode even when an imported anchor covers the whole grid.
         if let Canvas::Text(buf) = &mut canvas {
@@ -643,7 +683,7 @@ pub(super) fn objects(
         hits.push(t, ChartObject(chart));
         match &mut canvas {
             Canvas::Pixel(ctx) => {
-                let scene = super::chart_builder(book)(c, w, h);
+                let scene = charts::build_chart_scene(book.workbook(), id, c, display, w, h);
                 blit(ctx, &scene, x, y);
                 if let Some((mx, my)) = v.hover.filter(|pt| t.contains((*pt).into())) {
                     let hit = charts::hover_hit(
@@ -904,14 +944,13 @@ fn overflow_end(
     end as f32
 }
 
+/// The number's text that fits `width`, and its measured width.
 fn fit_number<'a>(
-    ctx: &mut DrawCtx<'_>,
     cell: &'a CellData,
     n: f64,
     width: f32,
-    font: f32,
+    mut measure: impl FnMut(&str) -> f32,
 ) -> (std::borrow::Cow<'a, str>, f32) {
-    let mut measure = |s: &str| ctx.measure_text(s, font, Attrs::new());
     let full = measure(&cell.display);
     if full <= width {
         return (cell.display.as_str().into(), full);
@@ -934,8 +973,33 @@ fn fit_number<'a>(
     (overflow.into(), measure(overflow))
 }
 
+/// Fill and border edges of one cell, inside its gridlines.
+fn paint_box(
+    ctx: &mut DrawCtx<'_>,
+    [x, y, w, h]: PxRect,
+    fill: Option<Rgba>,
+    b: &BorderStyle,
+    ink: Rgba,
+) {
+    if let Some(fill) = fill {
+        ctx.surf.fill_rect([x + 1., y + 1., w - 1., h - 1.], fill)
+    }
+    for (edge, r) in [
+        (&b.top, [x, y, w, 1.]),
+        (&b.bottom, [x, y + h - 1., w, 1.]),
+        (&b.left, [x, y, 1., h]),
+        (&b.right, [x + w - 1., y, 1., h]),
+    ] {
+        if edge.style != BorderLineStyle::None {
+            ctx.surf
+                .fill_rect(r, edge.color.as_ref().and_then(rgb).unwrap_or(ink))
+        }
+    }
+}
+
 fn draw_cells(
     ctx: &mut DrawCtx<'_>,
+    (texts, font_gen): LabelCache<'_>,
     geom: &GridGeom,
     view: &StudioFrameView<'_>,
     font: f32,
@@ -944,19 +1008,33 @@ fn draw_cells(
 ) {
     use cosmic_text::{Style, Weight};
     let p = ctx.palette;
-    for (coord, [x, y, w, h]) in cells(geom) {
+    let mut styles = StyleCache::default();
+    let protected = view.is_protected.then_some(p.btn_hover);
+    for (coord, r @ [x, y, w, h]) in cells(geom) {
         let merged = !merged(&geom.merges, coord).is_single();
         if merged {
             ctx.surf.fill_rect([x + 1., y + 1., w - 1., h - 1.], canvas);
         }
-        let Some(c) = view.grid.cells.get(&(coord.row, coord.col)) else {
-            continue;
-        };
         if editing == Some(coord) || w <= 2. || h <= 2. {
             continue;
         }
-        let (s, text, fg, bg, align, bar) = styled(view, c, (w / (font * 0.55)) as usize);
-        let f = s.font;
+        let Some(c) = view.grid.cells.get(&(coord.row, coord.col)) else {
+            // Blank cells still show inherited fills, borders and conditional formats.
+            let s = blank_style(view, &mut styles, coord);
+            let fill = s.as_deref().and_then(fill_rgba).or(protected);
+            let border = s.as_ref().map(|s| &s.border);
+            paint_box(
+                ctx,
+                r,
+                fill,
+                border.unwrap_or(&BorderStyle::default()),
+                p.ink,
+            );
+            continue;
+        };
+        let (s, text, fg, bg, align, bar) =
+            styled(view, &mut styles, c, (w / (font * 0.55)) as usize);
+        let f = &s.font;
         let font = if f.size_pt > 0. {
             font * f.size_pt as f32 / 11.
         } else {
@@ -970,9 +1048,7 @@ fn draw_cells(
         } else {
             p.ink
         });
-        if let Some(fill) = bg.or(view.is_protected.then_some(p.btn_hover)) {
-            ctx.surf.fill_rect([x + 1., y + 1., w - 1., h - 1.], fill)
-        }
+        paint_box(ctx, r, bg.or(protected), &BorderStyle::default(), ink);
         if let Some(bar) = bar {
             let (start, len, axis, fill) = bar.span(w);
             ctx.surf.fill_rect([x + start, y + 2., len, h - 4.], fill);
@@ -983,18 +1059,7 @@ fn draw_cells(
                 )
             }
         }
-        let b = s.border;
-        for (edge, r) in [
-            (b.top, [x, y, w, 1.]),
-            (b.bottom, [x, y + h - 1., w, 1.]),
-            (b.left, [x, y, 1., h]),
-            (b.right, [x + w - 1., y, 1., h]),
-        ] {
-            if edge.style != BorderLineStyle::None {
-                ctx.surf
-                    .fill_rect(r, edge.color.as_ref().and_then(rgb).unwrap_or(ink))
-            }
-        }
+        paint_box(ctx, r, None, &s.border, ink);
         if formula {
             ctx.surf.fill_rect([x + 1., y + 1., 4., 2.], p.ctx_accent);
         }
@@ -1008,22 +1073,32 @@ fn draw_cells(
             });
         let mut width = (w - 6.).max(1.);
         let mut text = text;
+        let wrap = s.alignment.wrap_text;
+        let measure = |ctx: &mut DrawCtx<'_>, texts: &mut TextShapeCache, t: &str| {
+            ctx.measure_text_cached(texts, font_gen, t, font, attrs.clone())
+        };
+        // The width of the one unwrapped line, once measured.
+        let mut size = None;
         if let CellValue::Number(n) = c.value {
             if text == c.display {
-                text = fit_number(ctx, c, n, width, font).0.into_owned();
+                let (fit, fit_size) = fit_number(c, n, width, |t| measure(ctx, texts, t));
+                (text, size) = (fit.into_owned(), Some(fit_size));
             }
         }
         if !merged
-            && !s.alignment.wrap_text
+            && !wrap
             && align == 0.
-            && ctx.measure_text(&text, font, attrs.clone()) > width
+            && *size.get_or_insert_with(|| measure(ctx, texts, &text)) > width
         {
             width = overflow_end(view.grid, geom, coord, editing) - x - 6.;
         }
-        let lines = if s.alignment.wrap_text {
-            bitefoundry_tui_chrome::wrap_plain_text(&text, (width / (font * 0.55)) as usize)
+        let wrapped;
+        let lines = if wrap {
+            wrapped =
+                bitefoundry_tui_chrome::wrap_plain_text(&text, (width / (font * 0.55)) as usize);
+            &wrapped[..]
         } else {
-            vec![text]
+            std::slice::from_ref(&text)
         };
         let line = (font * 1.2).min(h);
         let mut top = y + (h - line * lines.len() as f32).max(0.) * vertical(s.alignment.vertical);
@@ -1031,10 +1106,16 @@ fn draw_cells(
             if top >= y + h {
                 break;
             }
-            let size = ctx.measure_text(&t, font, attrs.clone()).min(width);
+            // Only alignment and underlines need the drawn width.
+            let size = match (align != 0. || f.underline, size.filter(|_| !wrap)) {
+                (false, _) => 0.,
+                (true, Some(size)) => size.min(width),
+                (true, None) => measure(ctx, texts, t).min(width),
+            };
             let left = x + 3. + (width - size) * align;
             let height = line.min(y + h - top);
-            ctx.draw_text(&t, [left, top, width, height], font, ink, attrs.clone());
+            let rect = [left, top, width, height];
+            ctx.draw_text_cached(texts, font_gen, t, rect, font, ink, attrs.clone());
             if f.underline {
                 ctx.surf.fill_rect([left, top + height - 2., size, 1.], ink);
             }
@@ -1066,26 +1147,48 @@ impl super::rules_ui::DataBarRender {
         )
     }
 }
+/// The fill color a style paints.
+pub(super) fn fill_rgba(s: &ResolvedStyle) -> Option<Rgba> {
+    s.fill
+        .fg_color
+        .as_ref()
+        .or(s.fill.bg_color.as_ref())
+        .and_then(rgb)
+}
+
+/// What a blank cell shows: its inherited style when that paints, with its conditional format.
+pub(super) fn blank_style(
+    v: &StudioFrameView<'_>,
+    styles: &mut StyleCache,
+    coord: CellCoord,
+) -> Option<Arc<ResolvedStyle>> {
+    let s = styles.blank(v.session, v.active_sheet_id, coord);
+    match v.cf.get(&coord) {
+        Some(cf) => Some(Arc::new(super::rules_ui::merge_cf_style(&s, cf).0)),
+        None => paints(&s).then_some(s),
+    }
+}
+
 pub(super) fn styled(
     v: &StudioFrameView<'_>,
+    styles: &mut StyleCache,
     c: &CellData,
     width: usize,
 ) -> (
-    bitefoundry_xlsx::ResolvedStyle,
+    Arc<ResolvedStyle>,
     String,
     Option<Rgba>,
     Option<Rgba>,
     f32,
     Option<super::rules_ui::DataBarRender>,
 ) {
-    let s = v
-        .session
-        .cell_style(v.active_sheet_id, c.coord)
-        .unwrap_or_default();
-    let (s, bar) = if let Some(cf) = v.cf.get(&c.coord) {
-        super::rules_ui::merge_cf_style(&s, cf)
-    } else {
-        (s, None)
+    let s = styles.at(v.session.workbook(), c.style_index);
+    let (s, bar) = match v.cf.get(&c.coord) {
+        Some(cf) => {
+            let (s, bar) = super::rules_ui::merge_cf_style(&s, cf);
+            (Arc::new(s), bar)
+        }
+        None => (s, None),
     };
     let data = bitefoundry_xlsx::format::format_cell_styled(
         &c.value,
@@ -1093,12 +1196,7 @@ pub(super) fn styled(
         v.session.date1904(),
     );
     let fg = data.color.as_ref().or(s.font.color.as_ref()).and_then(rgb);
-    let bg = s
-        .fill
-        .fg_color
-        .as_ref()
-        .or(s.fill.bg_color.as_ref())
-        .and_then(rgb);
+    let bg = fill_rgba(&s);
     let shown = c
         .formula
         .as_deref()
@@ -1562,10 +1660,24 @@ mod tests {
             .measure_text("1.23E14", 14., Attrs::new())
             .max(ctx.measure_text("#####", 14., Attrs::new()))
             + 1.;
-        assert_eq!(fit_number(&mut ctx, cell, n, width, 14.).0, "1.23E14");
+        let measure = |ctx: &mut DrawCtx<'_>, s: &str| ctx.measure_text(s, 14., Attrs::new());
+        assert_eq!(
+            fit_number(cell, n, width, |s| measure(&mut ctx, s)).0,
+            "1.23E14"
+        );
         cell.num_fmt = Some("0.00".into());
-        assert_eq!(fit_number(&mut ctx, cell, n, width, 14.).0, "#####");
-        assert_eq!(fit_number(&mut ctx, cell, n, 500., 14.).0, cell.display);
+        assert_eq!(
+            fit_number(cell, n, width, |s| measure(&mut ctx, s)).0,
+            "#####"
+        );
+        let full = fit_number(cell, n, 500., |s| measure(&mut ctx, s));
+        assert_eq!(
+            full,
+            (
+                cell.display.as_str().into(),
+                measure(&mut ctx, &cell.display)
+            )
+        );
     }
 
     #[test]

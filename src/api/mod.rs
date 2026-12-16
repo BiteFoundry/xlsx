@@ -63,7 +63,7 @@ pub(crate) fn validate(name: &str, a: &Value, batch: bool) -> Result<Method> {
             !batch
                 || !matches!(
                     *k,
-                    "path" | "output_path" | "strip_signatures" | "force_unprotect"
+                    "path" | "output_path" | "strip_signatures" | "force_unprotect" | "defer"
                 )
         })
         .collect();
