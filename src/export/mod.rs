@@ -99,6 +99,49 @@ mod tests {
         Ok(book)
     }
     #[test]
+    fn blank_cells_print_their_conditional_formats() -> Result<()> {
+        let mut book = WorkbookSession::blank()?;
+        let red = StyleColor::Rgb("FFFF0000".into());
+        let fill = FillStyle {
+            pattern: Some("solid".into()),
+            fg_color: Some(red.clone()),
+            bg_color: Some(red),
+        };
+        let rule = ConditionalFormatRule {
+            id: String::new(),
+            ranges: vec![range("C4")],
+            priority: 1,
+            stop_if_true: false,
+            kind: CfRuleKind::Expression,
+            operator: None,
+            formulas: vec!["TRUE".into()],
+            dxf_id: None,
+            dxf: Some(Box::new(DxfStyle {
+                fill: Some(fill),
+                ..Default::default()
+            })),
+            thresholds: vec![],
+            colors: vec![],
+            show_value: true,
+        };
+        let a1 = XlsxEdit::Set {
+            sheet_id: 1,
+            coord: range("A1").start,
+            value: EditValue::Number(1.),
+        };
+        let cf = XlsxEdit::ConditionalFormat(RuleEdit::Upsert { sheet_id: 1, rule });
+        apply(&mut book, &[a1, cf])?;
+        let page = PagePlan::new(&book, PrintScope::CurrentSheet, None, None)?.page(0)?;
+        let c4 = page.cells.iter().find(|c| c.coord == range("C4").start);
+        assert_ne!(
+            c4.expect("blank C4 prints").style.fill,
+            FillStyle::default()
+        );
+        assert!(!page.cells.iter().any(|c| c.coord == range("B2").start));
+        Ok(())
+    }
+
+    #[test]
     fn u11_preview_print_area_repeat_and_searchable_pdf() -> Result<()> {
         let book = fixture()?;
         let before = book.position.clone();

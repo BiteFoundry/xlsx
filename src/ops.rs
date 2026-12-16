@@ -32,7 +32,7 @@ pub(crate) mod write;
 
 pub use session::{
     ExternalChangeStatus, OverwritePolicy, SaveOutcome, SessionError, SessionPosition,
-    SheetTabInfo, WorkbookSession, MAX_UNDO_STEPS,
+    SheetTabInfo, StyleCache, WorkbookSession, MAX_UNDO_STEPS,
 };
 
 type Result<T> = std::result::Result<T, OpsError>;
@@ -246,7 +246,18 @@ pub fn set(
     value: EditValue,
     output: Option<&Path>,
 ) -> Result<SetResult> {
-    PathScope::default().set(path, address, value, output)
+    set_with_defer(path, address, value, output, false)
+}
+
+/// [`set`]; `defer` skips evaluation, clears dependent caches and recalculates on open.
+pub fn set_with_defer(
+    path: &Path,
+    address: &str,
+    value: EditValue,
+    output: Option<&Path>,
+    defer: bool,
+) -> Result<SetResult> {
+    PathScope::default().set_with_defer(path, address, value, output, defer)
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,6 +334,18 @@ pub fn edit(
     output: Option<&Path>,
     options: EditOptions,
 ) -> Result<BatchEditResult> {
+    edit_with_defer(scope, path, items, output, options, false)
+}
+
+/// [`edit`]; `defer` skips evaluation, clears dependent caches and recalculates on open.
+pub fn edit_with_defer(
+    scope: &PathScope,
+    path: &Path,
+    items: Vec<BatchEditItem>,
+    output: Option<&Path>,
+    options: EditOptions,
+    defer: bool,
+) -> Result<BatchEditResult> {
     let (output, outcome, warnings) = scope.update(path, output, |wb| {
         let edits = items
             .into_iter()
@@ -332,7 +355,11 @@ pub fn edit(
                     .map_err(|e| OpsError::BadRequest(format!("edit {}: {e}", i + 1)))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(wb.apply_edits_bytes(&edits, options)?)
+        Ok(if defer {
+            wb.apply_edits_deferred_bytes(&edits, options)?
+        } else {
+            wb.apply_edits_bytes(&edits, options)?
+        })
     })?;
     Ok(BatchEditResult {
         output,
@@ -526,6 +553,18 @@ impl PathScope {
         value: EditValue,
         output: Option<&Path>,
     ) -> Result<SetResult> {
+        self.set_with_defer(path, address, value, output, false)
+    }
+
+    /// [`Self::set`]; `defer` skips evaluation, clears dependent caches and recalculates on open.
+    pub fn set_with_defer(
+        &self,
+        path: &Path,
+        address: &str,
+        value: EditValue,
+        output: Option<&Path>,
+        defer: bool,
+    ) -> Result<SetResult> {
         let (output, outcome, warnings) = self.update(path, output, |wb| {
             let target = target(wb, address)?;
             if !target.range.is_single() {
@@ -533,7 +572,25 @@ impl PathScope {
                     "set edits a single cell, got range {address:?}"
                 )));
             }
-            Ok(wb.set_cell_bytes(&target.sheet, target.range.start, value)?)
+            if !defer {
+                return Ok(wb.set_cell_bytes(&target.sheet, target.range.start, value)?);
+            }
+            let edit = BatchEditItem::Set {
+                address: address.into(),
+                value,
+            }
+            .resolve(wb)?;
+            let (bytes, out) = wb.apply_edits_deferred_bytes(&[edit], EditOptions::default())?;
+            let outcome = SetCellOutcome {
+                edited: out
+                    .edited
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| OpsError::BadRequest(format!("{address} was not edited")))?,
+                recalculated: out.recalculated,
+                calc_chain_removed: out.calc_chain_removed,
+            };
+            Ok((bytes, outcome))
         })?;
         Ok(SetResult {
             output,
@@ -561,6 +618,10 @@ impl PathScope {
             .try_lock()
             .map_err(|_| OpsError::Conflict("another write is in progress".into()))?;
         let (bytes, outcome) = apply(&wb)?;
+        // Rewriting the same bytes in place would change only the file's stamp.
+        if in_place && bytes == wb.source_bytes() {
+            return Ok((shown(&dst.raw_path), outcome, vec![]));
+        }
         dst.recheck()?;
         if in_place {
             if stamp.is_none()
@@ -642,7 +703,7 @@ impl WriteTarget {
         use crate::index::{default_db_path, XlsxIndex};
         if default_db_path().is_file()
             && XlsxIndex::open_default()
-                .and_then(|db| db.reindex_file(&self.scope, &self.raw_path))
+                .and_then(|db| db.reindex_if_tracked(&self.scope, &self.raw_path))
                 .is_err()
         {
             return vec!["Workbook saved, but the search index could not be refreshed".into()];

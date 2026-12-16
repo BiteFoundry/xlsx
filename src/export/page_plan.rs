@@ -1,10 +1,11 @@
 //! Zoom-independent pagination. Only the two axes are paginated up front, so
 //! a sparse sheet does not allocate a dense grid (or their Cartesian product).
 use super::scene::ChartScene;
-use crate::{ops::WorkbookSession, studio::geom::AxisMetrics};
+use crate::ops::{session::paints, StyleCache, WorkbookSession};
+use crate::studio::{geom::AxisMetrics, rules_ui::merge_cf_style};
 use anyhow::{ensure, Context, Result};
-use bitefoundry_xlsx::*;
-use std::collections::BTreeSet;
+use bitefoundry_xlsx::{rules::EvaluatedCf, *};
+use std::collections::{BTreeMap, BTreeSet};
 use tiny_skia::Rect;
 
 pub const INCH: f64 = 72.;
@@ -304,7 +305,12 @@ impl Group {
     }
 }
 
-fn used(grid: &SheetGridData, v: &SheetViewMeta, charts: &[ChartInfo]) -> Option<CellRange> {
+fn used(
+    grid: &SheetGridData,
+    v: &SheetViewMeta,
+    charts: &[ChartInfo],
+    cf: &BTreeMap<CellCoord, EvaluatedCf>,
+) -> Option<CellRange> {
     let mut area = None;
     let mut add = |r: CellRange| {
         area = Some(area.map_or(r, |a: CellRange| CellRange {
@@ -325,6 +331,10 @@ fn used(grid: &SheetGridData, v: &SheetViewMeta, charts: &[ChartInfo]) -> Option
         if grid.cells.contains_key(&(r.start.row, r.start.col)) {
             add(r)
         }
+    }
+    // A conditional format can paint a blank cell.
+    for &coord in cf.keys() {
+        add(CellRange::single(coord))
     }
     for c in charts.iter().filter(|c| supported(c)) {
         let a = c.anchor;
@@ -354,6 +364,7 @@ struct Sheet {
     view: SheetViewMeta,
     setup: PageSetupInfo,
     charts: Vec<ChartInfo>,
+    cf: BTreeMap<CellCoord, EvaluatedCf>,
     notices: Vec<String>,
 }
 pub struct PagePlan<'a> {
@@ -401,10 +412,11 @@ impl<'a> PagePlan<'a> {
             if !book.sparklines(id)?.is_empty() {
                 notices.push("Sparklines omitted".into())
             }
+            let cf = book.evaluate_conditional_formats(id)?;
             let areas = match scope {
                 PrintScope::Selection(r) => vec![r],
                 _ if !p.print_area.is_empty() => p.print_area.clone(),
-                _ => used(grid, &view, &charts).into_iter().collect(),
+                _ => used(grid, &view, &charts, &cf).into_iter().collect(),
             };
             for r in areas {
                 let mut g = Group::new(plan.sheets.len(), &view, &p, r, mdw)?;
@@ -444,6 +456,7 @@ impl<'a> PagePlan<'a> {
                 view,
                 setup: p,
                 charts,
+                cf,
                 notices,
             });
         }
@@ -551,6 +564,7 @@ impl PageScene {
         )
         .context("invalid print margins")?;
         let mut merged = BTreeSet::new();
+        let mut styles = StyleCache::default();
         for row in &self.rows {
             let merges: Vec<_> = sheet
                 .view
@@ -586,13 +600,17 @@ impl PageScene {
                 };
                 let Some(rect_pt) = rect else { continue };
                 let cell = grid.cells.get(&(anchor.row, anchor.col));
-                if cell.is_none() && !self.print_gridlines {
+                let base = match cell {
+                    Some(c) => styles.at(book.workbook(), c.style_index),
+                    None => styles.blank(book, id, anchor),
+                };
+                let cf = sheet.cf.get(&anchor);
+                if cell.is_none() && cf.is_none() && !self.print_gridlines && !paints(&base) {
                     continue;
                 }
-                let style = if cell.is_some() {
-                    book.cell_style(id, anchor)?
-                } else {
-                    ResolvedStyle::default()
+                let style = match cf {
+                    Some(cf) => merge_cf_style(&base, cf).0,
+                    None => ResolvedStyle::clone(&base),
                 };
                 // Continuations carry the fill and outer border only.
                 let repeated_merge = merge.is_some()

@@ -1,10 +1,10 @@
 //! Axis-locked fill preview, series recognition and single-step history.
 pub use super::geom::{AutoFillOption, AutoFillPreview};
 use super::{format_inspector::style_patch, geom::CellSelection, popovers::contains};
-use crate::ops::{OpsError, SessionError, WorkbookSession};
+use crate::ops::{OpsError, SessionError, StyleCache, WorkbookSession};
 use bitefoundry_xlsx::{
-    format_excel_date, CellCoord, CellData, CellRange, CellValue, EditOptions, EditValue, XlsxEdit,
-    XlsxError,
+    format_excel_date, CellCoord, CellData, CellRange, CellValue, EditOptions, EditValue,
+    ResolvedStyle, XlsxEdit, XlsxError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,6 +364,7 @@ pub fn plan_autofill(
             }
         }
     }
+    let mut styles = StyleCache::default();
     for (j, &i) in targets.iter().enumerate() {
         for (lane, pattern) in &mut series {
             let from = coord(*lane, seeds[j % seeds.len()]);
@@ -383,12 +384,21 @@ pub fn plan_autofill(
                 plan.edits.push(XlsxEdit::Format {
                     sheet_id,
                     range: CellRange::single(to),
-                    patch: style_patch(session.cell_style(sheet_id, from)?),
+                    patch: style_patch(match stored_style(session, sheet_id, from) {
+                        Some(i) => ResolvedStyle::clone(&styles.at(session.workbook(), i)),
+                        None => session.cell_style(sheet_id, from)?,
+                    }),
                 });
             }
         }
     }
     Ok(plan)
+}
+
+/// The effective style index of a stored cell.
+fn stored_style(session: &WorkbookSession, sheet_id: u32, at: CellCoord) -> Option<Option<u32>> {
+    let grid = session.active_grid(sheet_id)?;
+    grid.cells.get(&(at.row, at.col)).map(|c| c.style_index)
 }
 
 pub fn fill_down(

@@ -3,21 +3,21 @@ use super::format_inspector::{
     font_families, style_patch, BorderPreset, Field, FormatInspector, NumberCategory,
 };
 pub use super::geom::{FormatPainterMode, FormatPainterState};
-use crate::ops::{OpsError, WorkbookSession};
+use crate::ops::{OpsError, StyleCache, WorkbookSession};
 use bitefoundry_tui_mouse::{
     ClickTracker, DragDropOutcome, DragDropState, DropFeedback, DropPosition,
 };
 use bitefoundry_xlsx::{
     styles::{mdw_width_from_chars, mdw_width_from_px, px_from_mdw_width, row_pt_from_px},
     BorderEdge, BorderLineStyle, CellCoord, CellRange, FontStyle, HorizontalAlign, NormalFontSpec,
-    PaneEdit, SheetEdit, SheetViewMeta, SheetVisibility, StyleColor, VerticalAlign,
+    PaneEdit, ResolvedStyle, SheetEdit, SheetViewMeta, SheetVisibility, StyleColor, VerticalAlign,
     WorkbookViewMeta, XlsxEdit,
 };
 use cosmic_text::{
     fontdb, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight, Wrap,
 };
 use ratatui::layout::{Position, Rect};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickPopoverKind {
@@ -201,14 +201,23 @@ pub fn plan_format_paint(
     dst_range: CellRange,
 ) -> Result<Vec<XlsxEdit>, OpsError> {
     let src = state.source_range;
-    let paint = |from, range| {
-        let style = session
-            .cell_style(state.source_sheet_id, from)
-            .map_err(|e| OpsError::BadRequest(e.to_string()))?;
+    let id = state.source_sheet_id;
+    let mut styles = StyleCache::default();
+    let mut paint = |from: CellCoord, range| {
+        let style = match session.active_grid(id) {
+            Some(grid) => match grid.cells.get(&(from.row, from.col)) {
+                Some(c) => styles.at(session.workbook(), c.style_index),
+                None => styles.blank(session, id, from),
+            },
+            None => session
+                .cell_style(id, from)
+                .map_err(|e| OpsError::BadRequest(e.to_string()))?
+                .into(),
+        };
         Ok::<_, OpsError>(XlsxEdit::Format {
             sheet_id: dst_sheet_id,
             range,
-            patch: style_patch(style),
+            patch: style_patch(ResolvedStyle::clone(&style)),
         })
     };
     if src.is_single() {
@@ -342,6 +351,8 @@ pub fn autofit_column_width(
         .iter()
         .any(|f| f.header_row_count > 0 && (f.range.start.col..=f.range.end.col).contains(&col));
     let mut width = if has_filter { 5. + FILTER_ARROW_PX } else { 0. };
+    let mut styles = StyleCache::default();
+    let mut sizes = HashMap::new();
     if let Some(grid) = session.active_grid(sheet_id) {
         for cell in grid
             .cells
@@ -355,8 +366,10 @@ pub fn autofit_column_width(
             {
                 continue;
             }
-            let style = session.cell_style(sheet_id, cell.coord).unwrap_or_default();
-            let (w, _) = measure(fonts, &style.font, &cell.display, None);
+            let style = styles.at(session.workbook(), cell.style_index);
+            let w = *sizes
+                .entry((cell.style_index, cell.display.as_str()))
+                .or_insert_with(|| measure(fonts, &style.font, &cell.display, None).0);
             width = width.max(w + padding(&view, cell.coord, style.alignment.indent, mdw));
         }
     }
@@ -387,10 +400,12 @@ pub fn autofit_row_height(
         })
     };
     let mut height = 0f64;
+    let mut styles = StyleCache::default();
+    let mut sizes = HashMap::new();
     if let Some(grid) = session.active_grid(sheet_id) {
         for (_, cell) in grid.cells.range((row, 1)..=(row, CellCoord::MAX_COL)) {
             let c = cell.coord;
-            let style = session.cell_style(sheet_id, c).unwrap_or_default();
+            let style = styles.at(session.workbook(), cell.style_index);
             let wrap = style.alignment.wrap_text.then(|| {
                 let range = view
                     .merges
@@ -403,7 +418,15 @@ pub fn autofit_row_height(
                     .sum::<f64>()
                     - padding(&view, c, style.alignment.indent, mdw)
             });
-            height = height.max(measure(fonts, &style.font, &cell.display, wrap).1);
+            let key = (
+                cell.style_index,
+                cell.display.as_str(),
+                wrap.map(f64::to_bits),
+            );
+            let h = *sizes
+                .entry(key)
+                .or_insert_with(|| measure(fonts, &style.font, &cell.display, wrap).1);
+            height = height.max(h);
         }
     }
     if height == 0. {

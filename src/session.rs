@@ -8,14 +8,21 @@ use bitefoundry_xlsx::{
     sort_filter::{infer_hidden_reasons, HiddenRowReasons},
     AxisEdit, BatchReplay, CalcDiff, ChartInfo, ConditionalFormatRule, DataValidationRule,
     DefinedNameInfo, FindMatch, FindQuery, HyperlinkInfo, LegacyComment, NormalFontSpec,
-    PageSetupInfo, PersonEntry, ReplacePlan, ResolvedStyle, SheetEdit, SheetGridData,
+    PageSetupInfo, PersonEntry, RefreshScope, ReplacePlan, ResolvedStyle, SheetEdit, SheetGridData,
     SheetProtection, SheetVisibility, SparklineGroupInfo, ThreadedComment, ValidationAlert,
     ValidationResult, WorkbookProtection, WorkbookViewMeta,
 };
 use same_file::Handle;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 pub const MAX_UNDO_STEPS: usize = 200;
+/// Unique across sessions, so a cache keyed by it also notices open, reload and blank.
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 type Result<T> = std::result::Result<T, SessionError>;
 
 #[derive(Debug)]
@@ -184,42 +191,49 @@ struct HistoryEntry {
     forward: (Vec<XlsxEdit>, CalcDiff),
     replay: BatchReplay,
     opts: EditOptions,
+    /// Neither replay direction changes a value the warm evaluator holds.
+    preserves_calc: bool,
 }
 
 impl HistoryEntry {
-    /// Return touched edits for incremental refresh, or None for a full grid rebuild.
-    fn apply(&self, wb: &mut XlsxWorkbook, redo: bool) -> Result<Option<(&[XlsxEdit], &CalcDiff)>> {
+    /// Apply the step and report which sheets it can have changed.
+    fn apply(&self, wb: &mut XlsxWorkbook, redo: bool) -> Result<RefreshScope> {
         if let Some(style) = &self.paste_format {
             let (first, last) = if redo {
                 (self, style.as_ref())
             } else {
                 (style.as_ref(), self)
             };
-            first.apply_one(wb, redo)?;
-            if let Err(e) = last.apply_one(wb, redo) {
-                first.apply_one(wb, !redo)?;
-                return Err(e);
-            }
-            return Ok(None);
+            let a = first.apply_one(wb, redo)?;
+            return match last.apply_one(wb, redo) {
+                Ok(b) => Ok(union(a, b)),
+                Err(e) => {
+                    first.apply_one(wb, !redo)?;
+                    Err(e)
+                }
+            };
         }
         self.apply_one(wb, redo)
     }
-    fn apply_one(
-        &self,
-        wb: &mut XlsxWorkbook,
-        redo: bool,
-    ) -> Result<Option<(&[XlsxEdit], &CalcDiff)>> {
+    fn apply_one(&self, wb: &mut XlsxWorkbook, redo: bool) -> Result<RefreshScope> {
         match &self.replay {
             BatchReplay::PartDelta {
                 before,
                 after,
                 stripped_signatures,
             } => {
-                wb.apply_part_delta(
-                    if redo { after } else { before },
-                    redo && *stripped_signatures,
-                )?;
-                Ok(None)
+                let parts = if redo { after } else { before };
+                wb.apply_part_delta(parts, redo && *stripped_signatures)?;
+                Ok(wb.refresh_scope_for_parts(parts))
+            }
+            BatchReplay::CompressedPartDelta {
+                before,
+                after,
+                stripped_signatures,
+            } => {
+                let parts = if redo { after } else { before };
+                wb.apply_compressed_part_delta(parts, redo && *stripped_signatures)?;
+                Ok(wb.refresh_scope_for_parts(parts))
             }
             BatchReplay::Edits {
                 inverse_edits,
@@ -231,9 +245,19 @@ impl HistoryEntry {
                     (inverse_edits, inverse_calc_diff)
                 };
                 wb.apply_in_memory(edits, diff, self.opts)?;
-                Ok(Some((edits, diff)))
+                Ok(RefreshScope::Sheets(touched_sheets(edits, diff)))
             }
         }
+    }
+}
+
+fn union(a: RefreshScope, b: RefreshScope) -> RefreshScope {
+    match (a, b) {
+        (RefreshScope::Sheets(mut a), RefreshScope::Sheets(b)) => {
+            a.extend(b);
+            RefreshScope::Sheets(a)
+        }
+        _ => RefreshScope::Full,
     }
 }
 
@@ -257,6 +281,7 @@ pub struct WorkbookSession {
     hidden: HiddenRows,
     external_status: ExternalChangeStatus,
     overwrite_target: Option<(PathBuf, Handle, Option<FileStamp>)>,
+    generation: u64,
     pub position: SessionPosition,
 }
 
@@ -317,8 +342,14 @@ impl WorkbookSession {
             hidden,
             external_status: ExternalChangeStatus::Clean,
             overwrite_target: None,
+            generation: next_generation(),
             position,
         })
+    }
+
+    /// Changes whenever the workbook content does: edits, recalculation, undo and redo.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn active_grid(&self, sheet_id: u32) -> Option<&SheetGridData> {
@@ -554,12 +585,15 @@ impl WorkbookSession {
             .iter()
             .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
         {
-            return self.commit(edits, CalcDiff::default(), opts, after);
+            self.commit(edits, CalcDiff::default(), opts, after)?;
+            if edits.iter().all(preserves_calc) {
+                self.calc = calc;
+            }
+            return Ok(());
         }
         let info = self.wb.info();
         let formats = edits.iter().all(format_only);
-        let plain_1904 = info.date1904
-            && info.sheets.iter().all(|s| s.formula_count == 0)
+        let formula_free = info.sheets.iter().all(|s| s.formula_count == 0)
             && !edits.iter().any(|e| {
                 matches!(
                     e,
@@ -569,7 +603,11 @@ impl WorkbookSession {
                     }
                 )
             });
-        let diff = if formats || plain_1904 {
+        let diff = if formats || formula_free {
+            if !formats {
+                // A warm evaluator opened for completion would keep the old values.
+                calc = None;
+            }
             CalcDiff::default()
         } else {
             #[cfg(test)]
@@ -582,7 +620,7 @@ impl WorkbookSession {
             }
             calc.as_mut()
                 .unwrap()
-                .apply_edits_and_evaluate(&self.wb, edits)
+                .apply_edits_and_evaluate_with_options(&self.wb, edits, opts)
                 .map_err(evaluation_error)?
         };
         self.commit(edits, diff, opts, after)?;
@@ -609,6 +647,10 @@ impl WorkbookSession {
         staged.commit(&[format], CalcDiff::default(), Default::default(), after)?;
         let mut entry = staged.undo_stack.pop_front().unwrap();
         entry.paste_format = staged.undo_stack.pop_back().map(Box::new);
+        entry.preserves_calc &= entry
+            .paste_format
+            .as_ref()
+            .is_some_and(|f| f.preserves_calc);
         self.wb = staged.wb;
         self.cached_sheets = staged.cached_sheets;
         self.calc = staged.calc;
@@ -618,6 +660,7 @@ impl WorkbookSession {
             self.calc_calls.1 += staged.calc_calls.1;
         }
         self.next_state_id = staged.next_state_id;
+        self.generation = next_generation();
         self.restore(&entry.after);
         if self.undo_stack.len() == MAX_UNDO_STEPS {
             self.undo_stack.pop_front();
@@ -676,6 +719,8 @@ impl WorkbookSession {
         let changed = !diff.updates.is_empty() || !diff.cleared_spills.is_empty();
         if changed {
             self.commit(&[], diff, opts, self.position.clone())?;
+        } else {
+            self.deferred_recalc = diff.deferred;
         }
         self.calc = Some(calc);
         Ok(changed)
@@ -686,7 +731,33 @@ impl WorkbookSession {
         position: &mut SessionPosition,
         old_index: usize,
         edits: &[XlsxEdit],
+        scope: RefreshScope,
     ) -> Result<()> {
+        // XML stores only the union. Keep the original causes on unrelated edits.
+        let hidden = edits
+            .iter()
+            .any(|e| {
+                matches!(
+                    e,
+                    XlsxEdit::Rows(_)
+                        | XlsxEdit::Filter(_)
+                        | XlsxEdit::Sort(_)
+                        | XlsxEdit::Sheet(
+                            SheetEdit::Add { .. }
+                                | SheetEdit::Delete { .. }
+                                | SheetEdit::Duplicate { .. }
+                        )
+                )
+            })
+            .then(|| hidden_rows(&self.wb))
+            .transpose()?;
+        if let RefreshScope::Sheets(_) = scope {
+            self.reread(&scope)?;
+            if let Some(hidden) = hidden {
+                self.hidden = hidden;
+            }
+            return Ok(());
+        }
         let meta = self.view_meta();
         let grids = visible_grids(&self.wb, &meta)?;
         if !grids.contains_key(&position.active_sheet_id) {
@@ -704,23 +775,25 @@ impl WorkbookSession {
                 .ok_or_else(|| OpsError::BadRequest("No visible worksheet".into()))?;
             position.active_sheet_id = nearest.sheet_id;
         }
-        // XML stores only the union. Keep the original causes on unrelated edits.
-        if edits.iter().any(|e| {
-            matches!(
-                e,
-                XlsxEdit::Rows(_)
-                    | XlsxEdit::Filter(_)
-                    | XlsxEdit::Sort(_)
-                    | XlsxEdit::Sheet(
-                        SheetEdit::Add { .. }
-                            | SheetEdit::Delete { .. }
-                            | SheetEdit::Duplicate { .. }
-                    )
-            )
-        }) {
-            self.hidden = hidden_rows(&self.wb)?;
+        if let Some(hidden) = hidden {
+            self.hidden = hidden;
         }
         self.cached_sheets = grids;
+        Ok(())
+    }
+
+    /// Re-read the cached sheets `scope` can have changed, all or none.
+    fn reread(&mut self, scope: &RefreshScope) -> Result<()> {
+        let RefreshScope::Sheets(ids) = scope else {
+            self.cached_sheets = visible_grids(&self.wb, &self.view_meta())?;
+            return Ok(());
+        };
+        let fresh = ids
+            .iter()
+            .filter_map(|id| self.cached_sheets.get(id).map(|g| (*id, &g.name)))
+            .map(|(id, name)| Ok((id, self.wb.read_sheet(name)?)))
+            .collect::<Result<Vec<_>>>()?;
+        self.cached_sheets.extend(fresh);
         Ok(())
     }
 
@@ -746,13 +819,20 @@ impl WorkbookSession {
             .apply_in_memory(edits, &diff, opts)
             .map_err(evaluation_error)?;
         let hidden = self.hidden.clone();
-        if let BatchReplay::PartDelta { before, .. } = &batch.replay {
-            if let Err(err) = self.rebuild(&mut position, old_index, edits) {
-                self.wb.apply_part_delta(before, false)?;
-                return Err(err);
+        match &batch.replay {
+            BatchReplay::PartDelta { before, after, .. }
+            | BatchReplay::CompressedPartDelta { before, after, .. } => {
+                let scope = self.wb.refresh_scope_for_parts(after);
+                if let Err(err) = self.rebuild(&mut position, old_index, edits, scope) {
+                    if let BatchReplay::PartDelta { .. } = &batch.replay {
+                        self.wb.apply_part_delta(before, false)?;
+                    } else {
+                        self.wb.apply_compressed_part_delta(before, false)?;
+                    }
+                    return Err(err);
+                }
             }
-        } else {
-            refresh(&self.wb, &mut self.cached_sheets, edits, &diff);
+            BatchReplay::Edits { .. } => refresh(&self.wb, &mut self.cached_sheets, edits, &diff),
         }
         let before = State {
             hidden,
@@ -762,7 +842,9 @@ impl WorkbookSession {
         };
         self.current_state_id = self.next_state_id;
         self.next_state_id += 1;
+        self.generation = next_generation();
         self.deferred_recalc = diff.deferred
+            || batch.outcome.deferred_recalc
             || (self.deferred_recalc && !edits.is_empty() && edits.iter().all(format_only));
         let after = State {
             hidden: self.hidden.clone(),
@@ -785,10 +867,13 @@ impl WorkbookSession {
             after,
             forward: match batch.replay {
                 BatchReplay::Edits { .. } => (edits.to_vec(), diff),
-                BatchReplay::PartDelta { .. } => Default::default(),
+                BatchReplay::PartDelta { .. } | BatchReplay::CompressedPartDelta { .. } => {
+                    Default::default()
+                }
             },
             replay: batch.replay,
             opts,
+            preserves_calc: !edits.is_empty() && edits.iter().all(preserves_calc),
         });
         self.redo_stack.clear();
         Ok(())
@@ -821,6 +906,7 @@ impl WorkbookSession {
         self.calc = staged.calc;
         self.cached_sheets = staged.cached_sheets;
         self.next_state_id = staged.next_state_id;
+        self.generation = next_generation();
         let entry = staged.undo_stack.pop_back().unwrap();
         self.restore(&entry.after);
         *self.undo_stack.back_mut().unwrap() = entry;
@@ -847,18 +933,21 @@ impl WorkbookSession {
             self.undo_stack.back()
         };
         let Some(entry) = entry else { return Ok(false) };
-        if let Some((edits, diff)) = entry.apply(&mut self.wb, redo)? {
-            refresh(&self.wb, &mut self.cached_sheets, edits, diff);
-        } else {
-            self.cached_sheets = match visible_grids(&self.wb, &self.view_meta()) {
-                Ok(grids) => grids,
-                Err(err) => {
-                    entry.apply(&mut self.wb, !redo)?;
-                    return Err(err);
-                }
+        let preserves_calc = entry.preserves_calc;
+        let scope = entry.apply(&mut self.wb, redo)?;
+        if let Err(err) = self.reread(&scope) {
+            let entry = if redo {
+                self.redo_stack.last()
+            } else {
+                self.undo_stack.back()
             };
+            entry.unwrap().apply(&mut self.wb, !redo)?;
+            return Err(err);
         }
-        self.calc = None;
+        if !preserves_calc {
+            self.calc = None;
+        }
+        self.generation = next_generation();
         if redo {
             let entry = self.redo_stack.pop().unwrap();
             self.restore(&entry.after);
@@ -918,17 +1007,7 @@ impl WorkbookSession {
         let in_place = self
             .path()
             .is_some_and(|src| src == path || canonicalize_existing_ancestor(src) == dst.canonical);
-        let bytes = if self.is_dirty() {
-            self.wb.serialize_working_copy(EditOptions::default())?
-        } else {
-            self.disk_source_bytes.clone()
-        };
-        // Reopen before writing so the swap after a successful write cannot fail.
-        let rebased = if self.wb.has_overlay() {
-            Some(self.wb.reopen_saved(bytes.clone())?)
-        } else {
-            None
-        };
+        // Refuse before serializing: a conflict or an overwrite question costs no package copy.
         dst.recheck()?;
         let created = if in_place {
             scope.write_target(self.path().unwrap())?;
@@ -944,7 +1023,6 @@ impl WorkbookSession {
                 self.external_status = ExternalChangeStatus::Modified;
                 return Err(SessionError::ExternalConflict);
             }
-            write_atomic_no_follow(&dst.raw_path, &bytes)?;
             false
         } else if dst.raw_path.try_exists()? {
             let target = Handle::from_path(&dst.raw_path)?;
@@ -955,22 +1033,41 @@ impl WorkbookSession {
             {
                 return Err(OpsError::Forbidden("output aliases the input workbook".into()).into());
             }
-            let current = (dst.canonical, target, FileStamp::capture(path));
+            let current = (dst.canonical.clone(), target, FileStamp::capture(path));
             if policy == OverwritePolicy::Ask || pending.as_ref().is_some_and(|p| p != &current) {
                 self.overwrite_target = Some(current);
                 return Err(SessionError::NeedsOverwriteConfirm(shown(path)));
             }
-            write_atomic_no_follow(&dst.raw_path, &bytes)?;
             false
         } else {
-            create_exclusive(&dst, &bytes)?;
             true
         };
-        if let Some(wb) = rebased {
+        // Prepare the reopened workbook before writing so the swap after a successful write
+        // cannot fail. A clean session keeps the bytes it was read from.
+        let saved = if self.is_dirty() {
+            Some(self.wb.prepare_saved()?)
+        } else {
+            None
+        };
+        let rebased = if saved.is_none() && self.wb.has_overlay() {
+            Some(self.wb.reopen_saved(self.disk_source_bytes.clone())?)
+        } else {
+            None
+        };
+        let bytes: &[u8] = saved.as_ref().map_or(&self.disk_source_bytes, |(_, b)| b);
+        dst.recheck()?;
+        if created {
+            create_exclusive(&dst, bytes)?;
+        } else {
+            write_atomic_no_follow(&dst.raw_path, bytes)?;
+        }
+        if let Some((wb, bytes)) = saved {
+            self.wb = wb;
+            self.disk_source_bytes = bytes.to_vec();
+        } else if let Some(wb) = rebased {
             self.wb = wb;
         }
         self.path = Some(path.to_owned());
-        self.disk_source_bytes = bytes;
         self.disk_stamp = FileStamp::capture(path);
         self.saved_state_id = self.current_state_id;
         self.external_status = ExternalChangeStatus::Clean;
@@ -1022,7 +1119,50 @@ fn format_only(edit: &XlsxEdit) -> bool {
     )
 }
 
-fn refresh(wb: &XlsxWorkbook, cache: &mut Grids, edits: &[XlsxEdit], diff: &CalcDiff) {
+/// Edits that change neither values nor defined names leave a warm evaluator current.
+/// Resolved styles by effective style index, kept for one render or export pass.
+#[derive(Default)]
+pub struct StyleCache(HashMap<Option<u32>, Arc<ResolvedStyle>>);
+
+impl StyleCache {
+    /// The style of a stored cell, from its effective style index.
+    pub fn at(&mut self, wb: &XlsxWorkbook, index: Option<u32>) -> Arc<ResolvedStyle> {
+        let entry = self.0.entry(index);
+        entry
+            .or_insert_with(|| Arc::new(wb.style_at(index)))
+            .clone()
+    }
+
+    /// The style a blank cell shows: inherited from its row or column, else the default.
+    pub fn blank(
+        &mut self,
+        book: &WorkbookSession,
+        sheet_id: u32,
+        coord: CellCoord,
+    ) -> Arc<ResolvedStyle> {
+        if book.wb.has_axis_styles(sheet_id) {
+            return Arc::new(book.cell_style(sheet_id, coord).unwrap_or_default());
+        }
+        self.at(&book.wb, None)
+    }
+}
+
+/// Whether a blank cell with this style paints a fill or a border.
+pub fn paints(s: &ResolvedStyle) -> bool {
+    let b = &s.border;
+    s.fill.fg_color.is_some()
+        || s.fill.bg_color.is_some()
+        || [&b.top, &b.bottom, &b.left, &b.right]
+            .iter()
+            .any(|e| e.style != bitefoundry_xlsx::BorderLineStyle::None)
+}
+
+fn preserves_calc(edit: &XlsxEdit) -> bool {
+    // Page setup can rewrite _xlnm.Print_Area and _xlnm.Print_Titles.
+    format_only(edit) && !matches!(edit, XlsxEdit::PageSetup(_))
+}
+
+fn touched_sheets(edits: &[XlsxEdit], diff: &CalcDiff) -> BTreeSet<u32> {
     let mut ids: BTreeSet<_> = edits
         .iter()
         .filter_map(|e| match e {
@@ -1032,7 +1172,11 @@ fn refresh(wb: &XlsxWorkbook, cache: &mut Grids, edits: &[XlsxEdit], diff: &Calc
         .collect();
     ids.extend(diff.updates.iter().map(|u| u.sheet_id));
     ids.extend(diff.cleared_spills.iter().map(|&(id, _)| id));
-    for id in ids {
+    ids
+}
+
+fn refresh(wb: &XlsxWorkbook, cache: &mut Grids, edits: &[XlsxEdit], diff: &CalcDiff) {
+    for id in touched_sheets(edits, diff) {
         if let Some(grid) = cache.get_mut(&id) {
             // A committed patch must never be reported as a failed edit.
             if let Ok(fresh) = wb.read_sheet(&grid.name) {
@@ -1959,4 +2103,111 @@ mod tests {
         0000500200001100000000000000000000008001fc0d0000646f6350726f70732f636f72652e786d6c504b0102\
         1400140000000800000021005ebaa7d37c0100001003000010000000000000000000000080014e0f0000646f63\
         50726f70732f6170702e786d6c504b050600000000090009003e020000f81000000000";
+
+    #[test]
+    fn wave1_calc_options_plain_edits_and_deferred_recalc() -> Result<()> {
+        use bitefoundry_xlsx::{PageEdit, ProtectionEdit};
+        let mut plain = WorkbookSession::blank()?;
+        number(&mut plain, 1, 1.)?;
+        assert!(
+            plain.calc.is_none(),
+            "a formula-free 1900 workbook needs no calc"
+        );
+        let mut s = WorkbookSession::blank()?;
+        edit(&mut s, set(1, EditValue::Formula("B1*2".into())))?;
+        assert!(s.calc.is_some());
+        // Print setup can rename print names, so it drops the warm calc.
+        let setup = Box::default();
+        edit(
+            &mut s,
+            XlsxEdit::PageSetup(PageEdit::Set { sheet_id: 1, setup }),
+        )?;
+        assert!(s.calc.is_none());
+        let protection = SheetProtection {
+            protected: true,
+            ..Default::default()
+        };
+        edit(
+            &mut s,
+            XlsxEdit::Protection(ProtectionEdit::SetSheet {
+                sheet_id: 1,
+                protection,
+            }),
+        )?;
+        assert!(number(&mut s, 2, 4.).is_err());
+        let force = EditOptions {
+            force_unprotect: true,
+            ..OPT
+        };
+        s.apply_edits(&[set(2, EditValue::Number(4.))], force, s.position.clone())?;
+        assert_eq!(value(&s, 1), CellValue::Number(8.));
+        s.apply_edits_deferred(&[set(2, EditValue::Number(5.))], force, s.position.clone())?;
+        assert!(s.deferred_recalc());
+        s.recalculate_all(force)?;
+        assert!(!s.deferred_recalc());
+        assert_eq!(value(&s, 1), CellValue::Number(10.));
+        Ok(())
+    }
+
+    #[test]
+    fn edits_and_compressed_replays_reread_only_touched_sheets() -> Result<()> {
+        let mut s = WorkbookSession::blank()?;
+        let id = s.next_sheet_id();
+        let add = SheetEdit::Add {
+            name: "Two".into(),
+            after_sheet_id: None,
+            sheet_id: Some(id),
+        };
+        edit(&mut s, XlsxEdit::Sheet(add))?;
+        // A stale bound in the cached grid shows whether the first sheet was read again.
+        s.cached_sheets.get_mut(&1).unwrap().max_col = 999;
+        let edits: Vec<_> = (1..=4000)
+            .map(|row| XlsxEdit::Set {
+                sheet_id: id,
+                coord: CellCoord { row, col: 1 },
+                value: EditValue::Number(row.into()),
+            })
+            .collect();
+        s.apply_edits(&edits, OPT, s.position.clone())?;
+        let insert = AxisEdit::Insert {
+            sheet_id: id,
+            at: 1,
+            count: 1,
+        };
+        edit(&mut s, XlsxEdit::Rows(insert))?;
+        let replay = &s.undo_stack.back().unwrap().replay;
+        assert!(matches!(replay, BatchReplay::CompressedPartDelta { .. }));
+        let first = |s: &WorkbookSession| s.active_grid(id).unwrap().cells.keys().next().copied();
+        assert!(s.undo()? && first(&s) == Some((1, 1)));
+        assert!(s.redo()? && first(&s) == Some((2, 1)));
+        assert_eq!(s.active_grid(1).unwrap().max_col, 999);
+        let insert = AxisEdit::Insert {
+            sheet_id: 1,
+            at: 1,
+            count: 1,
+        };
+        edit(&mut s, XlsxEdit::Rows(insert))?;
+        assert_ne!(s.active_grid(1).unwrap().max_col, 999);
+        Ok(())
+    }
+
+    #[test]
+    fn clean_save_as_keeps_source_bytes_and_dirty_save_as_adopts_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = |name: &str| dir.path().join(name);
+        let mut s = WorkbookSession::blank()?;
+        number(&mut s, 1, 1.)?;
+        s.save_as(&path("a.xlsx"), Confirmed)?;
+        let mut s = WorkbookSession::open(&path("a.xlsx"))?;
+        s.save_as(&path("b.xlsx"), Confirmed)?;
+        assert_eq!(fs::read(path("a.xlsx"))?, fs::read(path("b.xlsx"))?);
+        number(&mut s, 1, 2.)?;
+        s.save_as(&path("c.xlsx"), Confirmed)?;
+        assert!(!s.is_dirty() && s.disk_source_bytes == fs::read(path("c.xlsx"))?);
+        assert_eq!(
+            value(&WorkbookSession::open(&path("c.xlsx"))?, 1),
+            CellValue::Number(2.)
+        );
+        Ok(())
+    }
 }

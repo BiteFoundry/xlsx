@@ -41,7 +41,7 @@ pub(super) fn query(wb: &XlsxWorkbook, a: &Value) -> Result<FindQuery> {
         whole_cell: flag(a, "whole_cell"),
     })
 }
-fn intersects(a: CellRange, b: CellRange) -> bool {
+pub(super) fn intersects(a: CellRange, b: CellRange) -> bool {
     a.start.row <= b.end.row
         && b.start.row <= a.end.row
         && a.start.col <= b.end.col

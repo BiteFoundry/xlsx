@@ -360,6 +360,26 @@ impl XlsxIndex {
         Ok(true)
     }
 
+    /// Save hook for CLI and API writes: refresh only a workbook already indexed, or one
+    /// inside an indexed folder. A file that was only opened (len = -1) stays unindexed.
+    pub fn reindex_if_tracked(&self, scope: &PathScope, path: &Path) -> Result<bool> {
+        let canonical = scope.write_target(path)?.canonical;
+        let tracked = self.db.read(|conn| {
+            if indexed(conn, native(&canonical)?)?.is_some() {
+                return Ok(true);
+            }
+            let mut stmt = conn.prepare("SELECT root_path FROM index_roots")?;
+            let mut roots = stmt.query([])?;
+            while let Some(root) = roots.next()? {
+                if canonical.starts_with(root.get::<_, String>(0)?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        Ok(tracked && self.reindex_file(scope, path)?)
+    }
+
     pub fn index_dir(
         &self,
         scope: &PathScope,
@@ -733,6 +753,30 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)
         })
+    }
+
+    #[test]
+    fn save_hook_reindexes_only_tracked_workbooks() -> Result<()> {
+        let tmp = tempdir()?;
+        let scope = PathScope::default();
+        let root = tmp.path().join("root");
+        fs::create_dir(&root)?;
+        let (tracked, fresh) = (root.join("tracked.xlsx"), root.join("fresh.xlsx"));
+        let opened = tmp.path().join("opened.xlsx");
+        write_book(&tracked, &["first"])?;
+        write_book(&opened, &["zebra"])?;
+        let idx = XlsxIndex::open(&tmp.path().join("index.db"))?;
+        idx.record_opened(&opened)?;
+        assert!(!idx.reindex_if_tracked(&scope, &opened)?);
+        assert_eq!(search(&idx, "zebra")?.total, 0);
+        idx.index_dir(&scope, &root, None)?;
+        write_book(&tracked, &["second"])?;
+        write_book(&fresh, &["walrus"])?;
+        assert!(idx.reindex_if_tracked(&scope, &tracked)?);
+        assert!(idx.reindex_if_tracked(&scope, &fresh)?);
+        assert_eq!(search(&idx, "second")?.total, 1);
+        assert_eq!(search(&idx, "walrus")?.total, 1);
+        Ok(())
     }
 
     #[test]

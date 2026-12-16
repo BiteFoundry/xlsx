@@ -1,5 +1,5 @@
 use super::{
-    read::{locate, query, sheet},
+    read::{intersects, locate, query, sheet},
     BatchEditItem, PathScope, WorkbookSession,
 };
 use crate::{
@@ -36,12 +36,14 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
     }
     let path = Path::new(path);
     let output = output.map(Path::new);
+    let defer = flag(a, "defer");
     if name == "set" {
-        return Ok(json!(scope.set(
+        return Ok(json!(scope.set_with_defer(
             path,
             string(a, "address")?,
             super::edit_value(&a["value"])?,
-            output
+            output,
+            defer
         )?));
     }
     let opts = EditOptions {
@@ -65,7 +67,9 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
                 serde_json::from_value(v.clone()).map_err(|e| bad(format!("edit {}: {e}", i + 1)))
             })
             .collect::<Result<_>>()?;
-        return Ok(json!(super::edit(scope, path, items, output, opts)?));
+        return Ok(json!(super::edit_with_defer(
+            scope, path, items, output, opts, defer
+        )?));
     }
     let (output, outcome, warnings) = scope.update(path, output, |wb| {
         if name == "recalc" {
@@ -73,7 +77,11 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
             return Ok(wb.apply_edits_with_diff(&[], &diff, opts)?);
         }
         let edits = plan_edits(scope, wb, path, name, a, opts, &mut result)?;
-        let (bytes, outcome) = wb.apply_edits_bytes(&edits, opts)?;
+        let (bytes, outcome) = if defer {
+            wb.apply_edits_deferred_bytes(&edits, opts)?
+        } else {
+            wb.apply_edits_bytes(&edits, opts)?
+        };
         if matches!(name, "sheet" | "filter" | "protection" | "page-setup") {
             let after = XlsxWorkbook::from_bytes(bytes.clone(), Default::default())?;
             result["sheets"] = json!(after.sheet_names());
@@ -150,7 +158,12 @@ pub(super) fn plan_edits(
                 }
                 let book = session.as_mut().unwrap();
                 if applied < edits.len() {
-                    book.apply_edits(&edits[applied..], opts, book.position.clone())?;
+                    let at = book.position.clone();
+                    if flag(a, "defer") {
+                        book.apply_edits_deferred(&edits[applied..], opts, at)?;
+                    } else {
+                        book.apply_edits(&edits[applied..], opts, at)?;
+                    }
                     applied = edits.len()
                 }
                 structural = false;
@@ -512,14 +525,18 @@ fn plan(
                 if clear {
                     ProtectionEdit::ClearWorkbook
                 } else {
+                    let cur = wb.workbook_protection();
+                    // Keep current locks; a first protection locks the structure by default.
+                    let base = if cur.lock_structure || cur.lock_windows {
+                        cur
+                    } else {
+                        WorkbookProtection {
+                            lock_structure: true,
+                            ..Default::default()
+                        }
+                    };
                     ProtectionEdit::SetWorkbook {
-                        protection: overlay(
-                            WorkbookProtection {
-                                lock_structure: true,
-                                ..Default::default()
-                            },
-                            &a["permissions"],
-                        )?,
+                        protection: overlay(base, &a["permissions"])?,
                     }
                 }
             } else {
@@ -732,6 +749,7 @@ fn transfer(
                                 c.col as i64 - coord.col as i64,
                             )
                         };
+                        calculated(book, tab, CellRange::single(seed))?;
                         let CellValue::Number(x) = book.workbook().get_cell(&tab.name, seed)?.value
                         else {
                             return Err(bad("step requires numeric seed"));
@@ -758,6 +776,9 @@ fn transfer(
             if flag(a, "transpose") && !matches!(mode, "" | "all") {
                 return Err(bad("transpose requires mode all"));
             }
+            if mode == "values" {
+                calculated(book, tab, range)?;
+            }
             let mode = match mode {
                 "values" => Values,
                 "formulas" => Formulas,
@@ -777,6 +798,33 @@ fn transfer(
         }
     };
     Ok(vec![edit])
+}
+
+/// Deferred formula results are not computed yet; refuse to copy them as values.
+fn calculated(book: &WorkbookSession, tab: &SheetViewMeta, range: CellRange) -> Result<()> {
+    if !book.deferred_recalc() {
+        return Ok(());
+    }
+    let owned;
+    let grid = match book.active_grid(tab.sheet_id) {
+        Some(grid) => grid,
+        None => {
+            owned = book.workbook().read_sheet(&tab.name)?;
+            &owned
+        }
+    };
+    let cols = range.start.col..=range.end.col;
+    let formula = grid
+        .cells
+        .range((range.start.row, 0)..=(range.end.row, u32::MAX))
+        .any(|(&(_, col), c)| cols.contains(&col) && (c.formula.is_some() || c.formula_hidden));
+    let array = (book.array_ranges(tab.sheet_id).iter()).any(|&(_, r, _)| intersects(r, range));
+    if formula || array {
+        return Err(bad(
+            "formula results are not calculated yet; recalculate before copying values",
+        ));
+    }
+    Ok(())
 }
 
 fn axis(

@@ -390,7 +390,7 @@ async fn mcp_preserves_legacy_contract_and_hides_all_writes() {
             json!(["path", "address"]),
         ),
         schema(
-            json!({"path":path,"address":address,"value":{"type":["string","number","boolean"]},"output_path":{"type":"string","description":"Save the edited workbook here instead of overwriting path"}}),
+            json!({"path":path,"address":address,"value":{"type":["string","number","boolean"]},"output_path":{"type":"string","description":"Save the edited workbook here instead of overwriting path"},"defer":{"type":"boolean","description":"Skip recalculation: clear dependent results and recalculate on open"}}),
             json!(["path", "address", "value"]),
         ),
     ];
@@ -3097,6 +3097,71 @@ async fn s4_cursor_and_unicode_across_all_transports() {
         "{tiny}"
     );
     assert!(!xlsx(&["set", path, "A1:C2@B1", "1"]).status.success());
+}
+
+#[tokio::test]
+async fn wave1_defer_flags_schemas_stale_copies_and_workbook_lock_defaults() {
+    let (dir, book) = workbook();
+    let path = book.to_str().unwrap();
+    let ok = |out: Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    let get = |address| String::from_utf8(ok(xlsx(&["get", path, address])).stdout).unwrap();
+    // Deferred CLI writes keep their JSON shape and leave dependents for Excel.
+    let set = stdout_json(&ok(xlsx(&[
+        "set",
+        path,
+        "예산!B2",
+        "1500",
+        "--defer",
+        "--json",
+    ])));
+    assert_eq!(set["edited"]["after"]["value"], 1500.0);
+    assert_eq!(set["recalculated"][0]["after"]["type"], "Empty");
+    assert_eq!(get("예산!B11").trim(), "");
+    ok(xlsx(&["edit", path, &batch().to_string(), "--defer"]));
+    assert_eq!((get("A1").trim(), get("A2").trim()), ("1200", ""));
+    ok(xlsx(&[
+        "clear",
+        path,
+        "예산!B3",
+        r#"{"kind":"contents"}"#,
+        "--defer",
+    ]));
+    assert!(parse(&["recalc", path, "--defer"]).is_err());
+    // Only edit tools take a boolean defer.
+    let handler = XlsxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let tools = handler.tools();
+    let schema = |name| &tools.iter().find(|t| t.name == name).unwrap().input_schema;
+    assert_eq!(
+        schema("xlsx_copy")["properties"]["defer"]["type"],
+        "boolean"
+    );
+    assert!(schema("xlsx_recalc")["properties"].get("defer").is_none());
+    let call = |name, args| mcp_call(&handler, false, name, args);
+    let bold = json!({"path":"budget.xlsx","address":"B2","patch":{"bold":true},"defer":"yes"});
+    assert!(tool_failed(&call("xlsx_format", bold).await));
+    // Copying values while results are deferred would freeze stale numbers.
+    let copy = json!({"op":"copy","address":"B11","destination":"C11","mode":"values"});
+    let edits = json!({"path":"budget.xlsx","defer":true,"edits":[number("B2", 1), copy]});
+    let reply = call("xlsx_edit", edits).await;
+    assert!(reply.to_string().contains("not calculated yet"), "{reply}");
+    // A first workbook protection locks the structure; later permissions keep it.
+    for (permissions, windows) in [(None, false), (Some(json!({"lock_windows":true})), true)] {
+        let mut args = json!({"path":"budget.xlsx","scope":"workbook","op":"set"});
+        if let Some(permissions) = permissions {
+            args["permissions"] = permissions;
+        }
+        let reply = call("xlsx_protection", args).await;
+        let protection = &reply["result"]["structuredContent"]["protection"];
+        assert_eq!(protection["lock_structure"], true, "{reply}");
+        assert_eq!(protection["lock_windows"], windows, "{reply}");
+    }
 }
 
 #[tokio::test]

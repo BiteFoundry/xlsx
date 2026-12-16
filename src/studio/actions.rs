@@ -96,6 +96,8 @@ actions! {
     EditClearContents, "Home", 'H', 'Z', "Delete", "Clear contents";
     EditStartFormula, "Home", 'H', 'E', "F2", "Edit formula";
     EditFocusNameBox, "Home", 'H', 'G', "Ctrl+G", "Go to";
+    PasteInternal, "Clipboard", 'H', 'J', "F1 H J", "Paste copied cells";
+    PasteInternalMove, "Clipboard", 'H', '.', "F1 H .", "Move cut cells";
     InsertChart, "Insert", 'N', 'C', "Alt+F1", "Insert chart";
     InsertSparkline, "Insert", 'N', 'S', "F1 N S", "Insert sparkline";
     Hyperlink, "Insert", 'N', 'K', "Ctrl+K", "Hyperlink";

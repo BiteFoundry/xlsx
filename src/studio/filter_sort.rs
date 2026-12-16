@@ -6,7 +6,7 @@ use bitefoundry_xlsx::{
     CellData, CellRange, CellValue, FilterColumnRule, FilterEdit, FilterOp, FilterOwner, SortEdit,
     SortKey, XlsxEdit,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone)]
 pub struct SortModal {
@@ -256,10 +256,30 @@ impl AutoFilterPopover {
             .iter()
             .find(|k| k.col_offset == col_id)
             .map(|k| &k.rule);
-        let mut counts = BTreeMap::new();
-        for row in r.start.row + filter.header_row_count
-            ..=r.end.row.saturating_sub(filter.totals_row_count)
-        {
+        let mut counts = BTreeMap::<String, (String, usize, bool)>::new();
+        let mut lower = HashMap::<&str, String>::new();
+        let mut count = |label, n, checked: &dyn Fn() -> bool| {
+            let key = lower.entry(label).or_insert_with(|| label.to_lowercase());
+            match counts.get_mut(key.as_str()) {
+                Some(entry) => entry.1 += n,
+                None => drop(counts.insert(key.clone(), (label.to_owned(), n, checked()))),
+            }
+        };
+        let (first, last) = (
+            r.start.row + filter.header_row_count,
+            r.end.row.saturating_sub(filter.totals_row_count),
+        );
+        // Only rows with a cell in the filter range are read; the rest are blank rows.
+        let mut populated = 0;
+        let cells = (first <= last)
+            .then(|| grid.cells.range((first, r.start.col)..=(last, r.end.col)))
+            .into_iter()
+            .flatten()
+            .filter(|(&(_, col), _)| (r.start.col..=r.end.col).contains(&col));
+        let mut rows = cells.map(|(&(row, _), _)| row).collect::<Vec<_>>();
+        rows.dedup();
+        for row in rows {
+            populated += 1;
             let cell = |offset| grid.cells.get(&(row, r.start.col + offset));
             if filter
                 .columns
@@ -268,15 +288,16 @@ impl AutoFilterPopover {
             {
                 let c = cell(col_id);
                 let label = c.map_or("", |c| c.display.as_str());
-                let entry = counts.entry(label.to_lowercase()).or_insert_with(|| {
-                    (
-                        label.to_owned(),
-                        0,
-                        current.is_none_or(|rule| accepts(rule, c)),
-                    )
-                });
-                entry.1 += 1;
+                count(label, 1, &|| current.is_none_or(|rule| accepts(rule, c)));
             }
+        }
+        let blanks = (last + 1).saturating_sub(first) as usize - populated;
+        let blank_ok =
+            (filter.columns.iter()).all(|k| k.col_offset == col_id || accepts(&k.rule, None));
+        if blanks > 0 && blank_ok {
+            count("", blanks, &|| {
+                current.is_none_or(|rule| accepts(rule, None))
+            });
         }
         Ok(Self {
             owner,
@@ -380,6 +401,21 @@ mod tests {
         }
         s.apply_edits(&edits, Default::default(), s.position.clone())?;
         Ok(s)
+    }
+
+    #[test]
+    fn header_only_filter_lists_no_values() -> Result<()> {
+        let mut s = data()?;
+        let owner = FilterOwner::Worksheet;
+        let range = CellRange::parse("A1:B1").unwrap();
+        let toggle = XlsxEdit::Filter(FilterEdit::Toggle {
+            sheet_id: 1,
+            owner: owner.clone(),
+            range,
+        });
+        s.apply_edits(&[toggle], Default::default(), s.position.clone())?;
+        assert!(AutoFilterPopover::open(&s, 1, owner, 0)?.options.is_empty());
+        Ok(())
     }
 
     #[test]

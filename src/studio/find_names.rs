@@ -63,7 +63,9 @@ impl FindState {
         self.active_idx = 0;
         self.pending_unhide_sheet = None;
         self.matches.clear();
-        self.matches = session.find_cells(&self.request())?;
+        if !self.query.is_empty() {
+            self.matches = session.find_cells(&self.request())?;
+        }
         Ok(())
     }
 

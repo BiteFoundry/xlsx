@@ -16,12 +16,18 @@ use bitefoundry_tui_chrome::{
 };
 use bitefoundry_tui_mouse::{HorizontalScrollbarGeom, ScrollbarGeom};
 use bitefoundry_xlsx::{
+    charts::{ChartDisplay, SparklineAxes},
+    rules::EvaluatedCf,
+    ChartInfo, HyperlinkInfo, PageSetupInfo, SparklineGroupInfo,
+};
+use bitefoundry_xlsx::{
     AutoFilterMeta, CellCoord, CellRange, CellValue, FreezePane, SheetGridData, SheetViewMeta,
     StyleColor,
 };
 use ratatui::layout::Rect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub const A1: CellCoord = CellCoord { row: 1, col: 1 };
 
@@ -359,11 +365,35 @@ pub fn compute_selection_stats(
     deferred: bool,
 ) -> SelectionStats {
     let mut stats = SelectionStats::default();
-    for (&(r, c), cell) in &grid.cells {
-        if !view.selection.contains(cell.coord)
-            || view.hidden_rows.contains(&r)
-            || view.hidden_cols.contains(&c)
-        {
+    let sel = &view.selection;
+    let small = sel.additional.is_empty() && sel.range.cell_count() <= 1024;
+    let r = sel.range;
+    let lookups = small
+        .then(|| {
+            (r.start.row..=r.end.row)
+                .flat_map(move |row| (r.start.col..=r.end.col).map(move |col| (row, col)))
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(|key| grid.cells.get_key_value(&key));
+    // Rows between the corners of a bounding box hold every column; keep selected cells.
+    let lo = sel
+        .all_ranges()
+        .map(|r| (r.start.row, r.start.col))
+        .min()
+        .unwrap();
+    let hi = sel
+        .all_ranges()
+        .map(|r| (r.end.row, r.end.col))
+        .max()
+        .unwrap();
+    let scan = (!small && lo <= hi)
+        .then(|| grid.cells.range(lo..=hi))
+        .into_iter()
+        .flatten()
+        .filter(|(_, cell)| sel.contains(cell.coord));
+    for (&(r, c), cell) in lookups.chain(scan) {
+        if view.hidden_rows.contains(&r) || view.hidden_cols.contains(&c) {
             continue;
         }
         if cell.value != CellValue::Empty {
@@ -736,9 +766,63 @@ impl StudioUiState {
     }
 }
 
+/// Per-sheet overlays that change only with the workbook, kept across frames.
+#[derive(Default)]
+pub struct SheetOverlay {
+    /// Session generation, sheet and page break view the overlays were read for.
+    pub key: Option<(u64, u32, bool)>,
+    pub cf: Arc<BTreeMap<CellCoord, EvaluatedCf>>,
+    pub reviews: Arc<Vec<super::review_drawer::ReviewItem>>,
+    pub links: Vec<HyperlinkInfo>,
+    pub sparklines: Vec<(SparklineGroupInfo, SparklineAxes)>,
+    pub charts: Vec<(ChartInfo, ChartDisplay)>,
+    /// Read only for the page break view.
+    pub page: Option<PageSetupInfo>,
+}
+
+impl SheetOverlay {
+    /// The overlays of sheet `id`, and why conditional formatting could not be shown.
+    pub fn load(session: &WorkbookSession, id: u32, page_break: bool) -> (Self, Option<String>) {
+        let (cf, warning) = match session.evaluate_conditional_formats(id) {
+            Ok(cf) => (cf, None),
+            Err(e) => (
+                BTreeMap::new(),
+                Some(format!("Conditional formatting not shown: {e}")),
+            ),
+        };
+        let sparklines = (session.sparklines(id).unwrap_or_default().into_iter())
+            .filter_map(|g| Some((session.sparkline_axes(id, &g.id).ok()?, g)))
+            .map(|(axes, g)| (g, axes))
+            .collect();
+        let charts = (session.charts(id).unwrap_or_default().into_iter())
+            .map(|c| {
+                let display = session.chart_display(id, &c.id).unwrap_or(ChartDisplay {
+                    plot_visible_only: true,
+                    data_labels: false,
+                });
+                (c, display)
+            })
+            .collect();
+        let overlay = Self {
+            key: Some((session.generation(), id, page_break)),
+            cf: Arc::new(cf),
+            reviews: Arc::new(
+                super::review_drawer::collect_review_items(session, id).unwrap_or_default(),
+            ),
+            links: session.hyperlinks(id).unwrap_or_default(),
+            sparklines,
+            charts,
+            page: page_break.then(|| session.page_setup(id).ok()).flatten(),
+        };
+        (overlay, warning)
+    }
+}
+
 pub struct StudioFrameView<'a> {
-    pub cf: BTreeMap<CellCoord, bitefoundry_xlsx::rules::EvaluatedCf>,
-    pub reviews: Vec<super::review_drawer::ReviewItem>,
+    pub cf: Arc<BTreeMap<CellCoord, EvaluatedCf>>,
+    pub reviews: Arc<Vec<super::review_drawer::ReviewItem>>,
+    /// The studio's cached overlays; renderers read the session when absent.
+    pub overlay: Option<&'a SheetOverlay>,
     pub session: &'a WorkbookSession,
     pub tab_colors: &'a BTreeMap<u32, StyleColor>,
     pub mdw: Option<f64>,
@@ -805,12 +889,34 @@ impl<'a> StudioFrameView<'a> {
         palette: &'a StudioPalette,
         styles: &'a SemanticStyles,
     ) -> Self {
+        Self::from_parts_with(session, ui, layout, palette, styles, None)
+    }
+
+    /// [`Self::from_parts`] reading conditional formats and comments from `overlay`.
+    pub fn from_parts_with(
+        session: &'a WorkbookSession,
+        ui: &'a StudioUiState,
+        layout: StudioLayout,
+        palette: &'a StudioPalette,
+        styles: &'a SemanticStyles,
+        overlay: Option<&'a SheetOverlay>,
+    ) -> Self {
         let id = session.position.active_sheet_id;
         let grid = session.active_grid(id).expect("active sheet");
+        let (cf, reviews) = match overlay {
+            Some(o) => (o.cf.clone(), o.reviews.clone()),
+            None => (
+                Arc::new(session.evaluate_conditional_formats(id).unwrap_or_default()),
+                Arc::new(
+                    super::review_drawer::collect_review_items(session, id).unwrap_or_default(),
+                ),
+            ),
+        };
         Self {
             session,
-            cf: session.evaluate_conditional_formats(id).unwrap_or_default(),
-            reviews: super::review_drawer::collect_review_items(session, id).unwrap_or_default(),
+            cf,
+            reviews,
+            overlay,
             mdw: None,
             resize: None,
             phase: false,
@@ -999,6 +1105,16 @@ mod tests {
             (text.count, text.sum, text.avg, text.min, text.max),
             (1, 0., None, None, None)
         );
+        // Separate blocks scan their bounding rows once and count only selected cells.
+        let b2 = CellCoord { row: 2, col: 2 };
+        let mut unselected = grid.cells[&(1, 1)].clone();
+        unselected.coord = b2;
+        grid.cells.insert((2, 2), unselected);
+        view.selection = CellSelection::single(A1);
+        let c = |row| CellCoord { row, col: 3 };
+        view.selection.additional.push(CellRange::new(c(1), c(2)));
+        let multi = compute_selection_stats(&grid, &view, false);
+        assert_eq!((multi.count, multi.sum), (2, 2.));
     }
 
     #[test]

@@ -666,6 +666,7 @@ pub struct InternalClip {
     pub html: String,
     pub table: ClipTable,
     explicit_move: bool,
+    explicit_copy: bool,
 }
 
 impl InternalClip {
@@ -695,6 +696,7 @@ impl InternalClip {
             html,
             table,
             explicit_move: false,
+            explicit_copy: false,
         })
     }
 
@@ -708,11 +710,18 @@ impl InternalClip {
     pub fn cancel(&mut self) {
         self.is_cut = false;
         self.explicit_move = false;
+        self.explicit_copy = false;
         self.marker.clear();
+    }
+
+    /// A cut still waiting to be moved, by Paste or by Move cut cells.
+    pub fn has_pending_cut(&self) -> bool {
+        self.is_cut || self.explicit_move
     }
 
     fn invalidate_read(&mut self) {
         self.explicit_move |= self.is_cut;
+        self.explicit_copy |= !self.is_cut && !self.marker.is_empty();
         self.is_cut = false;
         self.marker.clear();
     }
@@ -736,7 +745,10 @@ impl InternalClip {
         session: &mut WorkbookSession,
         opts: EditOptions,
     ) -> Result<()> {
-        ensure!(self.is_cut || self.explicit_move, "Cut the source again");
+        ensure!(
+            self.has_pending_cut(),
+            "No pending cut. Cut the source, then use Paste or Move cut cells"
+        );
         if !snapshot(session, self.sheet_id, self.range)
             .is_ok_and(|(rows, t)| rows == self.visible_rows && t == self.table)
         {
@@ -763,7 +775,10 @@ impl InternalClip {
             opts,
             pos,
         )?;
-        self.cancel();
+        // A planned move is consumed when the studio commits it.
+        if session.paste_plan.is_none() {
+            self.cancel();
+        }
         Ok(())
     }
 
@@ -773,7 +788,10 @@ impl InternalClip {
         mode: PasteSpecial,
         opts: EditOptions,
     ) -> Result<()> {
-        ensure!(!self.marker.is_empty(), "Copy the source again");
+        ensure!(
+            !self.marker.is_empty() || self.explicit_copy,
+            "The clipboard changed. Copy the source again, or use Move cut cells for a pending cut"
+        );
         if self.is_cut {
             ensure!(mode == PasteSpecial::All, "Cut supports only Paste All");
             return self.paste_internal_move(session, opts);
@@ -824,9 +842,9 @@ pub fn paste(
     }
     let table = match table {
         Some(t) => t,
-        None => ClipTable::from_tsv(
-            &text.context("No clipboard data. Use explicit internal move for a pending cut")?,
-        )?,
+        None => ClipTable::from_tsv(&text.context(
+            "No clipboard data. Use Paste copied cells or Move cut cells from the command palette",
+        )?)?,
     };
     apply(session, plan(session, &table, None, mode)?, opts)
 }
@@ -1135,6 +1153,31 @@ mod tests {
     }
     fn dst(s: &mut WorkbookSession, addr: &str) {
         s.position.selection = select(addr);
+    }
+
+    #[test]
+    fn explicit_copy_survives_other_reads_and_planned_move_stays_pending() -> Result<()> {
+        let all = PasteSpecial::All;
+        let mut s = session(&[set("A1", EditValue::Number(1.))])?;
+        let mut copy = InternalClip::capture(&s, 1, &select("A1"), false)?;
+        copy.invalidate_read();
+        dst(&mut s, "B1");
+        copy.paste_internal(&mut s, all, OPT)?;
+        assert_eq!(cell(&s, "B1").value, CellValue::Number(1.));
+        copy.cancel();
+        assert!(copy.paste_internal(&mut s, all, OPT).is_err());
+        let mut cut = InternalClip::capture(&s, 1, &select("A1"), true)?;
+        cut.invalidate_read();
+        assert!(cut.has_pending_cut() && cut.paste_internal(&mut s, all, OPT).is_err());
+        dst(&mut s, "C1");
+        s.paste_plan = Some(vec![]);
+        cut.paste_internal_move(&mut s, OPT)?;
+        assert!(cut.has_pending_cut(), "a planned move waits for its commit");
+        s.paste_plan = None;
+        cut.paste_internal_move(&mut s, OPT)?;
+        assert!(!cut.has_pending_cut());
+        assert_eq!(cell(&s, "C1").value, CellValue::Number(1.));
+        Ok(())
     }
 
     #[test]
