@@ -598,8 +598,7 @@ impl WorkbookSession {
         format: XlsxEdit,
         after: SessionPosition,
     ) -> Result<()> {
-        let wb = XlsxWorkbook::from_bytes(self.wb.source_bytes().to_vec(), Default::default())?;
-        let mut staged = Self::load(wb, None, None)?;
+        let mut staged = Self::load(self.wb.duplicate()?, None, None)?;
         staged.hidden = self.hidden.clone();
         staged.position = self.position.clone();
         staged.current_state_id = self.current_state_id;
@@ -812,7 +811,7 @@ impl WorkbookSession {
         if edits.is_empty() {
             return Ok(false);
         }
-        let mut wb = XlsxWorkbook::from_bytes(self.wb.source_bytes().to_vec(), Default::default())?;
+        let mut wb = self.wb.duplicate()?;
         last.apply(&mut wb, false)?;
         let mut staged = Self::load(wb, None, None)?;
         staged.restore(&last.before);
@@ -924,6 +923,12 @@ impl WorkbookSession {
         } else {
             self.disk_source_bytes.clone()
         };
+        // Reopen before writing so the swap after a successful write cannot fail.
+        let rebased = if self.wb.has_overlay() {
+            Some(self.wb.reopen_saved(bytes.clone())?)
+        } else {
+            None
+        };
         dst.recheck()?;
         let created = if in_place {
             scope.write_target(self.path().unwrap())?;
@@ -961,6 +966,9 @@ impl WorkbookSession {
             create_exclusive(&dst, &bytes)?;
             true
         };
+        if let Some(wb) = rebased {
+            self.wb = wb;
+        }
         self.path = Some(path.to_owned());
         self.disk_source_bytes = bytes;
         self.disk_stamp = FileStamp::capture(path);
@@ -1380,12 +1388,13 @@ mod tests {
         assert!(!s.replace_last_history(&replacement, OPT, pos.clone())?);
         number(&mut s, 1, 3.)?;
         s.save_as(&path, Ask)?;
-        let saved = s.wb.source_bytes().to_vec();
+        let saved = std::fs::read(&path)?;
+        assert!(!s.wb.has_overlay() && s.wb.source_bytes() == saved);
         assert!(s
             .replace_last_history(&[set(1, EditValue::Number(f64::NAN))], OPT, pos.clone())
             .is_err());
-        assert!(!s.is_dirty());
-        assert_eq!(s.wb.source_bytes(), saved);
+        assert!(!s.is_dirty() && !s.wb.has_overlay());
+        assert_eq!(s.wb.to_zip_bytes()?, saved);
         assert!(s.replace_last_history(&replacement, OPT, pos)?);
         assert!(s.is_dirty() && s.current_state_id > s.saved_state_id);
         s.save()?;
@@ -1419,7 +1428,7 @@ mod tests {
         assert!(s.is_protected(1));
         number(&mut s, 2, 5.).unwrap();
         assert!(s.calc.is_some());
-        let bytes = s.wb.source_bytes().to_vec();
+        let bytes = s.wb.to_zip_bytes().unwrap();
         let mut moved = s.position.clone();
         moved.anchor = CellCoord { row: 3, col: 2 };
         moved.selection = CellSelection::single(moved.anchor);
@@ -1428,7 +1437,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("protected"), "{err}");
         assert!(s.calc.is_none());
-        assert_eq!(bytes, s.wb.source_bytes());
+        assert_eq!(bytes, s.wb.to_zip_bytes().unwrap());
         assert_eq!(s.position.anchor, A1);
         assert_eq!((s.current_state_id, s.undo_stack.len()), (1, 1));
         s.apply_edits(&[set(2, EditValue::Number(8.))], OPT, moved.clone())

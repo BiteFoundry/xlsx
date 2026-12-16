@@ -1,6 +1,7 @@
 use super::geom::{
     merged, AxisBand, AxisMetrics, EditMode, FocusArea, GridGeom, StudioFrameView, StudioHit,
 };
+use super::LabelCache;
 use bitefoundry_pixel_ui::{DrawCtx, OverlayScrollbars, PxRect, Rgba, ScrollbarAxisState};
 use bitefoundry_tui_chrome::Editor;
 use bitefoundry_tui_mouse::{HitMap, HorizontalScrollbarGeom, ScrollbarGeom};
@@ -13,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 #[allow(clippy::too_many_arguments)]
 pub fn render_grid(
     ctx: &mut DrawCtx<'_>,
+    labels: LabelCache<'_>,
     area: Rect,
     cell: (u16, u16),
     safe_height: u32,
@@ -53,7 +55,7 @@ pub fn render_grid(
     hits.push(safe_area, StudioHit::Grid);
 
     let active = state.selection.active;
-    let canvas = draw_grid(ctx, geom, (width, height), density as f32, active);
+    let canvas = draw_grid(ctx, labels, geom, (width, height), density as f32, active);
     let font = (14. * scale) as f32;
     let editing = view.point.is_none_or(|p| p.active_ref.is_none())
         && view.focus == FocusArea::Grid
@@ -792,6 +794,7 @@ fn outline(ctx: &mut DrawCtx<'_>, [x, y, w, h]: PxRect, thickness: f32, color: R
 
 fn draw_grid(
     ctx: &mut DrawCtx<'_>,
+    (cache, font_gen): LabelCache<'_>,
     geom: &GridGeom,
     size: (u32, u32),
     density: f32,
@@ -821,6 +824,13 @@ fn draw_grid(
         );
     }
     let font = 13. * density;
+    // Headers repeat every frame, so only their shaping is cached.
+    let mut header = |ctx: &mut DrawCtx<'_>, text: &str, [x, y, w, h]: PxRect, font: f32| {
+        let advance = ctx.measure_text_cached(cache, font_gen, text, font, Attrs::new());
+        let shift = ((w - advance).max(0.) / 2.).floor();
+        let rect = [x + shift, y, w - shift, h];
+        ctx.draw_text_cached(cache, font_gen, text, rect, font, p.ink_soft, Attrs::new());
+    };
     for &(col, x0, x1) in &geom.cols {
         let (x, width) = (x0 as f32, (x1 - x0) as f32);
         ctx.surf.fill_rect([x, 0., 1., h], p.border);
@@ -829,7 +839,7 @@ fn draw_grid(
             ctx.surf.fill_rect(rect, p.accent_soft);
             ctx.surf.fill_rect([x, top - 2., width, 2.], p.accent);
         }
-        label(ctx, &col_to_letters(col), rect, font, p.ink_soft, 0.5);
+        header(ctx, &col_to_letters(col), rect, font);
     }
     for &(row, y0, y1) in &geom.rows {
         let (y, height) = (y0 as f32, (y1 - y0) as f32);
@@ -839,14 +849,7 @@ fn draw_grid(
             ctx.surf.fill_rect(rect, p.accent_soft);
             ctx.surf.fill_rect([left - 2., y, 2., height], p.accent);
         }
-        label(
-            ctx,
-            &row.to_string(),
-            rect,
-            font.min(height * 0.8),
-            p.ink_soft,
-            0.5,
-        );
+        header(ctx, &row.to_string(), rect, font.min(height * 0.8));
     }
     canvas
 }
@@ -1318,6 +1321,7 @@ mod tests {
                     fonts: &mut self.fonts.fonts,
                     swash: &mut self.fonts.swash,
                 },
+                (&mut self.fonts.text_cache, self.fonts.font_gen),
                 self.area,
                 self.cell,
                 h - self.tail,
