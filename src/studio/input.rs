@@ -22,6 +22,9 @@ use crate::{
 };
 use anyhow::{anyhow, Result};
 use bitefoundry_pixel_ui::ScrollbarAxisState;
+use bitefoundry_theme::{
+    builtin_entries, SemanticStyles, ThemeCatalog, ThemePickerOutcome, ThemePickerState,
+};
 use bitefoundry_tui_chrome::{self as kit, ConfirmSpec, Editor, PasteBurstDetector};
 use bitefoundry_xlsx::{
     AxisEdit, CellCoord, CellRange, ChartEdit, ClearKind, DefinedNameInfo, EditValue, FilterEdit,
@@ -169,6 +172,12 @@ pub(super) const FILLS: [AutoFillOption; 4] = [
 ];
 fn plain(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, Mods::NONE)
+}
+/// The picker's highlighted theme as studio styles.
+fn highlighted(picker: &ThemePickerState) -> Option<SemanticStyles> {
+    picker
+        .selected_entry()
+        .map(|e| SemanticStyles::new(e.tokens.clone()))
 }
 fn shortcut(key: KeyEvent) -> Option<ActionId> {
     let shift = key.modifiers.contains(Mods::SHIFT);
@@ -710,6 +719,14 @@ impl StudioApp {
                 }
                 ModalView::ExportDialog(d) => d.path.push_str(&line),
                 ModalView::AutoFilterPopover(p) => p.search.push_str(&line),
+                ModalView::ThemePicker(t) => {
+                    let outcome = t.state.handle_paste(&line);
+                    if matches!(outcome, ThemePickerOutcome::PreviewChanged(_)) {
+                        if let Some(styles) = highlighted(&t.state) {
+                            self.set_styles(styles);
+                        }
+                    }
+                }
                 _ => {}
             }
             return;
@@ -1148,6 +1165,7 @@ impl StudioApp {
                 | ViewToggleTextUi
                 | ViewToggleHangul
                 | ViewHelp
+                | ThemePicker
                 | ViewCommandPalette
                 | ViewToggleMouseCapture
                 | ViewToggleRibbonCollapse
@@ -1658,6 +1676,20 @@ impl StudioApp {
                 }
             }
             ViewHelp => self.ui.modal = Some(ModalView::Help(Default::default())),
+            ThemePicker => {
+                let entries = builtin_entries();
+                let current = entries
+                    .iter()
+                    .find(|e| e.tokens == *self.styles.tokens())
+                    .map_or_else(String::new, |e| e.id.clone());
+                let mut state = ThemePickerState::new(ThemeCatalog { entries }, &current);
+                // Styles from outside the catalog tick no row.
+                state.active_id = current;
+                self.ui.modal = Some(ModalView::ThemePicker(Box::new(ThemePickerModal {
+                    state,
+                    original_styles: self.styles.clone(),
+                })));
+            }
         }
         Ok(())
     }
@@ -1977,6 +2009,21 @@ impl StudioApp {
                 ContextMenuOutcome::Closed => true,
                 _ => false,
             },
+            // Esc cancels at once, even with a filter typed; outside clicks arrive as Esc.
+            ThemePicker(t) if k.code == Esc => {
+                self.set_styles(t.original_styles.clone());
+                true
+            }
+            ThemePicker(t) => {
+                let outcome = t.state.handle_key(k);
+                let confirmed = matches!(outcome, ThemePickerOutcome::Confirmed(_));
+                if confirmed || matches!(outcome, ThemePickerOutcome::PreviewChanged(_)) {
+                    if let Some(styles) = highlighted(&t.state) {
+                        self.set_styles(styles);
+                    }
+                }
+                confirmed
+            }
             QuickPopover(_, _) if k.code == Esc => {
                 self.ui.modal = self.input.pending.take().map(FormatInspector);
                 return Ok(());
@@ -2819,6 +2866,19 @@ impl StudioApp {
                                 f.next_field()
                             }
                             return self.modal_key(plain(Char(' ')));
+                        }
+                        ModalView::ThemePicker(t) => {
+                            // One click previews a row; a double click on it applies it.
+                            let again = t.state.selected == i;
+                            t.state.select_filtered(i);
+                            let shown = highlighted(&t.state);
+                            if self.input.clicks.record((x, y).into()).is_double() && again {
+                                return self.modal_key(plain(Enter));
+                            }
+                            if let Some(styles) = shown {
+                                self.set_styles(styles);
+                            }
+                            return Ok(());
                         }
                         _ => return Ok(()),
                     }

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::ops::{ExternalChangeStatus, SheetTabInfo, WorkbookSession};
 use bitefoundry_pixel_ui::StudioPalette;
-use bitefoundry_theme::SemanticStyles;
+use bitefoundry_theme::{SemanticStyles, ThemePickerState};
 use bitefoundry_tui_chrome::{
     ActionRegistry, ConfirmSpec, ContextMenuState, HelpModalConfig, ListModalState, PaletteState,
     PathInputState, ToastLevel,
@@ -303,7 +303,14 @@ pub struct FormatPainterState {
     pub mode: FormatPainterMode,
 }
 
+/// The live theme picker; Esc or an outside click restores `original_styles`.
+pub struct ThemePickerModal {
+    pub state: ThemePickerState,
+    pub original_styles: SemanticStyles,
+}
+
 pub enum ModalView {
+    ThemePicker(Box<ThemePickerModal>),
     CfRulesManager(super::rules_ui::CfRulesManager),
     ValidationEditor(super::rules_ui::ValidationEditor),
     ValidationDropdown(super::rules_ui::ValidationDropdown),

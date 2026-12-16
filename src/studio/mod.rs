@@ -25,6 +25,15 @@ pub const SLOT_SHEET_TABS: usize = 3;
 pub const SLOT_STATUS: usize = 4;
 pub const SLOT_KITTY_BASES: [u32; 5] = [15000, 15200, 4300, 15400, 15600];
 
+/// Theme picker strings shared by the pixel and text cards.
+const THEME_LABELS: ThemePickerLabels<'static> = ThemePickerLabels {
+    title: "Theme",
+    filter_placeholder: "/ Filter themes",
+    footer: "↑↓ Preview · Enter Apply · Esc Cancel",
+    light_tag: "Light",
+    dark_tag: "Dark",
+};
+
 /// Reuse the shaping and glyph caches across regions and frames.
 pub struct StudioFonts {
     pub fonts: cosmic_text::FontSystem,
@@ -60,7 +69,10 @@ use bitefoundry_media::{
     refresh_cell_pixel_size_with_passthrough, PixelLayerTracker, TerminalGraphicsCaps,
     TerminalImageProtocol as Protocol,
 };
-use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette, TextShapeCache};
+use bitefoundry_pixel_ui::{
+    paint_theme_picker_pixel, DrawCtx, PixelCompositor, RegionSpec, StudioPalette, TextShapeCache,
+    ThemePickerLabels,
+};
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
 use bitefoundry_tui_chrome::{
@@ -69,7 +81,7 @@ use bitefoundry_tui_chrome::{
     FRAME_MIN_INTERVAL,
 };
 use bitefoundry_tui_mouse::HitMap;
-use geom::{GridGeom, StudioFrameView, StudioHit, StudioUiState};
+use geom::{GridGeom, ModalView, StudioFrameView, StudioHit, StudioUiState};
 use layout::StudioLayout;
 use ratatui::{
     buffer::Buffer,
@@ -106,6 +118,10 @@ fn chart_builder(
             h,
         )
     }
+}
+
+fn studio_palette(styles: &SemanticStyles) -> StudioPalette {
+    StudioPalette::from_semantic(styles, !styles.tokens().is_light)
 }
 
 type FileResults = (Vec<std::path::PathBuf>, Vec<crate::index::SearchHit>);
@@ -173,10 +189,16 @@ impl StudioApp {
             clipboard: Box::<clipboard::OsClipboard>::default(),
             osc52: Box::new(io::stdout()),
             input: input::Input::default(),
-            palette: StudioPalette::from_semantic(&styles, !styles.tokens().is_light),
+            palette: studio_palette(&styles),
             styles,
             area: Rect::ZERO,
         }
+    }
+
+    /// Repaints the whole studio in `styles`, as the theme picker previews and restores.
+    fn set_styles(&mut self, styles: SemanticStyles) {
+        self.palette = studio_palette(&styles);
+        self.styles = styles;
     }
 
     pub fn launch(launch: InteractiveLaunch) -> Result<Self> {
@@ -359,7 +381,38 @@ impl StudioApp {
                 return None;
             }
         }
-        let cut = view.modal.map(|m| text_ui::modal_rect(self.area, m));
+        let mut cut = view.modal.map(|m| text_ui::modal_rect(self.area, m));
+        if let Some(ModalView::ThemePicker(picker)) = view.modal {
+            // Dim every region under the card; past the surface limit the text card is cut in.
+            let area = self.area;
+            let mut painted = None;
+            let composited = compositor.composite_overlay(area, |surf| {
+                let mut surf = surf;
+                let mut ctx = DrawCtx {
+                    surf: &mut surf,
+                    palette: view.palette,
+                    fonts: &mut fonts.fonts,
+                    swash: &mut fonts.swash,
+                };
+                let state = &picker.state;
+                painted = Some(paint_theme_picker_pixel(
+                    &mut ctx,
+                    area,
+                    cell,
+                    state,
+                    None,
+                    &THEME_LABELS,
+                ));
+            });
+            if let (true, Some((layout, caret))) = (composited, painted) {
+                self.hits.push(layout.modal_area, StudioHit::ModalArea);
+                for (i, row) in layout.row_rects {
+                    self.hits.push(row, StudioHit::ModalItem(i));
+                }
+                cursor = caret;
+                cut = None;
+            }
+        }
         Some(PixelPaintOutcome {
             cursor,
             modal_cut: cut,
@@ -649,11 +702,8 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
             if guard.mouse_capture_enabled() != app.ui.mouse_captured {
                 guard.set_mouse_capture(app.ui.mouse_captured)?;
             }
-            // A pointer queued behind a resize must hit the new layout, so skip the pacer once.
-            let pointer_next = pending
-                .as_ref()
-                .is_some_and(|(_, e)| matches!(e, StudioEvent::Terminal(Event::Mouse(_))));
-            let frame = if dirty && !(force_draw && pointer_next) {
+            // Repaint right after a resize, so the next key or click meets the new layout.
+            let frame = if dirty && !force_draw {
                 pacer.next_render_deadline(now)
             } else {
                 None
@@ -1737,5 +1787,111 @@ mod tests {
         assert!(a.is_drag_active());
         pointer(&mut a, M::Up(B::Left), tab.x + 3, tab.y);
         assert!(!a.is_drag_active());
+    }
+    fn theme_modal(a: &StudioApp) -> &geom::ThemePickerModal {
+        match &a.ui.modal {
+            Some(ModalView::ThemePicker(t)) => t,
+            _ => panic!("theme picker closed: {:?}", a.toasts.current()),
+        }
+    }
+    fn shown(a: &StudioApp) -> SemanticStyles {
+        let entry = theme_modal(a).state.selected_entry().unwrap();
+        SemanticStyles::new(entry.tokens.clone())
+    }
+
+    #[test]
+    fn theme_picker_previews_live_and_cancel_restores_custom_styles() -> Result<()> {
+        use ratatui::crossterm::event::{MouseButton as B, MouseEventKind as M};
+        use KeyCode::*;
+        // Styles from outside the catalog must come back exactly, palette included.
+        let mut tokens = editorial_dark();
+        tokens.accent = ratatui::style::Color::Rgb(1, 2, 3);
+        let mut a = StudioApp::blank()?;
+        a.set_styles(SemanticStyles::new(tokens));
+        let (styles, palette) = (a.styles.clone(), a.palette);
+        press(&mut a, Char('4'));
+        for key in [F(1), Char('W'), Char('Y')] {
+            press(&mut a, key);
+        }
+        assert_eq!(theme_modal(&a).state.active_id, "");
+        assert!(a.is_editing() && a.ui.draft == "4" && !a.session.is_dirty());
+        press(&mut a, Down);
+        assert_eq!(a.styles, shown(&a));
+        assert_ne!(a.palette, palette);
+        for c in "/nord".chars() {
+            press(&mut a, Char(c));
+        }
+        assert_eq!(theme_modal(&a).state.query, "nord");
+        assert_eq!(a.styles, SemanticStyles::new(bitefoundry_theme::nord()));
+        press(&mut a, Esc);
+        assert!(a.ui.modal.is_none());
+        assert_eq!((&a.styles, a.palette), (&styles, palette));
+        assert!(a.is_editing() && a.ui.draft == "4");
+        press(&mut a, Esc);
+
+        let mut d = wave_display(&mut a, Protocol::Kitty);
+        a.execute(ThemePicker);
+        frame(&mut d, &mut a, LARGE);
+        assert!(
+            d.prev_modal_buf.is_none(),
+            "the pixel card needs no text cut"
+        );
+        let card = target(&a, StudioHit::ModalArea);
+        let row = target(&a, StudioHit::ModalItem(3));
+        assert!(card.contains(row.as_position()));
+        pointer(&mut a, M::Down(B::Left), row.x + 1, row.y);
+        assert_eq!(theme_modal(&a).state.selected, 3);
+        assert_eq!(a.styles, shown(&a));
+        pointer(&mut a, M::ScrollDown, row.x + 1, row.y);
+        assert_eq!(theme_modal(&a).state.selected, 4);
+        pointer(&mut a, M::Down(B::Left), 0, LARGE.height - 1);
+        assert!(a.ui.modal.is_none());
+        assert_eq!((&a.styles, a.palette), (&styles, palette));
+        Ok(())
+    }
+
+    #[test]
+    fn theme_picker_confirms_and_survives_text_toggle() -> Result<()> {
+        use ratatui::crossterm::event::{MouseButton as B, MouseEventKind as M};
+        use KeyCode::*;
+        let mut a = StudioApp::blank()?;
+        let mut d = wave_display(&mut a, Protocol::Kitty);
+        a.execute(ThemePicker);
+        frame(&mut d, &mut a, LARGE);
+        let row = target(&a, StudioHit::ModalItem(2));
+        pointer(&mut a, M::Down(B::Left), row.x + 1, row.y);
+        assert!(a.ui.modal.is_some(), "one click only previews");
+        let picked = shown(&a);
+        pointer(&mut a, M::Down(B::Left), row.x + 1, row.y);
+        assert!(a.ui.modal.is_none(), "a double click applies the row");
+        assert_eq!(a.styles, picked);
+
+        a.execute(ThemePicker);
+        let active = &theme_modal(&a).state.active_id;
+        assert_eq!(theme_modal(&a).state.selected_entry().unwrap().id, *active);
+        for c in "/ar".chars() {
+            press(&mut a, Char(c));
+        }
+        press(&mut a, Down);
+        let (selected, query) = (theme_modal(&a).state.selected, "ar");
+        press(&mut a, F(6));
+        assert!(a.text_ui);
+        let t = theme_modal(&a);
+        assert_eq!(
+            (t.state.selected, t.state.query.as_str()),
+            (selected, query)
+        );
+        assert_eq!(t.original_styles, picked);
+        let mut buf = Buffer::empty(LARGE);
+        let caret = a
+            .render_text(&mut buf)
+            .expect("the filter row shows a caret");
+        let card = target(&a, StudioHit::ModalArea);
+        let row = target(&a, StudioHit::ModalItem(selected));
+        assert!(card.contains(caret.into()) && card.contains(row.as_position()));
+        press(&mut a, Enter);
+        assert!(a.ui.modal.is_none());
+        assert_ne!(a.styles, picked);
+        Ok(())
     }
 }
