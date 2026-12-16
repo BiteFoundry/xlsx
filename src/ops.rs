@@ -5,13 +5,15 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
 };
 
 use anyhow::Context;
 use bitefoundry_runtime::{
-    canonicalize_existing_ancestor, strip_verbatim_prefix, write_atomic_no_follow, FileStamp,
+    canonicalize_existing_ancestor, ends_with_separator, is_link_metadata,
+    strip_trailing_separators, strip_verbatim_prefix, write_atomic_no_follow, FileStamp,
+    ScopeError,
 };
 use bitefoundry_xlsx::{
     col_to_letters, CellCoord, CellRange, CellValue, ClearKind, EditOptions, EditValue,
@@ -395,31 +397,37 @@ pub struct FileWriteLocks(Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>);
 
 static LOCKS: LazyLock<Arc<FileWriteLocks>> = LazyLock::new(Arc::default);
 
+/// The kit's `--root` boundary plus this app's write locks and output rules.
 #[derive(Debug, Clone)]
 pub struct PathScope {
-    root: Option<PathBuf>,
+    inner: bitefoundry_runtime::PathScope,
     locks: Arc<FileWriteLocks>,
 }
 
 impl Default for PathScope {
     fn default() -> Self {
         Self {
-            root: None,
+            inner: bitefoundry_runtime::PathScope::unrestricted(),
             locks: Arc::clone(&LOCKS),
         }
     }
 }
 
+fn outside_root() -> OpsError {
+    OpsError::Forbidden("path is outside --root".into())
+}
+
 impl PathScope {
     pub fn new(root: Option<&Path>) -> anyhow::Result<Self> {
-        let root = root
+        let inner = root
             .map(|r| {
-                fs::canonicalize(r)
+                bitefoundry_runtime::PathScope::new(r, false)
                     .with_context(|| format!("--root {} is not accessible", r.display()))
             })
-            .transpose()?;
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
-            root,
+            inner,
             ..Self::default()
         })
     }
@@ -429,14 +437,8 @@ impl PathScope {
     }
 
     pub(crate) fn resolve_path(&self, raw: &Path) -> Result<PathBuf> {
-        let Some(root) = &self.root else {
-            return Ok(raw.to_owned());
-        };
-        let resolved = canonicalize_existing_ancestor(&root.join(raw));
-        if resolved.components().any(|c| c == Component::ParentDir) || !resolved.starts_with(root) {
-            return Err(OpsError::Forbidden("path is outside --root".into()));
-        }
-        Ok(resolved)
+        // Without --root the request passes unchanged; a dangling link fails as outside.
+        self.inner.resolve(raw, false).map_err(|_| outside_root())
     }
 
     pub fn resolve_write(&self, raw: &str) -> Result<WriteTarget> {
@@ -445,7 +447,7 @@ impl PathScope {
 
     pub fn resolve_dir(&self, raw: &str) -> Result<PathBuf> {
         // A trailing slash can make symlink_metadata follow a directory link.
-        let components: PathBuf = Path::new(raw).components().collect();
+        let components = strip_trailing_separators(Path::new(raw));
         let path = fs::canonicalize(self.checked_path(&components, true)?)?;
         self.resolve_path(&path)
     }
@@ -462,17 +464,6 @@ impl PathScope {
 
     // Inspect the original components before canonicalization can hide links.
     fn checked_path(&self, raw: &Path, directory: bool) -> Result<PathBuf> {
-        self.resolve_path(raw)?;
-        // Joining a verbatim Windows root can erase a link followed by "..".
-        if self.root.is_some() && raw.components().any(|c| c == Component::ParentDir) {
-            return Err(OpsError::Forbidden(
-                "parent traversal in scoped path".into(),
-            ));
-        }
-        let raw_path = self
-            .root
-            .as_ref()
-            .map_or_else(|| raw.to_owned(), |r| r.join(raw));
         let forbidden = || {
             OpsError::Forbidden(
                 if directory {
@@ -483,6 +474,19 @@ impl PathScope {
                 .into(),
             )
         };
+        // The root check comes first, so `../out.xlsx` reports the root. Raw ".." stays
+        // refused because joining a verbatim Windows root can erase a link followed by "..".
+        self.inner.resolve(raw, true).map_err(|e| match e {
+            ScopeError::OutsideRoot => outside_root(),
+            ScopeError::ParentTraversal => {
+                OpsError::Forbidden("parent traversal in scoped path".into())
+            }
+            _ => forbidden(),
+        })?;
+        let raw_path = self
+            .inner
+            .root()
+            .map_or_else(|| raw.to_owned(), |r| r.join(raw));
         if raw.as_os_str().is_empty() {
             return Err(forbidden());
         }
@@ -498,14 +502,7 @@ impl PathScope {
                 }
                 Err(_) => return Err(forbidden()),
             };
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & 0x0400 != 0 {
-                    return Err(forbidden());
-                }
-            }
-            if meta.is_symlink()
+            if is_link_metadata(&meta)
                 || (if !directory && part == raw_path {
                     !meta.is_file()
                 } else {
@@ -515,7 +512,8 @@ impl PathScope {
                 return Err(forbidden());
             }
         }
-        if !directory && raw_path.file_name().is_none() {
+        // `out.xlsx/` names no file to write.
+        if !directory && (raw_path.file_name().is_none() || ends_with_separator(raw)) {
             return Err(forbidden());
         }
         Ok(raw_path)
@@ -738,6 +736,29 @@ mod tests {
         for path in ["link", "link/"] {
             assert!(scope.resolve_dir(path).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_write_errors_keep_their_order() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let scope = PathScope::new(Some(root.path()))?;
+        fs::create_dir(root.path().join("sub"))?;
+        let refused = |raw: &str| match scope.resolve_write(raw) {
+            Err(OpsError::Forbidden(m)) => m,
+            other => panic!("{raw}: {:?}", other.map(|t| t.raw_path)),
+        };
+        let file_rule = "output requires a regular file and unlinked parent directories";
+        assert_eq!(refused("../out.xlsx"), "path is outside --root");
+        assert_eq!(
+            refused("sub/../out.xlsx"),
+            "parent traversal in scoped path"
+        );
+        assert_eq!(refused("missing/out.xlsx"), file_rule);
+        assert_eq!(refused("sub/out.xlsx/"), file_rule);
+        assert!(scope.resolve_write("sub/out.xlsx").is_ok());
+        let unscoped = PathScope::default();
+        assert_eq!(unscoped.resolve("../x.xlsx")?, Path::new("../x.xlsx"));
         Ok(())
     }
 

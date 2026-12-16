@@ -5,8 +5,9 @@ use super::geom::{
 };
 use crate::ops::{self, ExternalChangeStatus};
 use bitefoundry_runtime::sanitize_terminal_inline;
+use bitefoundry_theme::ThemePickerState;
 use bitefoundry_tui_chrome::{
-    centered_modal_rect, clear_box_area, fill_surface, fit_cols_with,
+    centered_modal_rect, clear_box_area, draw_elevated_card, fill_surface, fit_cols_with,
     render_confirm_modal_with_layout, render_context_menu, render_help_modal, render_list_modal,
     render_palette_modal, render_path_input_modal, selection_offset, truncate_width,
     wrap_plain_text, Editor, FrameStyles, ToastLevel,
@@ -106,6 +107,9 @@ pub fn modal_rect(area: Rect, modal: &ModalView) -> Rect {
     match modal {
         ModalView::ContextMenu(menu) => menu.popup_rect(area),
         ModalView::Help(_) => centered_modal_rect(area, 128, 28),
+        ModalView::ThemePicker(t) => {
+            centered_modal_rect(area, 60, t.state.filtered.len().clamp(1, 14) as u16 + 4)
+        }
 
         ModalView::List(s) => centered_modal_rect(area, 82, s.items.len().clamp(1, 16) as u16 + 6),
         ModalView::PathInput(s) => {
@@ -847,6 +851,10 @@ pub fn render_modal(
         ModalView::Help(config) => {
             render_help_modal(buf, area, view.actions, config, styles);
         }
+        ModalView::ThemePicker(t) => {
+            let fs = FrameStyles::from_semantic(styles);
+            editor.cursor = theme_card(buf, area, &t.state, &fs, hits);
+        }
         ModalView::ContextMenu(menu) => {
             render_context_menu(buf, area, menu, styles);
             // Chrome omits separators but includes disabled items.
@@ -1120,6 +1128,71 @@ pub fn render_modal(
         }
     }
     editor.cursor
+}
+
+/// The theme picker card: filter row, themes with ✓ on the active one, and a footer.
+fn theme_card(
+    buf: &mut Buffer,
+    area: Rect,
+    p: &ThemePickerState,
+    fs: &FrameStyles,
+    hits: &mut HitMap<StudioHit>,
+) -> Option<(u16, u16)> {
+    let labels = super::THEME_LABELS;
+    let mut rows = draw_elevated_card(buf, area, labels.title, None, fs).rows();
+    let filter = rows.next()?;
+    let footer = rows.next_back()?;
+    // Keep the end of a long query, where the caret is, inside the row.
+    let room = usize::from(filter.width).saturating_sub(3);
+    let mut tail = p.query.as_str();
+    while tail.width() > room {
+        tail = &tail[tail.chars().next().map_or(0, char::len_utf8)..];
+    }
+    let query = format!("/ {tail}");
+    let typed = p.filter_active || !p.query.is_empty();
+    let shown = if typed {
+        &query
+    } else {
+        labels.filter_placeholder
+    };
+    put(buf, filter, shown, fs.body);
+    put(buf, footer, labels.footer, fs.muted);
+    let rows: Vec<Rect> = rows.collect();
+    let top = selection_offset(p.selected, p.filtered.len(), rows.len(), p.scroll);
+    for (row, (i, &entry)) in rows
+        .into_iter()
+        .zip(p.filtered.iter().enumerate().skip(top))
+    {
+        let e = &p.entries[entry];
+        let style = if i == p.selected {
+            fs.selected
+        } else {
+            fs.body
+        };
+        let tick = if e.id == p.active_id { " ✓" } else { "" };
+        let tag = if e.is_light {
+            labels.light_tag
+        } else {
+            labels.dark_tag
+        };
+        let tag_w = (tag.width() as u16).min(row.width);
+        buf.set_style(row, style);
+        put(buf, row, &format!("{}{tick}", e.label), style);
+        put(
+            buf,
+            Rect {
+                x: row.right() - tag_w,
+                width: tag_w,
+                ..row
+            },
+            tag,
+            style,
+        );
+        hits.push(row, ModalItem(i));
+    }
+    let x = filter.x + query.width() as u16;
+    p.filter_active
+        .then_some((x.min(filter.right() - 1), filter.y))
 }
 
 // The kit draws a caret after the visible tail (or a placeholder for an empty query).

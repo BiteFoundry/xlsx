@@ -148,6 +148,7 @@ actions! {
     ViewToggleMouseCapture, "View", 'W', 'C', "F1 W C", "Mouse capture";
     ViewCommandPalette, "View", 'W', 'P', "Ctrl+Shift+P", "Command palette";
     ViewHelp, "View", 'W', '?', "F1 W ?", "Help";
+    ThemePicker, "View", 'W', 'Y', "F1 W Y", "Theme";
     SheetAdd, "Sheets", 'W', 'G', "F1 W G", "Add sheet";
     SheetRename, "Sheets", 'W', 'E', "F1 W E", "Rename sheet";
     SheetDuplicate, "Sheets", 'W', 'D', "F1 W D", "Duplicate sheet";
