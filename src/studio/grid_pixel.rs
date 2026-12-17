@@ -2,7 +2,10 @@ use super::geom::{
     merged, AxisBand, AxisMetrics, EditMode, FocusArea, GridGeom, StudioFrameView, StudioHit,
 };
 use super::LabelCache;
-use crate::ops::{session::paints, StyleCache};
+use crate::ops::{
+    session::{fill_color, paints},
+    StyleCache,
+};
 use bitefoundry_pixel_ui::{
     DrawCtx, OverlayScrollbars, PxRect, Rgba, ScrollbarAxisState, TextShapeCache,
 };
@@ -84,7 +87,8 @@ pub fn render_grid_cached(
     hits.push(safe_area, StudioHit::Grid);
 
     let active = state.selection.active;
-    let canvas = draw_grid(ctx, labels, geom, (width, height), density as f32, active);
+    let size = (width, height, state.show_grid_lines);
+    let canvas = draw_grid(ctx, labels, geom, size, density as f32, active);
     let font = (14. * scale) as f32;
     let editing = view.point.is_none_or(|p| p.active_ref.is_none())
         && view.focus == FocusArea::Grid
@@ -136,10 +140,19 @@ pub fn render_grid_cached(
 pub(super) fn project(v: &StudioFrameView<'_>, g: &mut GridGeom, w: u16, h: u16, scale: f64) {
     let state = v.view;
     let axis = |row, base, text: bool, scale: f64| {
-        let (sizes, hidden, unit) = if row {
-            (&state.row_heights, &state.hidden_rows, 20.)
+        use bitefoundry_xlsx::styles::px_from_mdw_width;
+        let (sizes, hidden, unit, default) = if row {
+            let pt = v.mdw.and(state.default_row_height);
+            (
+                &state.row_heights,
+                &state.hidden_rows,
+                20.,
+                pt.map(|pt| pt * 96. / 72.),
+            )
         } else {
-            (&state.col_widths, &state.hidden_cols, 7.)
+            let chars = state.default_col_width.zip(v.mdw);
+            let px = chars.map(|(w, mdw)| f64::from(px_from_mdw_width(w, mdw)));
+            (&state.col_widths, &state.hidden_cols, 7., px)
         };
 
         let convert = |px: f64| if text { px / unit } else { px * scale };
@@ -147,9 +160,7 @@ pub(super) fn project(v: &StudioFrameView<'_>, g: &mut GridGeom, w: u16, h: u16,
             let size = match v.mdw {
                 None => s * scale,
                 Some(_) if row => convert(s * 96. / 72.),
-                Some(mdw) => convert(f64::from(bitefoundry_xlsx::styles::px_from_mdw_width(
-                    s, mdw,
-                ))),
+                Some(mdw) => convert(f64::from(px_from_mdw_width(s, mdw))),
             };
             (i, size)
         });
@@ -158,14 +169,16 @@ pub(super) fn project(v: &StudioFrameView<'_>, g: &mut GridGeom, w: u16, h: u16,
             .filter(|x| x.0 == row)
             .map(|(_, i, px)| (i, convert(px)));
         AxisMetrics::new(
-            if text {
-                if row {
-                    1.
-                } else {
-                    10.
+            match default.filter(|px| px.is_finite() && *px > 0.) {
+                Some(px) => convert(px),
+                None if text => {
+                    if row {
+                        1.
+                    } else {
+                        10.
+                    }
                 }
-            } else {
-                base * scale
+                None => base * scale,
             },
             overrides
                 .chain(preview)
@@ -513,8 +526,8 @@ pub(super) fn objects(
     if let Some(p) = page {
         let mut ends = std::collections::BTreeSet::new();
         use crate::export::page_plan::{PagePlan, PrintScope};
-        // Pages run down, then across. Locate visible edges without rendering the
-        // cartesian product of row and column pages on a sparse sheet.
+        // Locate visible edges along each axis without rendering the cartesian
+        // product of row and column pages on a sparse sheet.
         let mut scopes = p
             .print_area
             .iter()
@@ -534,35 +547,29 @@ pub(super) fn objects(
                     .and_then(|pg| if row { pg.rows } else { pg.cols }.last().map(|b| b.index))
                     .unwrap_or_default()
             };
-            let count = plan.page_count();
-            let first = edge(0, false);
-            let (mut down, mut hi) = (1, count);
-            while down < hi {
-                let mid = (down + hi) / 2;
-                if edge(mid, false) == first {
-                    down = mid + 1
-                } else {
-                    hi = mid
-                }
-            }
-            for (row, bands, stride, n) in [
-                (true, &g.rows, 1, down),
-                (false, &g.cols, down, count / down),
-            ] {
+            let (down, across) = plan.area_pages();
+            for (row, bands, n) in [(true, &g.rows, down), (false, &g.cols, across)] {
+                let at = |k| {
+                    if row {
+                        plan.page_at(k, 0)
+                    } else {
+                        plan.page_at(0, k)
+                    }
+                };
                 let (Some(start), Some(end)) = (bands.first(), bands.last()) else {
                     continue;
                 };
                 let (mut lo, mut hi) = (0, n);
                 while lo < hi {
                     let mid = (lo + hi) / 2;
-                    if edge(mid * stride, row) < start.0 {
+                    if edge(at(mid), row) < start.0 {
                         lo = mid + 1
                     } else {
                         hi = mid
                     }
                 }
                 for i in lo..n {
-                    let index = edge(i * stride, row);
+                    let index = edge(at(i), row);
                     if index > end.0 {
                         break;
                     }
@@ -836,7 +843,7 @@ fn draw_grid(
     ctx: &mut DrawCtx<'_>,
     (cache, font_gen): LabelCache<'_>,
     geom: &GridGeom,
-    size: (u32, u32),
+    size: (u32, u32, bool),
     density: f32,
     active: CellCoord,
 ) -> Rgba {
@@ -848,6 +855,8 @@ fn draw_grid(
     };
     let (w, h) = (size.0 as f32, size.1 as f32);
     let (left, top) = (geom.header_width as f32, geom.header_height as f32);
+    // Without sheet gridlines the separators stay in the headers only.
+    let (line_w, line_h) = if size.2 { (w, h) } else { (left, top) };
     ctx.surf.fill_rect([0., 0., w, h], canvas);
     ctx.surf.fill_rect([0., 0., w, top], header);
     ctx.surf.fill_rect([0., 0., left, h], header);
@@ -873,7 +882,7 @@ fn draw_grid(
     };
     for &(col, x0, x1) in &geom.cols {
         let (x, width) = (x0 as f32, (x1 - x0) as f32);
-        ctx.surf.fill_rect([x, 0., 1., h], p.border);
+        ctx.surf.fill_rect([x, 0., 1., line_h], p.border);
         let rect = [x, 0., width, top];
         if col == active.col {
             ctx.surf.fill_rect(rect, p.accent_soft);
@@ -883,7 +892,7 @@ fn draw_grid(
     }
     for &(row, y0, y1) in &geom.rows {
         let (y, height) = (y0 as f32, (y1 - y0) as f32);
-        ctx.surf.fill_rect([0., y, w, 1.], p.border);
+        ctx.surf.fill_rect([0., y, line_w, 1.], p.border);
         let rect = [0., y, left, height];
         if row == active.row {
             ctx.surf.fill_rect(rect, p.accent_soft);
@@ -1106,8 +1115,9 @@ fn draw_cells(
             if top >= y + h {
                 break;
             }
-            // Only alignment and underlines need the drawn width.
-            let size = match (align != 0. || f.underline, size.filter(|_| !wrap)) {
+            // Only alignment, underlines and strikes need the drawn width.
+            let lined = f.underline || f.strike;
+            let size = match (align != 0. || lined, size.filter(|_| !wrap)) {
                 (false, _) => 0.,
                 (true, Some(size)) => size.min(width),
                 (true, None) => measure(ctx, texts, t).min(width),
@@ -1118,6 +1128,9 @@ fn draw_cells(
             ctx.draw_text_cached(texts, font_gen, t, rect, font, ink, attrs.clone());
             if f.underline {
                 ctx.surf.fill_rect([left, top + height - 2., size, 1.], ink);
+            }
+            if f.strike {
+                ctx.surf.fill_rect([left, top + height / 2., size, 1.], ink);
             }
             top += line;
         }
@@ -1149,11 +1162,7 @@ impl super::rules_ui::DataBarRender {
 }
 /// The fill color a style paints.
 pub(super) fn fill_rgba(s: &ResolvedStyle) -> Option<Rgba> {
-    s.fill
-        .fg_color
-        .as_ref()
-        .or(s.fill.bg_color.as_ref())
-        .and_then(rgb)
+    fill_color(s).and_then(rgb)
 }
 
 /// What a blank cell shows: its inherited style when that paints, with its conditional format.

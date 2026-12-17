@@ -6,10 +6,15 @@ use crate::studio::{geom::AxisMetrics, rules_ui::merge_cf_style};
 use anyhow::{ensure, Context, Result};
 use bitefoundry_xlsx::{rules::EvaluatedCf, *};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, MAIN_SEPARATOR};
 use tiny_skia::Rect;
 
 pub const INCH: f64 = 72.;
 pub const MM: f64 = INCH / 25.4;
+/// Policy cap on the pages one plan may lay out, checked after fitting.
+pub const MAX_PRINT_PAGES: usize = 10_000;
+/// The smallest print scale, which gives each page the most room.
+const MIN_SCALE: f64 = 0.1;
 pub type ChartBuilder<'a> = dyn Fn(&ChartInfo, f32, f32) -> ChartScene + 'a;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -39,8 +44,9 @@ pub struct PageScene {
     pub margins_pt: PageMargins,
     pub scale: f32,
     pub sheet: String,
-    pub header: String,
-    pub footer: String,
+    /// Left, center and right sections with their fields expanded.
+    pub header: [String; 3],
+    pub footer: [String; 3],
     pub rows: Vec<Band>,
     pub cols: Vec<Band>,
     pub print_headings: bool,
@@ -67,58 +73,61 @@ struct Axis {
     pages: Vec<std::ops::Range<usize>>,
 }
 
+/// Row heights or column widths in points, from the `sheetFormatPr` defaults.
+fn axis_metrics(view: &SheetViewMeta, row: bool, mdw: f64) -> AxisMetrics {
+    let pt = |chars| styles::px_from_mdw_width(chars, mdw) as f64 * 0.75;
+    let (sizes, hidden, default, fallback) = if row {
+        (
+            &view.row_heights,
+            &view.hidden_rows,
+            view.default_row_height,
+            15.,
+        )
+    } else {
+        let default = view.default_col_width.map(pt);
+        (&view.col_widths, &view.hidden_cols, default, 54.)
+    };
+    let base = default.filter(|n| n.is_finite() && *n > 0.);
+    AxisMetrics::new(
+        base.unwrap_or(fallback),
+        sizes
+            .iter()
+            .map(|(&i, &n)| (i, if row { n } else { pt(n) }))
+            .chain(hidden.iter().map(|&i| (i, 0.))),
+    )
+}
+
 impl Axis {
     fn new(
-        view: &SheetViewMeta,
+        metrics: AxisMetrics,
         p: &PageSetupInfo,
         r: CellRange,
         row: bool,
         space: f64,
-        mdw: f64,
     ) -> Result<Self> {
-        let (start, end, across, last, repeat, breaks, sizes, hidden, base, heading) = if row {
+        let (start, end, across, last, repeat, breaks, heading) = if row {
+            let (s, e) = (r.start, r.end);
             (
-                r.start.row,
-                r.end.row,
-                r.start.col,
-                r.end.col,
+                s.row,
+                e.row,
+                s.col,
+                e.col,
                 p.repeat_rows,
                 &p.row_breaks,
-                &view.row_heights,
-                &view.hidden_rows,
-                15.,
                 15.,
             )
         } else {
+            let (s, e) = (r.start, r.end);
             (
-                r.start.col,
-                r.end.col,
-                r.start.row,
-                r.end.row,
+                s.col,
+                e.col,
+                s.row,
+                e.row,
                 p.repeat_cols,
                 &p.col_breaks,
-                &view.col_widths,
-                &view.hidden_cols,
-                54.,
                 36.,
             )
         };
-        let metrics = AxisMetrics::new(
-            base,
-            sizes
-                .iter()
-                .map(|(&i, &n)| {
-                    (
-                        i,
-                        if row {
-                            n
-                        } else {
-                            styles::px_from_mdw_width(n, mdw) as f64 * 0.75
-                        },
-                    )
-                })
-                .chain(hidden.iter().map(|&i| (i, 0.))),
-        );
         let (a, b) = repeat.unwrap_or((0, 0));
         ensure!(
             repeat.is_none()
@@ -234,6 +243,8 @@ struct Group {
     sheet: usize,
     x: Axis,
     y: Axis,
+    /// `PageOrder::OverThenDown`: pages run across, then down.
+    across: bool,
     scale: f64,
     width: f64,
     height: f64,
@@ -242,6 +253,15 @@ struct Group {
 impl Group {
     fn count(&self) -> usize {
         self.x.pages.len() * self.y.pages.len()
+    }
+    /// Row and column page of the `i`th page of this area.
+    fn at(&self, i: usize) -> (usize, usize) {
+        let (rows, cols) = (self.y.pages.len(), self.x.pages.len());
+        if self.across {
+            (i / cols, i % cols)
+        } else {
+            (i % rows, i / rows)
+        }
     }
     fn paginate(&mut self, p: &PageSetupInfo, percent: u32) -> Result<bool> {
         self.scale = percent as f64 / 100.;
@@ -257,18 +277,8 @@ impl Group {
         mdw: f64,
     ) -> Result<Self> {
         ensure!(r.is_valid(), "invalid print area");
-        let (mut width, mut height) = match p.paper_size.unwrap_or(9) {
-            1 | 2 => (8.5 * INCH, 11. * INCH),
-            3 => (11. * INCH, 17. * INCH),
-            4 => (17. * INCH, 11. * INCH),
-            5 => (8.5 * INCH, 14. * INCH),
-            8 => (297. * MM, 420. * MM),
-            9 | 10 => (210. * MM, 297. * MM),
-            11 => (148. * MM, 210. * MM),
-            12 => (257. * MM, 364. * MM),
-            13 => (182. * MM, 257. * MM),
-            n => anyhow::bail!("unsupported paper size {n}; choose A4 or Letter"),
-        };
+        let a4 = (210. * MM, 297. * MM);
+        let (mut width, mut height) = paper(p.paper_size.unwrap_or(9)).unwrap_or(a4);
         if p.orientation == PageOrientation::Landscape {
             std::mem::swap(&mut width, &mut height)
         }
@@ -291,12 +301,24 @@ impl Group {
             *n *= INCH;
             ensure!(n.is_finite() && *n >= 0., "invalid print margin");
         }
-        let x = Axis::new(v, p, r, false, width - m.left - m.right, mdw)?;
-        let y = Axis::new(v, p, r, true, height - m.top - m.bottom, mdw)?;
+        let (w, h) = (width - m.left - m.right, height - m.top - m.bottom);
+        let (xm, ym) = (axis_metrics(v, false, mdw), axis_metrics(v, true, mdw));
+        // Pages needed even at the smallest scale, before listing every row and column.
+        let least = |m: &AxisMetrics, a: u32, b: u32, space: f64| {
+            ((m.offset_of(b.saturating_add(1)) - m.offset_of(a)) * MIN_SCALE / space)
+                .ceil()
+                .max(1.)
+        };
+        let pages = least(&xm, r.start.col, r.end.col, w) * least(&ym, r.start.row, r.end.row, h);
+        ensure!(
+            pages <= MAX_PRINT_PAGES as f64,
+            "print area needs more than {MAX_PRINT_PAGES} pages; print a smaller area"
+        );
         Ok(Self {
             sheet,
-            x,
-            y,
+            x: Axis::new(xm, p, r, false, w)?,
+            y: Axis::new(ym, p, r, true, h)?,
+            across: matches!(p.page_order, PageOrder::OverThenDown),
             scale: 1.,
             width,
             height,
@@ -305,7 +327,76 @@ impl Group {
     }
 }
 
+/// ECMA-376 Part 1 §18.3.1.63 `paperSize` codes as portrait points.
+fn paper(code: u32) -> Option<(f64, f64)> {
+    let (w, h, unit) = match code {
+        1 | 2 | 18 => (8.5, 11., INCH),
+        3 | 17 => (11., 17., INCH),
+        4 => (17., 11., INCH),
+        5 => (8.5, 14., INCH),
+        6 => (5.5, 8.5, INCH),
+        7 => (7.25, 10.5, INCH),
+        8 | 67 => (297., 420., MM),
+        9 | 10 | 55 => (210., 297., MM),
+        11 | 61 => (148., 210., MM),
+        // Excel prints 12 and 13 on JIS B4 and B5.
+        12 => (257., 364., MM),
+        13 | 62 => (182., 257., MM),
+        14 | 41 => (8.5, 13., INCH),
+        15 => (215., 275., MM),
+        16 => (10., 14., INCH),
+        19 => (3.875, 8.875, INCH),
+        20 => (4.125, 9.5, INCH),
+        21 => (4.5, 10.375, INCH),
+        22 => (4.75, 11., INCH),
+        23 => (5., 11.5, INCH),
+        24 => (17., 22., INCH),
+        25 => (22., 34., INCH),
+        26 => (34., 44., INCH),
+        27 => (110., 220., MM),
+        28 => (162., 229., MM),
+        29 => (324., 458., MM),
+        30 => (229., 324., MM),
+        31 => (114., 162., MM),
+        32 => (114., 229., MM),
+        33 | 42 => (250., 353., MM),
+        34 => (176., 250., MM),
+        35 => (176., 125., MM),
+        36 => (110., 230., MM),
+        37 => (3.875, 7.5, INCH),
+        38 => (3.625, 6.5, INCH),
+        39 => (14.875, 11., INCH),
+        40 => (8.5, 12., INCH),
+        43 => (200., 148., MM),
+        44 => (9., 11., INCH),
+        45 => (10., 11., INCH),
+        46 => (15., 11., INCH),
+        47 => (220., 220., MM),
+        50 | 56 => (9.275, 12., INCH),
+        51 => (9.275, 15., INCH),
+        52 => (11.69, 18., INCH),
+        53 => (236., 322., MM),
+        54 => (8.275, 11., INCH),
+        57 => (227., 356., MM),
+        58 => (305., 487., MM),
+        59 => (8.5, 12.69, INCH),
+        60 => (210., 330., MM),
+        63 | 68 => (322., 445., MM),
+        64 => (174., 235., MM),
+        65 => (201., 276., MM),
+        66 => (420., 594., MM),
+        _ => return None,
+    };
+    Some((w * unit, h * unit))
+}
+
+/// A value or formula, as opposed to a style alone.
+fn content(c: &CellData) -> bool {
+    c.value != CellValue::Empty || c.formula.is_some() || c.formula_hidden
+}
+
 fn used(
+    book: &WorkbookSession,
     grid: &SheetGridData,
     v: &SheetViewMeta,
     charts: &[ChartInfo],
@@ -318,12 +409,9 @@ fn used(
             end: CellRange::new(a.end, r.end).end,
         }));
     };
+    let mut styles = StyleCache::default();
     for c in grid.cells.values() {
-        if c.value != CellValue::Empty
-            || c.formula.is_some()
-            || c.formula_hidden
-            || c.style_index.is_some()
-        {
+        if content(c) || paints(&styles.at(book.workbook(), c.style_index)) {
             add(CellRange::single(c.coord))
         }
     }
@@ -373,6 +461,8 @@ pub struct PagePlan<'a> {
     groups: Vec<Group>,
     builder: Option<&'a ChartBuilder<'a>>,
     pub fit_conflict: Option<String>,
+    /// Expand `&Z` to the workbook folder; off for API callers.
+    pub local_paths: bool,
 }
 impl<'a> PagePlan<'a> {
     /// An optional transient setup replaces the current sheet's settings.
@@ -388,6 +478,7 @@ impl<'a> PagePlan<'a> {
             groups: vec![],
             builder,
             fit_conflict: None,
+            local_paths: false,
         };
         let active = book.position.active_sheet_id;
         let mdw = super::pdf_png::measure_digit(book.normal_font_spec());
@@ -412,11 +503,26 @@ impl<'a> PagePlan<'a> {
             if !book.sparklines(id)?.is_empty() {
                 notices.push("Sparklines omitted".into())
             }
+            let d = book.workbook().drawing_object_counts(id)?;
+            for (n, kind) in [
+                (book.comments(id)?.len(), "comments"),
+                (d.pictures, "pictures"),
+                (d.shapes, "shapes"),
+                (d.connectors, "connectors"),
+                (d.groups, "groups"),
+            ] {
+                if n > 0 {
+                    notices.push(format!("{n} {kind} omitted"))
+                }
+            }
+            if let Some(n) = p.paper_size.filter(|&n| paper(n).is_none()) {
+                notices.push(format!("Paper size {n} unknown; printed on A4"))
+            }
             let cf = book.evaluate_conditional_formats(id)?;
             let areas = match scope {
                 PrintScope::Selection(r) => vec![r],
                 _ if !p.print_area.is_empty() => p.print_area.clone(),
-                _ => used(grid, &view, &charts, &cf).into_iter().collect(),
+                _ => used(book, grid, &view, &charts, &cf).into_iter().collect(),
             };
             for r in areas {
                 let mut g = Group::new(plan.sheets.len(), &view, &p, r, mdw)?;
@@ -451,6 +557,11 @@ impl<'a> PagePlan<'a> {
                     g.paginate(&p, n)?;
                 }
                 plan.groups.push(g);
+                ensure!(
+                    plan.page_count() <= MAX_PRINT_PAGES,
+                    "printing needs {} pages; the limit is {MAX_PRINT_PAGES}",
+                    plan.page_count()
+                );
             }
             plan.sheets.push(Sheet {
                 view,
@@ -469,7 +580,27 @@ impl<'a> PagePlan<'a> {
     pub fn page_count(&self) -> usize {
         self.groups.iter().map(Group::count).sum()
     }
-    /// Zero-based page number in print-area order, down then across.
+    /// Sheet notices of every printed sheet, each once.
+    pub fn unprintable_objects(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let notices = self.sheets.iter().flat_map(|s| &s.notices);
+        notices.filter(|n| seen.insert(*n)).cloned().collect()
+    }
+    /// Row and column page counts of the first print area.
+    pub fn area_pages(&self) -> (usize, usize) {
+        let g = &self.groups[0];
+        (g.y.pages.len(), g.x.pages.len())
+    }
+    /// Index of the first print area's page at a row and column page.
+    pub fn page_at(&self, row: usize, col: usize) -> usize {
+        let g = &self.groups[0];
+        if g.across {
+            row * g.x.pages.len() + col
+        } else {
+            col * g.y.pages.len() + row
+        }
+    }
+    /// Zero-based page number in print-area order, then in the sheet's page order.
     pub fn page(&self, index: usize) -> Result<PageScene> {
         let mut i = index;
         let g = self
@@ -487,10 +618,9 @@ impl<'a> PagePlan<'a> {
         let sheet = &self.sheets[g.sheet];
         let p = &sheet.setup;
         let m = g.margins;
-        let rows =
-            g.y.bands(i % g.y.pages.len(), m.top, g.scale, p.vertical_centered);
-        let cols =
-            g.x.bands(i / g.y.pages.len(), m.left, g.scale, p.horizontal_centered);
+        let (row, col) = g.at(i);
+        let rows = g.y.bands(row, m.top, g.scale, p.vertical_centered);
+        let cols = g.x.bands(col, m.left, g.scale, p.horizontal_centered);
         let h = &p.header_footer;
         let (header, footer) = if h.different_first && index == 0 {
             (&h.first_header, &h.first_footer)
@@ -499,13 +629,18 @@ impl<'a> PagePlan<'a> {
         } else {
             (&h.odd_header, &h.odd_footer)
         };
-        let expand = |s: &Option<String>| {
-            s.clone()
-                .unwrap_or_default()
-                .replace("&P", &(index + 1).to_string())
-                .replace("&N", &self.page_count().to_string())
-                .replace("&A", &sheet.view.name)
+        let field = |code| match code {
+            'P' => Some((index + 1).to_string()),
+            'N' => Some(self.page_count().to_string()),
+            'A' => Some(sheet.view.name.clone()),
+            'F' => Some(self.book.display_title().to_owned()),
+            'Z' if self.local_paths => {
+                let dir = self.book.path().and_then(Path::parent);
+                dir.map(|d| format!("{}{MAIN_SEPARATOR}", d.display()))
+            }
+            _ => None,
         };
+        let expand = |s: &Option<String>| sections(s.as_deref().unwrap_or_default(), field);
         let mut page = PageScene {
             width_pt: g.width as f32,
             height_pt: g.height as f32,
@@ -522,15 +657,46 @@ impl<'a> PagePlan<'a> {
             charts: vec![],
             unprintable_objects: sheet.notices.clone(),
         };
-        page.populate(
-            self.book,
-            sheet,
-            g,
-            self.builder,
-            [i < g.y.pages.len(), i.is_multiple_of(g.y.pages.len())],
-        )?;
+        page.populate(self.book, sheet, g, self.builder, [col == 0, row == 0])?;
         Ok(page)
     }
+}
+
+/// Split a header or footer at `&L`, `&C` and `&R` and expand its fields in one
+/// pass, so expanded text is never read as a code. Font, size, color and
+/// emphasis codes are dropped.
+fn sections(s: &str, field: impl Fn(char) -> Option<String>) -> [String; 3] {
+    let mut out = <[String; 3]>::default();
+    let mut at = 1;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '&' {
+            out[at].push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('L') => at = 0,
+            Some('C') => at = 1,
+            Some('R') => at = 2,
+            Some('&') => out[at].push('&'),
+            Some('"') => {
+                chars.by_ref().find(|&c| c == '"');
+            }
+            Some('K') => {
+                chars.by_ref().take(6).for_each(drop);
+            }
+            Some(d) if d.is_ascii_digit() => {
+                let rest = chars.as_str();
+                let n = rest
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                chars = rest[n..].chars();
+            }
+            Some(code) => out[at].extend(field(code)),
+            None => {}
+        }
+    }
+    out
 }
 
 fn span(axis: &Axis, bands: &[Band], a: u32, b: u32, s: f32) -> (f32, f32, f32, f32) {
@@ -605,17 +771,24 @@ impl PageScene {
                     None => styles.blank(book, id, anchor),
                 };
                 let cf = sheet.cf.get(&anchor);
-                if cell.is_none() && cf.is_none() && !self.print_gridlines && !paints(&base) {
+                let blank = !cell.is_some_and(content);
+                if blank && cf.is_none() && !self.print_gridlines && !paints(&base) {
                     continue;
                 }
                 let style = match cf {
                     Some(cf) => merge_cf_style(&base, cf).0,
                     None => ResolvedStyle::clone(&base),
                 };
-                // Continuations carry the fill and outer border only.
-                let repeated_merge = merge.is_some()
-                    && ((!first_row && g.y.titles.binary_search(&anchor.row).is_ok())
-                        || (!first_col && g.x.titles.binary_search(&anchor.col).is_ok()));
+                // A merge inside the titles repeats with its value. One running from
+                // the titles into the body carries only its fill and outer border.
+                let spills = |axis: &Axis, a: u32, b: u32| {
+                    axis.titles.binary_search(&a).is_ok()
+                        && axis.titles.last().is_some_and(|&t| b > t)
+                };
+                let repeated_merge = merge.is_some_and(|m| {
+                    (!first_row && spills(&g.y, m.start.row, m.end.row))
+                        || (!first_col && spills(&g.x, m.start.col, m.end.col))
+                });
                 let value = cell
                     .filter(|_| anchor == coord && !repeated_merge)
                     .map_or(&CellValue::Empty, |c| &c.value);
@@ -687,5 +860,43 @@ impl PageScene {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sections_expand_fields_once() {
+        let field = |c| match c {
+            'P' => Some("&R1".to_string()),
+            'F' => Some("a.xlsx".into()),
+            _ => None,
+        };
+        assert_eq!(
+            sections("&L&\"Arial,Bold\"&12&KFF0000&F &P&C&&mid&B&R&Z&D", field),
+            ["a.xlsx &R1".to_string(), "&mid".into(), String::new()]
+        );
+    }
+
+    #[test]
+    fn paper_codes_and_sheet_defaults() {
+        assert_eq!(paper(9), paper(10));
+        assert!(paper(0).is_none() && paper(48).is_none() && paper(69).is_none());
+        let (w, h) = paper(66).unwrap();
+        assert!((w - 420. * MM).abs() < 1e-9 && (h - 594. * MM).abs() < 1e-9);
+        let view = SheetViewMeta {
+            default_row_height: Some(30.),
+            default_col_width: Some(20.),
+            ..Default::default()
+        };
+        assert_eq!(axis_metrics(&view, true, 7.).size_of(4), 30.);
+        let col = styles::px_from_mdw_width(20., 7.) as f64 * 0.75;
+        assert_eq!(axis_metrics(&view, false, 7.).size_of(4), col);
+        assert_eq!(
+            axis_metrics(&SheetViewMeta::default(), true, 7.).size_of(4),
+            15.
+        );
     }
 }

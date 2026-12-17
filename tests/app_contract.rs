@@ -3593,3 +3593,82 @@ async fn s4_hidden_formula_and_direct_trace() {
         "{refs}"
     );
 }
+
+#[tokio::test]
+async fn s3a1_types_alerts_owner_and_page_setup() {
+    let (dir, book) = workbook();
+    let handler = XlsxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let call = |name: &'static str, mut args: Value| {
+        args["path"] = json!("budget.xlsx");
+        mcp_call(&handler, false, name, args)
+    };
+    let ok = |reply: Value| {
+        assert!(!tool_failed(&reply), "{reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    // A warning rule lets the value in and says why.
+    let rule = json!({"address":"D1","op":"upsert","kind":"whole","operator":"lessThan","formula1":"5","error_style":"warning","show_error_message":true,"error":"too big"});
+    ok(call("xlsx_validation", rule).await);
+    let set = ok(call("xlsx_set", json!({"address":"D1","value":7})).await);
+    assert_eq!(
+        set["validation_alerts"].as_array().map(Vec::len),
+        Some(1),
+        "{set}"
+    );
+    // Wrong types fail instead of clearing; null clears; 6-digit RGB gains alpha.
+    let color = |c: Option<Value>| {
+        let mut a = json!({"op":"color","sheet":"예산"});
+        if let Some(c) = c {
+            a["color"] = c;
+        }
+        call("xlsx_sheet", a)
+    };
+    assert!(tool_failed(&color(Some(json!(5))).await));
+    assert!(tool_failed(&color(None).await));
+    ok(color(Some(json!("00ff00"))).await);
+    ok(color(Some(Value::Null)).await);
+    let bad = json!({"address":"C1","patch":{"fill_color":5}});
+    assert!(tool_failed(&call("xlsx_format", bad).await));
+    ok(call(
+        "xlsx_format",
+        json!({"address":"C1","patch":{"fill_color":"00ff00"}}),
+    )
+    .await);
+    // Sizes outside the address are left out and flagged.
+    ok(call(
+        "xlsx_columns",
+        json!({"address":"F1","op":"size","width":30}),
+    )
+    .await);
+    let seen = ok(call("xlsx_inspect", json!({"address":"C1"})).await);
+    assert_eq!(seen["truncated"], true, "{seen}");
+    assert!(seen["col_widths"].get("6").is_none());
+    assert!(seen["style"].to_string().contains("FF00FF00"), "{seen}");
+    // The owner is checked against the range's actual owner.
+    let sort = json!({"address":"A1:B5","keys":[{"column":2,"order":"asc"}],"owner":"table"});
+    assert!(tool_failed(&call("xlsx_sort", sort).await));
+    // Page setup keeps what is omitted; null turns fitting and headers off.
+    let setup = json!({"sheet":"예산","area":"A1:B2,D1:E2","fit":{"width":1,"height":2},"header":"&LLeft","page_order":"over_then_down"});
+    let s = ok(call("xlsx_page_setup", setup).await)["setup"].clone();
+    assert_eq!(s["print_area"].as_array().map(Vec::len), Some(2), "{s}");
+    assert_eq!(
+        (&s["fit_to_page"], &s["page_order"]),
+        (&json!(true), &json!("OverThenDown"))
+    );
+    let off = json!({"sheet":"예산","fit":null,"header":null});
+    let s = ok(call("xlsx_page_setup", off).await)["setup"].clone();
+    assert_eq!(s["fit_to_page"], false, "{s}");
+    assert_eq!(s["print_area"].as_array().map(Vec::len), Some(2));
+    assert!(s["header_footer"]["odd_header"].is_null());
+    let wrong = json!({"sheet":"예산","header":5});
+    assert!(tool_failed(&call("xlsx_page_setup", wrong).await));
+    let s =
+        ok(call("xlsx_page_setup", json!({"sheet":"예산","clear":true})).await)["setup"].clone();
+    assert_eq!(s["print_area"], json!([]), "{s}");
+    // Semicolons and year-first dates import.
+    fs::write(dir.path().join("semi.csv"), "a;2024/1/5\nb;2024-1-6").unwrap();
+    let csv = json!({"source_path":"semi.csv","destination":"H1","delimiter":";","columns":["text","date"]});
+    ok(call("xlsx_import_csv", csv).await);
+    let cells = ops::get(&book, "I1:I2", ops::Mode::Values).unwrap().cells;
+    assert_eq!(cells[1].display, "2024-01-06");
+}

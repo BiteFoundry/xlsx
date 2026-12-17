@@ -204,13 +204,13 @@ pub(crate) const SPECS: &[Spec] = &[
         "sort",
         Write,
         "Sort by one-based columns.",
-        "address keys header? case_sensitive?",
+        "address keys header? case_sensitive? owner?",
     ),
     (
         "filter",
         Write,
         "Manage worksheet filters.",
-        "address op columns?",
+        "address op columns? owner?",
     ),
     (
         "replace",
@@ -228,7 +228,7 @@ pub(crate) const SPECS: &[Spec] = &[
         "validation",
         Write,
         "Manage validation rules.",
-        "address op id? kind? operator? formula1? formula2? allow_blank?",
+        "address op id? kind? operator? formula1? formula2? allow_blank? show_dropdown? show_input_message? prompt_title? prompt? show_error_message? error_style? error_title? error?",
     ),
     (
         "comment",
@@ -258,7 +258,7 @@ pub(crate) const SPECS: &[Spec] = &[
         "page-setup",
         Write,
         "Configure printed pages.",
-        "sheet area? titles? paper? margins? orientation? fit? breaks?",
+        "sheet area? titles? paper? margins? orientation? fit? breaks? scale? page_order? horizontal_centered? vertical_centered? grid_lines? headings? header? footer? clear?",
     ),
     (
         "protection",
@@ -277,7 +277,7 @@ pub(crate) const SPECS: &[Spec] = &[
         "export",
         Write,
         "Export workbook data or pages.",
-        "path format scope? output_path dpi? escape_formulas?",
+        "path format scope? output_path dpi? escape_formulas? values? include_hidden? first_row_header?",
     ),
     (
         "print",
@@ -363,18 +363,26 @@ fn property(name: &str, k: &str) -> Value {
         ("protection", "op") => "set clear",
         (_, "op") => "upsert delete",
         ("export", "format") => "pdf png csv tsv md",
+        ("export", "values") => "display raw formulas",
+        (_, "owner") => "worksheet table",
+        (_, "error_style") => "stop warning information",
+        (_, "page_order") => "down_then_over over_then_down",
         _ => "",
     };
     if !choices.is_empty() {
         return json!({"enum":choices.split_whitespace().collect::<Vec<_>>()});
     }
     let kind = match k {
-        "offset" | "cursor" | "page" | "priority" | "index" | "paper" => "integer",
+        "color" | "header" | "footer" if name != "sort" => {
+            return json!({"type":["string","null"]})
+        }
+        "offset" | "cursor" | "page" | "priority" | "index" | "paper" | "scale" => "integer",
         "dpi" | "pt" | "width" | "step" => "number",
         "strip_signatures" | "force_unprotect" | "case_sensitive" | "whole_cell" | "confirm"
-        | "move" | "transpose" | "header" | "all" | "allow_blank" | "escape_formulas" | "defer" => {
-            "boolean"
-        }
+        | "move" | "transpose" | "header" | "all" | "allow_blank" | "escape_formulas" | "defer"
+        | "show_dropdown" | "show_input_message" | "show_error_message" | "horizontal_centered"
+        | "vertical_centered" | "grid_lines" | "headings" | "clear" | "include_hidden"
+        | "first_row_header" => "boolean",
         "keys" => {
             return json!({"type":"array","items":schema(json!({"column":{"type":"integer","minimum":1},"order":{"enum":["asc","desc"]}}),&["column","order"])})
         }
@@ -393,7 +401,11 @@ fn property(name: &str, k: &str) -> Value {
         "options"=>return fields("colors line_weight empty_cells markers high low first last negative display_axis display_hidden right_to_left",""),
         "permissions"=>return fields("lock_structure lock_windows select_locked_cells select_unlocked_cells format_cells format_columns format_rows insert_columns delete_columns objects scenarios insert_rows delete_rows sort auto_filter","boolean"),
         "titles"|"breaks"=>return fields("rows columns","array"),
-        "fit"=>return fields("width height","integer"),
+        "fit"=>{
+            let mut fit = fields("width height","integer");
+            fit["type"] = json!(["object","null"]);
+            return fit
+        }
         "margins"=>return fields("left right top bottom header footer","number"),
         _ => "string",
     };

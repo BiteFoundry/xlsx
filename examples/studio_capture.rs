@@ -813,6 +813,7 @@ fn build_demo_workbook(path: &Path, is_light: bool) -> Result<()> {
                 print_area: vec![range("A1:I25")],
                 repeat_rows: Some((1, 1)),
                 repeat_cols: None,
+                page_order: Default::default(),
             }),
         }),
     ];

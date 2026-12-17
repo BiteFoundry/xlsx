@@ -212,6 +212,8 @@ fn accepts(rule: &FilterColumnRule, cell: Option<&CellData>) -> bool {
                 predicates.iter().any(test)
             }
         }
+        // Top 10, dynamic and color filters are not evaluated here; list every value.
+        FilterColumnRule::Unsupported { .. } => true,
     }
 }
 

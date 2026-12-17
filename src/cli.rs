@@ -411,6 +411,17 @@ pub async fn run(cli: Cli) -> Result<()> {
             for change in &result.outcome.recalculated {
                 println!("  {}", change_line(change));
             }
+            for alert in &result.outcome.validation_alerts {
+                use bitefoundry_xlsx::ValidationResult::{Info, Warning};
+                if let Info { message, .. } | Warning { message, .. } = &alert.result {
+                    println!(
+                        "  validation {}!{}: {}",
+                        sanitize_terminal_inline(&alert.sheet),
+                        alert.coord,
+                        sanitize_terminal_inline(message)
+                    );
+                }
+            }
             Ok(())
         }
         (
