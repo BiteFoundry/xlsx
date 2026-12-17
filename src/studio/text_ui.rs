@@ -4,7 +4,7 @@ use super::geom::{
     StudioHit::{self, *},
 };
 use crate::ops::{self, ExternalChangeStatus};
-use bitefoundry_runtime::sanitize_terminal_inline;
+use bitefoundry_runtime::{sanitize_terminal_inline, sanitize_terminal_text};
 use bitefoundry_theme::ThemePickerState;
 use bitefoundry_tui_chrome::{
     centered_modal_rect, clear_box_area, draw_elevated_card, fill_surface, fit_cols_with,
@@ -16,7 +16,9 @@ use bitefoundry_tui_mouse::{
     render_horizontal_scrollbar, render_scrollbar, HitMap, HorizontalScrollbarGeom, ScrollbarGeom,
     ScrollbarStyle,
 };
-use bitefoundry_xlsx::{col_to_letters, BorderLineStyle, BorderStyle, CellCoord, CellValue};
+use bitefoundry_xlsx::{
+    col_to_letters, BorderLineStyle, BorderStyle, CellCoord, CellValue, EditValue,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -26,6 +28,12 @@ pub(super) fn color([r, g, b, _]: [u8; 4]) -> ratatui::style::Color {
     ratatui::style::Color::Rgb(r, g, b)
 }
 impl StudioFrameView<'_> {
+    /// A sheet's name, hidden sheets included.
+    pub(super) fn sheet_name(&self, id: u32) -> String {
+        let info = self.session.workbook().info();
+        let sheet = info.sheets.iter().find(|s| s.sheet_id == id);
+        sheet.map_or_else(|| id.to_string(), |s| s.name.clone())
+    }
     pub(super) fn tab_label(&self, id: u32, name: &str) -> String {
         if self.ghost == Some(id) {
             format!("↔ {}", self.grid.name)
@@ -66,7 +74,12 @@ impl StudioFrameView<'_> {
         Some(match k {
             DrawerKind::Find => {
                 let m = self.find_state.matches.get(i)?;
-                format!("{}!{} {}", m.sheet_id, m.coord.to_a1(), m.text)
+                format!(
+                    "{}!{} {}",
+                    self.sheet_name(m.sheet_id),
+                    m.coord.to_a1(),
+                    m.text
+                )
             }
             DrawerKind::Names => {
                 let n = self.names_state.names.get(i)?;
@@ -314,7 +327,7 @@ impl TextFrame<'_> {
         editor.draw(
             self.buf,
             line,
-            &sanitize_terminal_inline(&content),
+            &editor_text(&content, line.height),
             &fs,
             editing,
             line.height > 1,
@@ -461,14 +474,8 @@ impl TextFrame<'_> {
                 && v.focus == FocusArea::Grid
                 && !matches!(v.mode, EditMode::Ready)
             {
-                editor.draw(
-                    self.buf,
-                    rect,
-                    &sanitize_terminal_inline(v.draft),
-                    &fs,
-                    true,
-                    rect.height > 1,
-                );
+                let text = editor_text(v.draft, rect.height);
+                editor.draw(self.buf, rect, &text, &fs, true, rect.height > 1);
             } else {
                 self.cell(v, coord, rect);
             }
@@ -838,8 +845,8 @@ fn field_value(
         ($($key:ident: $patch:ident => $($path:ident).+),*)=>{
             match field{$(Field::$key=>match &f.patch.$patch{
                 Keep if f.mixed.contains(&field)=>"Mixed".into(),
-                Keep=>format!("{:?}",f.active.$($path).+),
-                Set(v)=>format!("→ {v:?}"),
+                Keep=>words(&f.active.$($path).+),
+                Set(v)=>format!("→ {}", words(v)),
                 Clear=>"Clear".into(),
             },)*}
         }
@@ -922,15 +929,20 @@ pub fn render_modal(
                     (title.into(), vec![format!("{s}▏")], 0)
                 }
                 QuickPopover(q, id) => (
-                    format!("{id:?}"),
-                    q.items.iter().map(|x| format!("{x:?}")).collect(),
+                    view.actions
+                        .all()
+                        .iter()
+                        .find(|a| a.id == *id)
+                        .map_or("", |a| a.label)
+                        .into(),
+                    q.items.iter().map(|x| words(x)).collect(),
                     q.selected,
                 ),
                 FormatInspector(f) => {
                     let fields = FIELDS[f.tab];
                     let rows = fields
                         .iter()
-                        .map(|field| format!("{field:?}  {}", field_value(f, *field)))
+                        .map(|field| format!("{}  {}", words(field), field_value(f, *field)))
                         .collect();
                     let title = format!(
                         "Format cells · {} · Sample {}",
@@ -975,7 +987,7 @@ pub fn render_modal(
                 ),
                 PasteSpecial(p) => (
                     "Paste special".into(),
-                    super::input::PASTES.map(|m| format!("{m:?}")).into(),
+                    super::input::PASTES.map(|m| words(&m)).into(),
                     *p as usize,
                 ),
                 ErrorInspector(e) => {
@@ -986,7 +998,7 @@ pub fn render_modal(
                             let formula = x.formula.as_deref().unwrap_or("");
                             format!(
                                 "{}!{} {} {} {formula}",
-                                x.sheet_id,
+                                view.sheet_name(x.sheet_id),
                                 x.coord.to_a1(),
                                 x.error,
                                 x.message
@@ -1001,9 +1013,9 @@ pub fn render_modal(
                         .iter()
                         .map(|r| {
                             format!(
-                                "{} {:?} Stop={} {}",
+                                "{} {} Stop={} {}",
                                 r.priority,
-                                r.kind,
+                                words(&r.kind),
                                 r.stop_if_true,
                                 r.ranges
                                     .iter()
@@ -1018,8 +1030,9 @@ pub fn render_modal(
                 ),
                 ValidationEditor(d) => (
                     format!(
-                        "Validation {:?} · Tab {:?} · Del remove",
-                        d.rule.kind, d.rule.error_style
+                        "Validation {} · Tab {} · Del remove",
+                        words(&d.rule.kind),
+                        words(&d.rule.error_style)
                     ),
                     vec![
                         format!("{}▏", d.rule.formula1.as_deref().unwrap_or("")),
@@ -1029,7 +1042,11 @@ pub fn render_modal(
                 ),
                 ValidationDropdown(d) => ("Validation list".into(), d.options.clone(), d.selected),
                 CommentEditor(d) => (
-                    format!("Comment · {:?} · {} · F4 Resolve · Del", d.mode, d.author),
+                    format!(
+                        "Comment · {} · {} · F4 Resolve · Del",
+                        words(&d.mode),
+                        d.author
+                    ),
                     vec![format!("{}▏", d.text)],
                     0,
                 ),
@@ -1051,7 +1068,11 @@ pub fn render_modal(
                         14,
                     ));
                     (
-                        format!("Chart · Tab {:?} · F4 By rows {}", d.chart.kind, d.by_rows),
+                        format!(
+                            "Chart · Tab {} · F4 By rows {}",
+                            words(&d.chart.kind),
+                            if d.by_rows { "on" } else { "off" }
+                        ),
                         lines,
                         0,
                     )
@@ -1103,7 +1124,7 @@ pub fn render_modal(
                         );
                     }
                     (
-                        format!("Export · Tab {:?} · Destination path", d.format),
+                        format!("Export · Tab {} · Destination path", words(&d.format)),
                         lines,
                         0,
                     )
@@ -1111,7 +1132,7 @@ pub fn render_modal(
                 CsvImportDialog(d) => (
                     "Import CSV · Preview".into(),
                     match d.preview(view.session) {
-                        Ok(rows) => rows.iter().map(|r| format!("{r:?}")).collect(),
+                        Ok(rows) => rows.iter().map(|r| csv_row(r)).collect(),
                         Err(e) => vec![e.to_string()],
                     },
                     0,
@@ -1155,6 +1176,48 @@ pub fn render_modal(
     editor.cursor
 }
 
+/// Editors taller than a row keep the draft's line breaks.
+fn editor_text(s: &str, rows: u16) -> std::borrow::Cow<'_, str> {
+    if rows > 1 {
+        sanitize_terminal_text(s)
+    } else {
+        sanitize_terminal_inline(s)
+    }
+}
+
+/// A Debug name in UI words: `FontColor` → "Font color", `Some("Arial")` → "Arial".
+pub(super) fn words(v: &dyn std::fmt::Debug) -> String {
+    let raw = format!("{v:?}")
+        .replace("Some(", "")
+        .replace(['(', ')', '"'], " ");
+    let mut out = String::new();
+    let mut prev = ' ';
+    for c in raw.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
+        if c.is_uppercase() && prev.is_lowercase() {
+            out.push(' ');
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+        prev = c;
+    }
+    if out == "None" {
+        "—".into()
+    } else {
+        out
+    }
+}
+
+fn csv_row(row: &[EditValue]) -> String {
+    let cell = |v: &EditValue| match v {
+        EditValue::Number(n) => n.to_string(),
+        EditValue::Bool(b) => b.to_string().to_uppercase(),
+        EditValue::Empty => String::new(),
+        EditValue::Text(s) | EditValue::Formula(s) | EditValue::Error(s) => s.clone(),
+    };
+    row.iter().map(cell).collect::<Vec<_>>().join(" │ ")
+}
+
 /// The theme picker card: filter row, themes with ✓ on the active one, and a footer.
 fn theme_card(
     buf: &mut Buffer,
@@ -1181,8 +1244,12 @@ fn theme_card(
         labels.filter_placeholder
     };
     put(buf, filter, shown, fs.body);
+    hits.push(filter, ModalFilter);
     put(buf, footer, labels.footer, fs.muted);
     let rows: Vec<Rect> = rows.collect();
+    if let (true, Some(&row)) = (p.filtered.is_empty(), rows.first()) {
+        put(buf, row, "No matching themes", fs.muted);
+    }
     let top = selection_offset(p.selected, p.filtered.len(), rows.len(), p.scroll);
     for (row, (i, &entry)) in rows
         .into_iter()

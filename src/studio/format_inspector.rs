@@ -134,7 +134,7 @@ pub(super) fn style_patch(s: ResolvedStyle) -> StylePatch {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FormatInspector {
     pub tab: usize,
     pub patch: StylePatch,

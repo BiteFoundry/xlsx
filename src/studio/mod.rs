@@ -468,12 +468,13 @@ impl StudioApp {
                         area,
                         cell,
                         state,
-                        None,
+                        picker.hover,
                         &THEME_LABELS,
                     ));
                 });
             if let (true, Some((layout, caret))) = (composited, painted) {
                 self.hits.push(layout.modal_area, StudioHit::ModalArea);
+                self.hits.push(layout.filter_area, StudioHit::ModalFilter);
                 for (i, row) in layout.row_rects {
                     self.hits.push(row, StudioHit::ModalItem(i));
                 }
@@ -735,6 +736,7 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
         ..Default::default()
     })?;
     let mut app = StudioApp::launch(launch)?;
+    app.input.bracketed_paste = guard.bracketed_paste_enabled();
     let mut display = Display::default();
     let pref = app.protocol.to_preference();
     let probe = || probe_terminal_graphics_caps_with_passthrough(pref);
@@ -1960,6 +1962,9 @@ mod tests {
         }
         assert_eq!(theme_modal(&a).state.query, "nord");
         assert_eq!(a.styles, SemanticStyles::new(bitefoundry_theme::nord()));
+        // The first Esc only clears the filter; the second cancels.
+        press(&mut a, Esc);
+        assert!(theme_modal(&a).state.query.is_empty());
         press(&mut a, Esc);
         assert!(a.ui.modal.is_none());
         assert_eq!((&a.styles, a.palette), (&styles, palette));
@@ -1981,6 +1986,15 @@ mod tests {
         assert_eq!(a.styles, shown(&a));
         pointer(&mut a, M::ScrollDown, row.x + 1, row.y);
         assert_eq!(theme_modal(&a).state.selected, 4);
+        pointer(&mut a, M::Moved, row.x + 1, row.y);
+        assert_eq!(theme_modal(&a).hover, Some(3));
+        let filter = target(&a, StudioHit::ModalFilter);
+        pointer(&mut a, M::Down(B::Left), filter.x + 1, filter.y);
+        for c in "zz".chars() {
+            press(&mut a, Char(c));
+        }
+        assert!(theme_modal(&a).state.filtered.is_empty());
+        // An outside click cancels at once, even with a filter typed.
         pointer(&mut a, M::Down(B::Left), 0, LARGE.height - 1);
         assert!(a.ui.modal.is_none());
         assert_eq!((&a.styles, a.palette), (&styles, palette));
@@ -2029,6 +2043,53 @@ mod tests {
         press(&mut a, Enter);
         assert!(a.ui.modal.is_none());
         assert_ne!(a.styles, picked);
+        Ok(())
+    }
+
+    #[test]
+    fn bracketed_terminal_types_a_fast_line_as_keys() -> Result<()> {
+        use KeyCode::*;
+        let mut a = StudioApp::blank()?;
+        a.input.bracketed_paste = true;
+        for k in [Char('='), Char('1'), Char('+'), Char('2'), Enter] {
+            a.handle_event(Event::Key(KeyEvent::new(k, KeyModifiers::NONE)));
+        }
+        a.tick(Instant::now() + Duration::from_millis(20));
+        let a1 = &a.session.active_grid(1).unwrap().cells[&(1, 1)];
+        assert_eq!(a1.formula.as_deref(), Some("1+2"));
+        assert_eq!(a.ui.view.selection.active.to_a1(), "A2");
+        Ok(())
+    }
+
+    #[test]
+    fn formula_bar_click_measures_from_the_start() -> Result<()> {
+        use ratatui::crossterm::event::{MouseButton as B, MouseEventKind as M};
+        let mut a = StudioApp::blank()?;
+        for _ in 0..200 {
+            press(&mut a, KeyCode::Char('x'));
+        }
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Up);
+        press(&mut a, KeyCode::F(6));
+        a.render_text(&mut Buffer::empty(AREA));
+        let bar = target(&a, StudioHit::FormulaBar);
+        pointer(&mut a, M::Down(B::Left), bar.x + 2, bar.y);
+        assert!(a.is_editing());
+        assert_eq!(a.editor.caret, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn collapsed_ribbon_shows_keytips_in_the_title_row() -> Result<()> {
+        let mut a = StudioApp::blank()?;
+        let mut d = wave_display(&mut a, Protocol::Kitty);
+        a.execute(ViewToggleRibbonCollapse);
+        for key in [KeyCode::F(1), KeyCode::Char('W')] {
+            press(&mut a, key);
+        }
+        frame(&mut d, &mut a, LARGE);
+        let theme = target(&a, StudioHit::Action(ThemePicker));
+        assert!(theme.y < LARGE.height / 4);
         Ok(())
     }
 }

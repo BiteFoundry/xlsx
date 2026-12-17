@@ -2177,6 +2177,50 @@ mod wave3 {
     }
 
     #[test]
+    fn wave2a_find_commit_name_box_formula_rows_and_dialog_ime() {
+        let mut a = app();
+        go(&mut a, "C3");
+        enter(&mut a, "needle");
+        go(&mut a, "E4");
+        // A chosen match stays chosen when the drawer closes; its label names the sheet.
+        a.handle_key(ctrl(Char('f')));
+        type_in(&mut a, "needle");
+        press(&mut a, Enter);
+        assert_eq!(a.ui.view.selection.active, at("C3"));
+        assert!(studio_screen(&mut a).contains("Sheet1!C3"));
+        press(&mut a, Esc);
+        assert_eq!(a.ui.view.selection.active, at("C3"));
+        // An empty name box steps back to the grid without an error.
+        a.toasts.clear();
+        a.handle_key(ctrl(Char('g')));
+        press(&mut a, Enter);
+        assert!(!a.is_editing() && a.toasts.current().is_none());
+        // An expanded formula bar keeps the value's line breaks.
+        go(&mut a, "A5");
+        type_in(&mut a, "top");
+        a.handle_key(KeyEvent::new(Enter, KeyModifiers::ALT));
+        enter(&mut a, "bottom");
+        go(&mut a, "A5");
+        assert!(a.ui.formula_expanded, "Alt+Enter opens the bar");
+        let screen = studio_screen(&mut a);
+        let bar = screen.lines().find(|l| l.contains(" fx ")).unwrap();
+        assert!(bar.contains("top") && !bar.contains("bottom"), "{screen}");
+        // F8 Hangul composes typed keys in the find field and in dialogs too.
+        a.handle_key(ctrl(Char('f')));
+        press(&mut a, F(8));
+        for _ in 0.."needle".len() {
+            press(&mut a, Backspace);
+        }
+        type_in(&mut a, "gks");
+        assert_eq!(a.ui.find_state.query, "한");
+        press(&mut a, Esc);
+        a.execute(A::SheetRename);
+        type_in(&mut a, "gks");
+        press(&mut a, Enter);
+        assert_eq!(a.sheet_name(), "한");
+    }
+
+    #[test]
     fn u8_table_filter_and_u6_protected_error_redaction() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("table.xlsx");
@@ -2299,6 +2343,9 @@ mod wave3 {
         enter(&mut a, csv.to_str().unwrap());
         press(&mut a, Enter);
         assert_eq!(a.session.active_grid(1).unwrap().cells.len(), 1);
+        // A rejected import keeps its dialog and what was chosen in it.
+        assert!(matches!(a.ui.modal, Some(ModalView::CsvImportDialog(_))));
+        press(&mut a, Esc);
         a.execute(A::DataValidation);
         press(&mut a, Tab);
         press(&mut a, Enter);

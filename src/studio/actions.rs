@@ -131,6 +131,7 @@ actions! {
     ReviewDrawer, "Review", 'R', 'R', "F1 R R", "Review";
     ProtectSheet, "Review", 'R', 'S', "F1 R S", "Protect sheet";
     ProtectWorkbook, "Review", 'R', 'W', "F1 R W", "Protect workbook";
+    ThemePicker, "View", 'W', 'Y', "F1 W Y", "Theme";
     ViewNormal, "View", 'W', 'N', "F1 W N", "Normal view";
     ViewPageBreak, "View", 'W', 'B', "F1 W B", "Page break view";
     FreezeTopRow, "View", 'W', '1', "F1 W 1", "Freeze top row";
@@ -150,7 +151,6 @@ actions! {
     ViewToggleMouseCapture, "View", 'W', 'C', "F1 W C", "Mouse capture";
     ViewCommandPalette, "View", 'W', 'P', "Ctrl+Shift+P", "Command palette";
     ViewHelp, "View", 'W', '?', "F1 W ?", "Help";
-    ThemePicker, "View", 'W', 'Y', "F1 W Y", "Theme";
     SheetAdd, "Sheets", 'W', 'G', "F1 W G", "Add sheet";
     SheetRename, "Sheets", 'W', 'E', "F1 W E", "Rename sheet";
     SheetDuplicate, "Sheets", 'W', 'D', "F1 W D", "Duplicate sheet";

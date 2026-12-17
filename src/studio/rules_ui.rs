@@ -322,7 +322,7 @@ pub fn precheck_edits(
     Ok(out)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ProtectionDialog {
     pub sheet_id: u32,
     pub sheet: SheetProtection,

@@ -323,6 +323,8 @@ pub struct FormatPainterState {
 pub struct ThemePickerModal {
     pub state: ThemePickerState,
     pub original_styles: SemanticStyles,
+    /// The filtered row under the pointer.
+    pub hover: Option<usize>,
 }
 
 pub enum ModalView {
@@ -453,6 +455,7 @@ pub enum StudioHit {
     SheetNext,
     ZoomSlider(Rect),
     ModalArea,
+    ModalFilter,
     ModalItem(usize),
     ConfirmYes,
     ConfirmNo,
@@ -621,16 +624,30 @@ pub(super) fn merged(merges: &[CellRange], c: CellCoord) -> CellRange {
 }
 impl GridGeom {
     pub fn hit_test(&self, col: u16, row: u16) -> Option<StudioHit> {
+        use StudioHit::*;
         if !self.area.contains((col, row).into()) {
             return None;
         }
         let (w, h) = (u32::from(self.cell.0), u32::from(self.cell.1));
-        self.hit_test_pixel(
-            u32::from(col - self.area.x) * w + w / 2,
-            u32::from(row - self.area.y) * h + h / 2,
-            w / 4,
-            h / 4,
-        )
+        let (x, y) = (
+            u32::from(col - self.area.x) * w,
+            u32::from(row - self.area.y) * h,
+        );
+        let hit = self.hit_test_pixel(x + w / 2, y + h / 2, w / 4, h / 4);
+        // A pixel border is thinner than a terminal cell, so the one cell holding it
+        // grabs it, and the header's last cell sizes rows only a cell tall.
+        let border = |bands: &[AxisBand], p: u32, size: u32, min: u32| {
+            let b = bands.iter().find(|b| p < b.2 && b.2 <= p + size)?;
+            (b.2 - b.1 >= min).then_some(b.0)
+        };
+        let resize = match hit {
+            _ if w < 2 || h < 2 => None,
+            Some(ColumnHeader(_)) => border(&self.cols, x, w, w + 1).map(ColumnResize),
+            Some(RowHeader(r)) if x >= w && x + w >= self.header_width => Some(RowResize(r)),
+            Some(RowHeader(_)) => border(&self.rows, y, h, 2 * h).map(RowResize),
+            _ => None,
+        };
+        resize.or(hit)
     }
     pub fn hit_test_pixel(
         &self,
@@ -1152,6 +1169,53 @@ mod tests {
             );
             assert_eq!(geom.hit_test(3, 7), None);
         }
+    }
+
+    #[test]
+    fn terminal_cells_grab_pixel_borders() {
+        use StudioHit::*;
+        let mut geom = GridGeom {
+            area: Rect::new(0, 0, 20, 6),
+            cell: (10, 20),
+            header_width: 40,
+            header_height: 20,
+            rows: vec![(1, 20, 40), (2, 40, 100)],
+            cols: vec![(1, 40, 101), (2, 101, 170)],
+            ..Default::default()
+        };
+        // Cell 10 holds the border at 101, though its center is 4 px away.
+        assert_eq!(geom.hit_test(10, 0), Some(ColumnResize(1)));
+        assert_eq!(geom.hit_test(11, 0), Some(ColumnHeader(2)));
+        assert_eq!(geom.hit_test(0, 1), Some(RowHeader(1)));
+        assert_eq!(geom.hit_test(3, 1), Some(RowResize(1)));
+        assert_eq!(geom.hit_test(0, 3), Some(RowHeader(2)));
+        assert_eq!(geom.hit_test(0, 4), Some(RowResize(2)));
+        // Text cells are one pixel, so text hits keep their bands.
+        geom.cell = (1, 1);
+        geom.rows = vec![(1, 2, 3), (2, 3, 6)];
+        geom.cols = vec![(1, 4, 10), (2, 10, 17)];
+        geom.header_height = 2;
+        geom.header_width = 4;
+        assert_eq!(geom.hit_test(3, 2), Some(RowHeader(1)));
+        assert_eq!(geom.hit_test(9, 0), Some(ColumnHeader(1)));
+    }
+
+    #[test]
+    fn drawer_header_rows_match_titles_and_sheets_have_names() {
+        use crate::studio::layout::drawer_header_rows;
+        let session = WorkbookSession::blank().unwrap();
+        let ui = StudioUiState::from_session(&session);
+        let layout = StudioLayout::compute(Rect::new(0, 0, 80, 24), &ui);
+        let styles = SemanticStyles::new(bitefoundry_theme::editorial_dark());
+        let frame =
+            StudioFrameView::from_parts(&session, &ui, layout, &StudioPalette::DARK, &styles);
+        use DrawerKind::*;
+        for kind in [Files, Sheets, Find, Names, Review] {
+            let titles = frame.drawer_titles(kind).len() as u16;
+            assert_eq!(drawer_header_rows(kind, true), titles);
+            assert_eq!(drawer_header_rows(kind, false), titles + 1);
+        }
+        assert_eq!(frame.sheet_name(1), "Sheet1");
     }
 
     #[test]

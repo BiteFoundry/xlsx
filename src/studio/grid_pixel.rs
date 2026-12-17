@@ -359,7 +359,7 @@ pub(super) fn overlays(
         let w = (area.width - 1) / 4;
         for (i, o) in super::input::FILLS.iter().enumerate() {
             let prefix = if o == opt { "✓" } else { " " };
-            let title = format!("{prefix}{o:?}");
+            let title = format!("{prefix}{}", super::text_ui::words(o));
             button(i as u16 * w, bottom, w, &title, PopoverItem(i))
         }
     } else if let Some(p) = v.format_painter {
@@ -367,7 +367,7 @@ pub(super) fn overlays(
             1,
             bottom,
             28,
-            &format!("Format painter · {:?}", p.mode),
+            &format!("Format painter · {}", super::text_ui::words(&p.mode)),
             PopoverArea,
         )
     } else if let Some(t) = v.trace {
@@ -378,7 +378,11 @@ pub(super) fn overlays(
             "←"
         };
         for (sheet, r) in t.precedents.iter().chain(&t.dependents) {
-            msg.push_str(&format!(" {arrow} {sheet}!{}", r.start.to_a1()));
+            msg.push_str(&format!(
+                " {arrow} {}!{}",
+                v.sheet_name(*sheet),
+                r.start.to_a1()
+            ));
         }
         button(1, bottom, area.width - 2, &msg, PopoverArea)
     }
@@ -699,7 +703,7 @@ pub(super) fn objects(
                         (f32::from(my - area.y) + 0.5) * ch - y,
                     );
                     tip = Some(hit.map_or_else(
-                        || format!("{:?} {}", c.kind, c.id),
+                        || format!("{} {}", super::text_ui::words(&c.kind), c.id),
                         |d| {
                             format!(
                                 "{} {} {} {}",
@@ -848,11 +852,7 @@ fn draw_grid(
     active: CellCoord,
 ) -> Rgba {
     let p = ctx.palette;
-    let (canvas, header) = if p.chrome_bg[0] < 128 {
-        (0x151A23FF_u32.to_be_bytes(), 0x202938FF_u32.to_be_bytes())
-    } else {
-        ([255; 4], 0xF1F5F9FF_u32.to_be_bytes())
-    };
+    let (canvas, header) = (p.chrome_bg, p.chrome_bar);
     let (w, h) = (size.0 as f32, size.1 as f32);
     let (left, top) = (geom.header_width as f32, geom.header_height as f32);
     // Without sheet gridlines the separators stay in the headers only.
@@ -1475,7 +1475,7 @@ mod tests {
         for x in [left, left + 1, right - 2, right - 1] {
             assert_eq!(frame.pixel(x, y), StudioPalette::LIGHT.accent);
         }
-        assert_eq!(frame.pixel(left + 2, y), [255; 4]);
+        assert_eq!(frame.pixel(left + 2, y), StudioPalette::LIGHT.chrome_bg);
     }
 
     #[test]
@@ -1708,13 +1708,13 @@ mod tests {
         let y = on.geom.rows[1].1 + 4;
         assert_eq!(on.pixel(x, y), StudioPalette::LIGHT.ctx_accent);
         let tint = on.pixel(on.geom.cols[1].1 + 4, on.geom.rows[4].1 + 4);
-        assert_ne!(tint, [255; 4]);
+        assert_ne!(tint, StudioPalette::LIGHT.chrome_bg);
         sheet.ui.view.selection = CellSelection::single(CellCoord { row: 4, col: 1 });
         let off = sheet.render();
-        assert_eq!(off.pixel(x, y), [255; 4]);
+        assert_eq!(off.pixel(x, y), StudioPalette::LIGHT.chrome_bg);
         assert_eq!(
             off.pixel(off.geom.cols[1].1 + 4, off.geom.rows[4].1 + 4),
-            [255; 4]
+            StudioPalette::LIGHT.chrome_bg
         );
     }
 }
