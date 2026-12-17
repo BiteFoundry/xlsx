@@ -3,7 +3,7 @@
   "name": "io.github.BiteFoundry/xlsx",
   "title": "xlsx Spreadsheet Workspace (TUI, CLI & MCP)",
   "description": "Read and edit .xlsx/.xlsm cells with formula recalculation; MCP server, CLI and TUI in Rust.",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "repository": {
     "url": "https://github.com/BiteFoundry/xlsx",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "@bitefoundry/xlsx",
-      "version": "0.4.2",
+      "version": "0.5.0",
       "transport": {
         "type": "stdio"
       },
