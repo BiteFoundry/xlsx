@@ -140,10 +140,17 @@ pub struct SheetViewState {
     pub tab_color: Option<StyleColor>,
     pub row_heights: BTreeMap<u32, f64>,
     pub col_widths: BTreeMap<u32, f64>,
+    /// `sheetFormatPr` defaults: points and characters.
+    pub default_row_height: Option<f64>,
+    pub default_col_width: Option<f64>,
+    pub show_grid_lines: bool,
 }
 impl Default for SheetViewState {
     fn default() -> Self {
-        Self::from(SheetViewMeta::default())
+        Self::from(SheetViewMeta {
+            show_grid_lines: true,
+            ..Default::default()
+        })
     }
 }
 impl From<SheetViewMeta> for SheetViewState {
@@ -181,6 +188,9 @@ impl From<SheetViewMeta> for SheetViewState {
             tab_color: meta.tab_color,
             row_heights: meta.row_heights,
             col_widths: meta.col_widths,
+            default_row_height: meta.default_row_height,
+            default_col_width: meta.default_col_width,
+            show_grid_lines: meta.show_grid_lines,
         }
     }
 }

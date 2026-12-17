@@ -29,17 +29,17 @@ path = "src/main.rs"
 anyhow = "1"
 arboard = { version = "3.6", default-features = false }
 axum = "0.8"
-bitefoundry-html = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2", default-features = false }
-bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2" }
-bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2", default-features = false }
-bitefoundry-pixel-ui = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2" }
-bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2", default-features = false, features = ["cli", "desktop"] }
-bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2", features = ["mcp"] }
-bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2", features = ["bundled"] }
-bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2" }
-bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2" }
-bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.2" }
-bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.19.1", features = ["calc", "serde", "tui"] }
+bitefoundry-html = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3", default-features = false }
+bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3" }
+bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3", default-features = false }
+bitefoundry-pixel-ui = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3" }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3", default-features = false, features = ["cli", "desktop"] }
+bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3", features = ["mcp"] }
+bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3", features = ["bundled"] }
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3" }
+bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.3" }
+bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.0", features = ["calc", "serde", "tui"] }
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
 csv = "1.4"
@@ -58,6 +58,9 @@ tempfile = "3"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 http-body-util = "0.1"

@@ -73,8 +73,11 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
     }
     let (output, outcome, warnings) = scope.update(path, output, |wb| {
         if name == "recalc" {
-            let diff = calc::CalcSession::open(wb)?.recalculate_all(wb)?;
-            return Ok(wb.apply_edits_with_diff(&[], &diff, opts)?);
+            // An explicit recalculation also clears fullCalcOnLoad.
+            let mut copy = wb.duplicate()?;
+            let diff = calc::CalcSession::open(&copy)?.recalculate_all(&copy)?;
+            let outcome = copy.apply_in_memory_recalc(&diff, opts)?.outcome;
+            return Ok((copy.serialize_working_copy(opts)?, outcome));
         }
         let edits = plan_edits(scope, wb, path, name, a, opts, &mut result)?;
         let (bytes, outcome) = if defer {
@@ -258,11 +261,14 @@ fn plan(
         },
         "format" => {
             let mut patch = a["patch"].clone();
-            for v in patch.as_object_mut().unwrap().values_mut() {
+            for (k, v) in patch.as_object_mut().unwrap() {
                 if v.is_null() {
                     *v = json!("Clear")
                 } else if v.get("Set").is_none() && *v != "Keep" && *v != "Clear" {
                     *v = json!({"Set":v})
+                }
+                if let (Some(c), "font_color" | "fill_color") = (v.get_mut("Set"), k.as_str()) {
+                    *c = json!(argb(c)?)
                 }
             }
             result["patch"] = patch.clone();
@@ -380,9 +386,11 @@ fn plan(
                 },
                 "color" => SheetEdit::SetTabColor {
                     sheet_id,
-                    color: a["color"]
-                        .as_str()
-                        .map(|s| StyleColor::Rgb(s.trim_start_matches('#').into())),
+                    color: match a.get("color") {
+                        None => return Err(bad("color is required; null clears it")),
+                        Some(Value::Null) => None,
+                        Some(c) => Some(argb(c)?),
+                    },
                 },
                 _ => SheetEdit::SetVisibility {
                     sheet_id,
@@ -418,12 +426,14 @@ fn plan(
         }
         "sort" | "filter" | "replace" => return data(wb, tab, range, name, a, result),
         "import-csv" => {
-            let bytes = fs::read(scope.resolve(string(a, "source_path")?)?)?;
+            let bytes =
+                read_csv_bounded(&scope.resolve(string(a, "source_path")?)?).map_err(bad)?;
             let delimiter = match a["delimiter"].as_str() {
                 None => None,
                 Some(",") => Some(b','),
+                Some(";") => Some(b';'),
                 Some("\t") => Some(b'\t'),
-                _ => return Err(bad("expected comma or tab")),
+                _ => return Err(bad("expected comma, semicolon or tab")),
             };
             let mut columns = vec![];
             for c in a["columns"].as_array().into_iter().flatten() {
@@ -481,11 +491,35 @@ fn plan(
             return annotation(book, sheet_id, range, name, a, result)
         }
         "chart" | "sparkline" => return visual(wb, tab, range, name, a),
+        "page-setup" if flag(a, "clear") => E::PageSetup(PageEdit::Clear { sheet_id }),
         "page-setup" => {
-            let mut setup = wb.page_setup(sheet_id)?;
+            let mut setup = overlay(
+                wb.page_setup(sheet_id)?,
+                &picked(
+                    a,
+                    "scale horizontal_centered vertical_centered grid_lines headings",
+                ),
+            )?;
             if let Some(s) = a["area"].as_str() {
-                setup.print_area =
-                    vec![CellRange::parse(s).ok_or_else(|| bad("invalid print area"))?]
+                setup.print_area = (s.split(',').map(|r| CellRange::parse(r.trim())))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| bad("invalid print area"))?
+            }
+            if let Some(s) = a["page_order"].as_str() {
+                setup.page_order = if s == "over_then_down" {
+                    PageOrder::OverThenDown
+                } else {
+                    PageOrder::DownThenOver
+                }
+            }
+            let hf = &mut setup.header_footer;
+            for (k, text) in [
+                ("header", &mut hf.odd_header),
+                ("footer", &mut hf.odd_footer),
+            ] {
+                if let Some(v) = a.get(k) {
+                    *text = decode(v)?
+                }
             }
             if let Some(s) = a["orientation"].as_str() {
                 setup.orientation = decode(&variant(s))?
@@ -497,9 +531,12 @@ fn plan(
                 setup.margins = decode(v)?
             }
             if let Some(v) = a.get("fit") {
-                setup.fit_to_page = true;
-                setup.fit_to_width = decode(&v["width"])?;
-                setup.fit_to_height = decode(&v["height"])?
+                // null turns fitting off and keeps the stored page counts.
+                setup.fit_to_page = !v.is_null();
+                if !v.is_null() {
+                    setup.fit_to_width = decode(&v["width"])?;
+                    setup.fit_to_height = decode(&v["height"])?
+                }
             }
             if let Some(v) = a.get("titles") {
                 setup.repeat_rows = decode(&v["rows"])?;
@@ -558,6 +595,29 @@ fn plan(
     Ok(vec![edit])
 }
 
+/// The listed keys `a` has, including explicit nulls.
+fn picked(a: &Value, keys: &str) -> Value {
+    let mut out = json!({});
+    for k in keys.split_whitespace() {
+        if let Some(v) = a.get(k) {
+            out[k] = v.clone()
+        }
+    }
+    out
+}
+
+/// `RRGGBB` or `AARRGGBB`, with an optional `#`, or an engine color object.
+fn argb(v: &Value) -> Result<StyleColor> {
+    let c = match v.as_str() {
+        Some(s) => StyleColor::Rgb(s.into()),
+        None => decode(v)?,
+    };
+    Ok(match c {
+        StyleColor::Rgb(s) => StyleColor::Rgb(normalize_argb(&s).map_err(bad)?),
+        c => c,
+    })
+}
+
 fn variant(s: &str) -> Value {
     let mut s = s.to_owned();
     if let Some(c) = s.get_mut(..1) {
@@ -607,9 +667,15 @@ pub(super) fn pages(scope: &PathScope, name: &str, a: &Value, path: &Path) -> Re
                 _ => return Err(bad("select one sheet or range")),
             };
             let opts = TextOptions {
+                values: match a["values"].as_str() {
+                    Some("raw") => Values::RawValues,
+                    Some("formulas") => Values::Formulas,
+                    _ => Values::ValuesDisplay,
+                },
+                include_hidden: flag(a, "include_hidden"),
                 delimiter: if format == "tsv" { b'\t' } else { b',' },
                 escape_formulas: a["escape_formulas"] != false,
-                ..Default::default()
+                first_row_header: flag(a, "first_row_header"),
             };
             let text = render_text(&book, id, range, opts, format == "md").map_err(bad)?;
             export_text(scope, &book, output, false, &text).map_err(bad)?;
@@ -690,7 +756,8 @@ pub(super) fn pages(scope: &PathScope, name: &str, a: &Value, path: &Path) -> Re
         pdf_png::export_pdf(&plan, 0..count, scope, output, false).map_err(bad)?;
         vec![output.into()]
     };
-    Ok(json!({"output":output,"files":files,"pages":count}))
+    let unprintable = plan.unprintable_objects();
+    Ok(json!({"output":output,"files":files,"pages":count,"unprintable_objects":unprintable}))
 }
 
 fn transfer(
@@ -917,13 +984,43 @@ fn data(
 ) -> Result<Vec<XlsxEdit>> {
     let sheet_id = tab.sheet_id;
     let op = a["op"].as_str().unwrap_or_default();
-    let owner = FilterOwner::Worksheet;
+    // The table the range lies in, even one without a filter, else the worksheet.
+    let owned = || -> Result<(FilterOwner, CellRange)> {
+        let (owner, base) = wb.filter_owner(sheet_id, range)?;
+        let kind = if owner == FilterOwner::Worksheet {
+            "worksheet"
+        } else {
+            "table"
+        };
+        match a["owner"].as_str() {
+            Some(want) if want != kind => Err(bad(format!("address is in a {kind}"))),
+            _ => Ok((owner, base)),
+        }
+    };
+    // API columns count from the requested range, engine offsets from the owner's range.
+    let offset = |base: CellRange, v: &Value| -> Result<u32> {
+        let col = range.start.col + one_based(v)?;
+        if col > range.end.col || col < base.start.col || col > base.end.col {
+            return Err(bad("column is outside the filter or sort range"));
+        }
+        Ok(col - base.start.col)
+    };
     let edit = match name {
         "sort" => {
+            let (owner, table) = owned()?;
+            // A table sorts its whole rows.
+            let (range, has_header) = if owner == FilterOwner::Worksheet {
+                (range, flag(a, "header"))
+            } else {
+                (
+                    table,
+                    flag(a, "header") || range.start.row > table.start.row,
+                )
+            };
             let mut keys = vec![];
             for k in a["keys"].as_array().unwrap() {
                 keys.push(SortKey {
-                    col_offset: one_based(&k["column"])?,
+                    col_offset: offset(range, &k["column"])?,
                     descending: match string(k, "order")? {
                         "asc" => false,
                         "desc" => true,
@@ -936,16 +1033,19 @@ fn data(
                 owner,
                 range,
                 keys,
-                has_header: flag(a, "header"),
+                has_header,
                 case_sensitive: flag(a, "case_sensitive"),
             })
         }
         "filter" => {
-            let enabled = tab.auto_filters.iter().any(|f| f.owner == owner);
+            let (owner, toggled) = owned()?;
+            let existing = tab.auto_filters.iter().find(|f| f.owner == owner);
+            let enabled = existing.is_some();
+            let base = existing.map_or(toggled, |f| f.range);
             let toggle = E::Filter(FilterEdit::Toggle {
                 sheet_id,
                 owner: owner.clone(),
-                range,
+                range: toggled,
             });
             match op {
                 "enable" | "remove" => {
@@ -978,7 +1078,7 @@ fn data(
                         edits.push(E::Filter(FilterEdit::SetColumn {
                             sheet_id,
                             owner: owner.clone(),
-                            col_offset: one_based(&c["column"])?,
+                            col_offset: offset(base, &c["column"])?,
                             rule,
                         }))
                     }
@@ -1091,7 +1191,11 @@ fn annotation(
                     .transpose()?;
                 r.formula1 = decode(&a["formula1"])?;
                 r.formula2 = decode(&a["formula2"])?;
-                r.allow_blank = a["allow_blank"] != false;
+                let mut fields = picked(a, "allow_blank show_dropdown show_input_message prompt_title prompt show_error_message error_title error");
+                if let Some(s) = a["error_style"].as_str() {
+                    fields["error_style"] = variant(s)
+                }
+                editor.rule = overlay(editor.rule.clone(), &fields)?;
                 editor.save()
             }
         }

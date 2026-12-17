@@ -325,7 +325,7 @@ mod tests {
             let page = plan.page(i)?;
             assert!(page.width_pt > page.height_pt);
             assert!(page.print_gridlines && page.print_headings);
-            assert!(page.header.ends_with(&format!("{}/3", i + 1)));
+            assert!(page.header[1].ends_with(&format!("{}/3", i + 1)));
             assert_eq!(page.rows.len(), 2);
             let cell = &page.cells[0];
             assert!((cell.rect_pt.width() - cell.clip_pt.width() * 2.).abs() < 0.0001);
@@ -524,6 +524,133 @@ mod tests {
             rows += 1
         }
         assert_eq!(rows, h);
+        Ok(())
+    }
+
+    #[test]
+    fn page_order_titles_paper_fields_and_caps() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut book = WorkbookSession::blank()?;
+        let sheet_id = book.position.active_sheet_id;
+        let set = |a: &str, value| XlsxEdit::Set {
+            sheet_id,
+            coord: range(a).start,
+            value,
+        };
+        let format = |a: &str, patch| XlsxEdit::Format {
+            sheet_id,
+            range: range(a),
+            patch,
+        };
+        let merge = |a: &str| {
+            XlsxEdit::Merge(MergeEdit::Merge {
+                sheet_id,
+                range: range(a),
+                allow_data_loss: false,
+            })
+        };
+        let edge = |style| PatchField::Set(BorderEdge { style, color: None });
+        let accounting = r#"_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)"#;
+        apply(
+            &mut book,
+            &[
+                set("A1", EditValue::Text("head".into())),
+                set("A2", EditValue::Text("side".into())),
+                set("Z200", EditValue::Number(-1234.5)),
+                merge("A1:B1"),
+                merge("A2:A3"),
+                format(
+                    "A1",
+                    StylePatch {
+                        text_rotation: PatchField::Set(45),
+                        ..Default::default()
+                    },
+                ),
+                format(
+                    "A2",
+                    StylePatch {
+                        underline: PatchField::Set(true),
+                        strike: PatchField::Set(true),
+                        ..Default::default()
+                    },
+                ),
+                format(
+                    "Z200",
+                    StylePatch {
+                        num_fmt: PatchField::Set(accounting.into()),
+                        border_left: edge(BorderLineStyle::Dashed),
+                        border_right: edge(BorderLineStyle::Double),
+                        border_top: edge(BorderLineStyle::Hair),
+                        border_bottom: edge(BorderLineStyle::MediumDashDotDot),
+                        ..Default::default()
+                    },
+                ),
+                // A style that paints nothing does not stretch the printed area.
+                format(
+                    "AZ500",
+                    StylePatch {
+                        bold: PatchField::Set(true),
+                        ..Default::default()
+                    },
+                ),
+            ],
+        )?;
+        book.save_as(&dir.path().join("book.xlsx"), OverwritePolicy::Ask)?;
+        let mut p = PageSetupInfo {
+            paper_size: Some(999),
+            repeat_rows: Some((1, 2)),
+            header_footer: HeaderFooter {
+                odd_header: Some("&L&F&C&\"Arial,Bold\"&14&P of &N&R&Z".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut plan = PagePlan::new(&book, PrintScope::CurrentSheet, Some(&p), None)?;
+        let (down, across) = plan.area_pages();
+        let n = plan.page_count();
+        assert!(down > 1 && across > 1 && n == down * across);
+        assert_eq!(
+            plan.unprintable_objects(),
+            ["Paper size 999 unknown; printed on A4"]
+        );
+        let text = |page: &PageScene, a: &str| {
+            let c = page.cells.iter().find(|c| c.coord == range(a).start);
+            c.map(|c| c.formatted.text.clone())
+        };
+        let (first, second) = (plan.page(0)?, plan.page(1)?);
+        assert!((first.width_pt - 595.3).abs() < 0.1);
+        let header = ["book.xlsx".to_string(), format!("1 of {n}"), String::new()];
+        assert_eq!(first.header, header);
+        // Down, then over. Titles repeat; only the merge inside them keeps its value.
+        assert_eq!(second.cols[0].index, 1);
+        assert_eq!(second.rows[0].index, 1);
+        assert_eq!(second.rows[1].index, 2);
+        assert_eq!(text(&second, "A1").as_deref(), Some("head"));
+        assert_eq!(text(&second, "A2").as_deref(), Some(""));
+        assert_eq!(text(&first, "A2").as_deref(), Some("side"));
+        let last = plan.page(n - 1)?;
+        assert_eq!(last.cols.last().unwrap().index, 26);
+        assert_eq!(last.rows.last().unwrap().index, 200);
+        plan.local_paths = true;
+        let folder = plan.page(0)?.header[2].clone();
+        assert!(folder.len() > 1 && folder.ends_with(std::path::MAIN_SEPARATOR));
+        assert!(!pdf_bytes(&plan, 0..n)?.is_empty());
+        write_png(&last, 72., &mut Vec::new())?;
+        assert!(dimensions(&first, MAX_DPI + 1.).is_err());
+        p.page_order = PageOrder::OverThenDown;
+        let over = PagePlan::new(&book, PrintScope::CurrentSheet, Some(&p), None)?;
+        assert_eq!((over.page_at(0, 1), plan.page_at(0, 1)), (1, down));
+        let next = over.page(1)?;
+        assert!(next.cols[0].index > 1 && next.rows[0].index == 1);
+        for (area, error) in [
+            ("A1:XFD1048576", "more than 10000 pages"),
+            ("A1:Z1048576", "the limit is 10000"),
+        ] {
+            p.print_area = vec![range(area)];
+            let plan = PagePlan::new(&book, PrintScope::CurrentSheet, Some(&p), None);
+            let e = plan.err().unwrap().to_string();
+            assert!(e.contains(error), "{e}");
+        }
         Ok(())
     }
 }

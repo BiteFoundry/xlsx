@@ -31,7 +31,9 @@ impl PrintPreviewState {
         book: &'a WorkbookSession,
         build: Option<&'a ChartBuilder<'a>>,
     ) -> Result<PagePlan<'a>> {
-        PagePlan::new(book, self.scope, self.setup.as_deref(), build)
+        let mut plan = PagePlan::new(book, self.scope, self.setup.as_deref(), build)?;
+        plan.local_paths = true;
+        Ok(plan)
     }
     pub fn navigate(&mut self, plan: &PagePlan<'_>, delta: isize) -> Result<PageScene> {
         self.page = self
@@ -174,7 +176,7 @@ pub struct CsvImportDialog {
 }
 impl CsvImportDialog {
     pub fn open(scope: &PathScope, path: &str) -> Result<Self> {
-        let bytes = std::fs::read(scope.resolve(path)?)?;
+        let bytes = read_csv_bounded(&scope.resolve(path)?)?;
         let options = ImportOptions {
             delimiter: Some(detect_delimiter(&bytes)),
             columns: vec![],

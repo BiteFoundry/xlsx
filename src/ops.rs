@@ -589,6 +589,7 @@ impl PathScope {
                     .ok_or_else(|| OpsError::BadRequest(format!("{address} was not edited")))?,
                 recalculated: out.recalculated,
                 calc_chain_removed: out.calc_chain_removed,
+                validation_alerts: out.validation_alerts,
             };
             Ok((bytes, outcome))
         })?;

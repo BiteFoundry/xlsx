@@ -310,6 +310,13 @@ impl WorkbookSession {
             .ok_or_else(|| OpsError::BadRequest("No visible worksheet".into()))?;
         let active_sheet_id = sheet.sheet_id;
         let view = SheetViewState::from(sheet);
+        // The public grid identifies formulas whose cached result is absent.
+        let deferred_recalc = wb.full_calc_on_load()
+            || cached_sheets.values().any(|grid| {
+                grid.cells
+                    .values()
+                    .any(|c| c.value == CellValue::Empty && c.formula.is_some())
+            });
         let position = SessionPosition {
             active_sheet_id,
             selection: view.selection,
@@ -330,12 +337,7 @@ impl WorkbookSession {
             current_state_id: 0,
             next_state_id: 1,
             saved_state_id: 0,
-            // The public grid identifies formulas whose cached result is absent.
-            deferred_recalc: cached_sheets.values().any(|grid| {
-                grid.cells
-                    .values()
-                    .any(|c| c.value == CellValue::Empty && c.formula.is_some())
-            }),
+            deferred_recalc,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             cached_sheets,
@@ -585,7 +587,7 @@ impl WorkbookSession {
             .iter()
             .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
         {
-            self.commit(edits, CalcDiff::default(), opts, after)?;
+            self.commit(edits, Calc::Diff(CalcDiff::default()), opts, after)?;
             if edits.iter().all(preserves_calc) {
                 self.calc = calc;
             }
@@ -623,7 +625,7 @@ impl WorkbookSession {
                 .apply_edits_and_evaluate_with_options(&self.wb, edits, opts)
                 .map_err(evaluation_error)?
         };
-        self.commit(edits, diff, opts, after)?;
+        self.commit(edits, Calc::Diff(diff), opts, after)?;
         self.calc = calc;
         Ok(())
     }
@@ -644,7 +646,12 @@ impl WorkbookSession {
         staged.deferred_recalc = self.deferred_recalc;
         staged.calc = self.calc.take();
         staged.apply_edits(values, Default::default(), after.clone())?;
-        staged.commit(&[format], CalcDiff::default(), Default::default(), after)?;
+        staged.commit(
+            &[format],
+            Calc::Diff(CalcDiff::default()),
+            Default::default(),
+            after,
+        )?;
         let mut entry = staged.undo_stack.pop_front().unwrap();
         entry.paste_format = staged.undo_stack.pop_back().map(Box::new);
         entry.preserves_calc &= entry
@@ -698,16 +705,7 @@ impl WorkbookSession {
         after: SessionPosition,
     ) -> Result<()> {
         self.calc = None;
-        // The engine clears replaced formula caches and schedules full calculation on open.
-        self.commit(
-            edits,
-            CalcDiff {
-                deferred: true,
-                ..Default::default()
-            },
-            opts,
-            after,
-        )
+        self.commit(edits, Calc::Deferred, opts, after)
     }
 
     pub fn recalculate_all(&mut self, opts: EditOptions) -> Result<bool> {
@@ -716,9 +714,10 @@ impl WorkbookSession {
             None => CalcSession::open(&self.wb)?,
         };
         let diff = calc.recalculate_all(&self.wb)?;
-        let changed = !diff.updates.is_empty() || !diff.cleared_spills.is_empty();
+        // Clearing fullCalcOnLoad alone is still a saved, undoable change.
+        let changed = !self.wb.is_calc_noop(&diff);
         if changed {
-            self.commit(&[], diff, opts, self.position.clone())?;
+            self.commit(&[], Calc::Recalc(diff), opts, self.position.clone())?;
         } else {
             self.deferred_recalc = diff.deferred;
         }
@@ -800,12 +799,14 @@ impl WorkbookSession {
     fn commit(
         &mut self,
         edits: &[XlsxEdit],
-        diff: CalcDiff,
+        calc: Calc,
         opts: EditOptions,
         mut position: SessionPosition,
     ) -> Result<()> {
-        if edits.is_empty() && diff.updates.is_empty() && diff.cleared_spills.is_empty() {
-            return Ok(());
+        if let Calc::Diff(d) = &calc {
+            if edits.is_empty() && d.updates.is_empty() && d.cleared_spills.is_empty() {
+                return Ok(());
+            }
         }
         let old_index = self
             .wb
@@ -814,10 +815,13 @@ impl WorkbookSession {
             .iter()
             .position(|s| s.sheet_id == position.active_sheet_id)
             .unwrap_or_default();
-        let batch = self
-            .wb
-            .apply_in_memory(edits, &diff, opts)
-            .map_err(evaluation_error)?;
+        // Refresh and replay use the diff the engine applied, including cleared caches.
+        let (batch, diff) = match calc {
+            Calc::Diff(d) => self.wb.apply_in_memory(edits, &d, opts).map(|b| (b, d)),
+            Calc::Deferred => self.wb.apply_in_memory_deferred(edits, opts),
+            Calc::Recalc(d) => self.wb.apply_in_memory_recalc(&d, opts).map(|b| (b, d)),
+        }
+        .map_err(evaluation_error)?;
         let hidden = self.hidden.clone();
         match &batch.replay {
             BatchReplay::PartDelta { before, after, .. }
@@ -1147,11 +1151,30 @@ impl StyleCache {
     }
 }
 
+/// How [`WorkbookSession::commit`] calculates its batch.
+enum Calc {
+    /// Evaluated by the caller; an empty diff evaluates on the final grid.
+    Diff(CalcDiff),
+    /// Not evaluated: dependent caches are cleared and the workbook recalculates on open.
+    Deferred,
+    /// An explicit full recalculation, which also clears `fullCalcOnLoad`.
+    Recalc(CalcDiff),
+}
+
+/// The one color a fill paints: an explicit `patternType="none"` paints nothing,
+/// any other pattern its foreground, else its background.
+pub fn fill_color(s: &ResolvedStyle) -> Option<&bitefoundry_xlsx::StyleColor> {
+    let f = &s.fill;
+    if f.pattern.as_deref() == Some("none") {
+        return None;
+    }
+    f.fg_color.as_ref().or(f.bg_color.as_ref())
+}
+
 /// Whether a blank cell with this style paints a fill or a border.
 pub fn paints(s: &ResolvedStyle) -> bool {
     let b = &s.border;
-    s.fill.fg_color.is_some()
-        || s.fill.bg_color.is_some()
+    fill_color(s).is_some()
         || [&b.top, &b.bottom, &b.left, &b.right]
             .iter()
             .any(|e| e.style != bitefoundry_xlsx::BorderLineStyle::None)
@@ -1792,8 +1815,7 @@ mod tests {
         assert_eq!(value(&s, 1), CellValue::Number(3.));
     }
 
-    #[test]
-    fn f9_updates_stale_numeric_cache_without_resubmitting_the_formula() {
+    fn formula_book() -> WorkbookSession {
         let mut s = WorkbookSession::blank().unwrap();
         s.apply_edits(
             &[
@@ -1804,17 +1826,96 @@ mod tests {
             s.position.clone(),
         )
         .unwrap();
+        s
+    }
+
+    #[test]
+    fn deferred_edit_clears_the_dependent_cache_until_f9() {
+        let mut s = formula_book();
         s.apply_edits_deferred(&[set(1, EditValue::Number(3.))], OPT, s.position.clone())
             .unwrap();
-        assert!(s.deferred_recalc());
-        assert_eq!(value(&s, 2), CellValue::Number(8.));
+        assert!(s.deferred_recalc() && s.wb.full_calc_on_load());
+        assert_eq!(value(&s, 2), CellValue::Empty);
         assert!(s.recalculate_all(OPT).unwrap());
         assert_eq!(value(&s, 2), CellValue::Number(12.));
         assert!(!s.recalculate_all(OPT).unwrap());
         assert!(s.undo().unwrap() && s.deferred_recalc());
-        assert_eq!(value(&s, 2), CellValue::Number(8.));
+        assert_eq!(value(&s, 2), CellValue::Empty);
         assert!(s.redo().unwrap() && !s.deferred_recalc());
         assert_eq!(value(&s, 2), CellValue::Number(12.));
+    }
+
+    #[test]
+    fn f9_updates_stale_numeric_cache_without_resubmitting_the_formula() {
+        let s = formula_book();
+        // A trusted empty diff leaves B1's cached 8 behind A1 = 3.
+        let (bytes, _) = (s.wb)
+            .apply_edits_with_diff(&[set(1, EditValue::Number(3.))], &CalcDiff::default(), OPT)
+            .unwrap();
+        let mut s = WorkbookSession::load(
+            XlsxWorkbook::from_bytes(bytes, Default::default()).unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!s.deferred_recalc());
+        assert_eq!(value(&s, 2), CellValue::Number(8.));
+        assert!(s.recalculate_all(OPT).unwrap());
+        assert_eq!(value(&s, 2), CellValue::Number(12.));
+        assert!(!s.recalculate_all(OPT).unwrap());
+        assert!(s.undo().unwrap() && !s.deferred_recalc());
+        assert_eq!(value(&s, 2), CellValue::Number(8.));
+        assert!(s.redo().unwrap());
+        assert_eq!(value(&s, 2), CellValue::Number(12.));
+    }
+
+    #[test]
+    fn edit_save_reopen_f9_undo_redo_keeps_file_and_session_in_step() {
+        let saved = |s: &WorkbookSession| {
+            let bytes = s.wb.serialize_working_copy(OPT).unwrap();
+            let wb = XlsxWorkbook::from_bytes(bytes, Default::default()).unwrap();
+            let b1 = wb.read_sheet("Sheet1").unwrap().cells[&(1, 2)]
+                .value
+                .clone();
+            (wb.full_calc_on_load(), b1)
+        };
+        let mut s = formula_book();
+        s.apply_edits_deferred(&[set(1, EditValue::Number(3.))], OPT, s.position.clone())
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deferred.xlsx");
+        s.save_as(&path, Ask).unwrap();
+        let mut s = WorkbookSession::open(&path).unwrap();
+        assert!(s.deferred_recalc() && !s.is_dirty());
+        assert_eq!(saved(&s), (true, CellValue::Empty));
+        assert!(s.recalculate_all(OPT).unwrap());
+        assert_eq!(s.undo_label(), Some("Recalculate"));
+        assert!(!s.deferred_recalc() && s.is_dirty());
+        assert_eq!(saved(&s), (false, CellValue::Number(12.)));
+        assert!(s.undo().unwrap() && s.deferred_recalc() && !s.is_dirty());
+        assert_eq!(value(&s, 2), CellValue::Empty);
+        assert_eq!(saved(&s), (true, CellValue::Empty));
+        assert!(s.redo().unwrap() && !s.deferred_recalc());
+        assert_eq!(value(&s, 2), CellValue::Number(12.));
+        assert_eq!(saved(&s), (false, CellValue::Number(12.)));
+        s.save().unwrap();
+        let s = WorkbookSession::open(&path).unwrap();
+        assert!(!s.deferred_recalc() && !s.wb.full_calc_on_load());
+    }
+
+    #[test]
+    fn f9_with_fresh_caches_still_clears_full_calc_on_load() {
+        let mut s = WorkbookSession::blank().unwrap();
+        s.apply_edits_deferred(&[set(1, EditValue::Number(5.))], OPT, s.position.clone())
+            .unwrap();
+        assert!(s.wb.full_calc_on_load());
+        let undo = s.undo_stack.len();
+        assert!(s.recalculate_all(OPT).unwrap());
+        assert!(!s.wb.full_calc_on_load() && !s.deferred_recalc());
+        assert_eq!(s.undo_stack.len(), undo + 1);
+        assert!(!s.recalculate_all(OPT).unwrap());
+        assert!(s.undo().unwrap() && s.wb.full_calc_on_load());
+        assert!(s.redo().unwrap() && !s.wb.full_calc_on_load());
     }
 
     #[test]
@@ -2209,5 +2310,14 @@ mod tests {
             CellValue::Number(2.)
         );
         Ok(())
+    }
+
+    #[test]
+    fn explicit_none_pattern_paints_nothing() {
+        let mut s = ResolvedStyle::default();
+        s.fill.bg_color = Some(bitefoundry_xlsx::StyleColor::Rgb("FFFF0000".into()));
+        assert!(paints(&s));
+        s.fill.pattern = Some("none".into());
+        assert!(!paints(&s) && fill_color(&s).is_none());
     }
 }

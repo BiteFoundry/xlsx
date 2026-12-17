@@ -76,14 +76,19 @@ pub(crate) fn validate(name: &str, a: &Value, batch: bool) -> Result<Method> {
         }
     }
     fn field(k: &str, v: &Value, p: &Value) -> Result<()> {
-        let valid = match p["type"].as_str() {
+        let is = |t: &Value| match t.as_str() {
             Some("string") => v.is_string(),
             Some("integer") => v.as_u64().is_some(),
             Some("number") => v.is_number(),
             Some("boolean") => v.is_boolean(),
             Some("array") => v.is_array(),
             Some("object") => v.is_object(),
+            Some("null") => v.is_null(),
             _ => true,
+        };
+        let valid = match &p["type"] {
+            Value::Array(types) => types.iter().any(is),
+            t => is(t),
         };
         if !valid || p["enum"].as_array().is_some_and(|e| !e.contains(v)) {
             return Err(bad(format!(
@@ -93,7 +98,7 @@ pub(crate) fn validate(name: &str, a: &Value, batch: bool) -> Result<Method> {
         }
 
         if let Some(props) = p["properties"].as_object() {
-            for (child, item) in v.as_object().unwrap() {
+            for (child, item) in v.as_object().into_iter().flatten() {
                 field(
                     child,
                     item,
@@ -156,7 +161,13 @@ pub(crate) fn execute(
                 summary[key] = value.clone()
             }
         }
-        for key in ["edited", "recalculated", "objects", "skipped_coords"] {
+        for key in [
+            "edited",
+            "recalculated",
+            "validation_alerts",
+            "objects",
+            "skipped_coords",
+        ] {
             if let Some(list) = v[key].as_array() {
                 summary[key] = json!(list.len())
             }

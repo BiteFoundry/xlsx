@@ -239,8 +239,13 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value, max: usize) -> Resul
         match name {
             "inspect" => {
                 let r = selection.unwrap().1;
+                // Only sizes inside the address; truncated says others exist.
+                let cols = s.col_widths.range(r.start.col..=r.end.col);
+                let rows = s.row_heights.range(r.start.row..=r.end.row);
+                let truncated = cols.clone().count() < s.col_widths.len()
+                    || rows.clone().count() < s.row_heights.len();
                 return Ok(
-                    json!({"sheet":s.name,"style":wb.cell_style(&s.name,r.start)?,"merges":s.merges.into_iter().filter(|m|hit(*m)).collect::<Vec<_>>(),"col_widths":s.col_widths,"row_heights":s.row_heights,"freeze":s.freeze,"auto_filters":s.auto_filters,"hyperlinks":wb.hyperlinks(id)?.into_iter().filter(|l|hit(l.range)).collect::<Vec<_>>(),"sheet_protection":wb.sheet_protection(&s.name)?,"workbook_protection":wb.workbook_protection()}),
+                    json!({"sheet":s.name,"style":wb.cell_style(&s.name,r.start)?,"merges":s.merges.into_iter().filter(|m|hit(*m)).collect::<Vec<_>>(),"col_widths":cols.collect::<std::collections::BTreeMap<_,_>>(),"row_heights":rows.collect::<std::collections::BTreeMap<_,_>>(),"truncated":truncated,"freeze":s.freeze,"auto_filters":s.auto_filters,"hyperlinks":wb.hyperlinks(id)?.into_iter().filter(|l|hit(l.range)).collect::<Vec<_>>(),"sheet_protection":wb.sheet_protection(&s.name)?,"workbook_protection":wb.workbook_protection()}),
                 );
             }
             "list-comments" => {

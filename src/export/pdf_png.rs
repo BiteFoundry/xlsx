@@ -5,6 +5,7 @@ use super::{
     scene::{check_rgba_cap, ChartDrawOp::*, ChartTextAlign},
     target, PathScope,
 };
+use crate::ops::session::fill_color;
 use crate::studio::{popovers::measure_mdw, print_preview::color};
 use anyhow::{ensure, Context, Result};
 use bitefoundry_pixel_ui::MAX_SURFACE_RGBA_BYTES;
@@ -20,7 +21,7 @@ use krilla::{
     geom as kg,
     num::NormalizedF32,
     page::PageSettings,
-    paint::{Fill, Stroke},
+    paint::{Fill, Stroke, StrokeDash},
     surface::Surface,
     text::{Font, GlyphId, KrillaGlyph, Tag},
     Data, Document,
@@ -36,6 +37,10 @@ use tiny_skia::{self as sk, PathBuilder, Pixmap, Rect, Transform};
 
 type Rgba = [u8; 4];
 const BLACK: Rgba = [0, 0, 0, 255];
+/// Policy cap on raster resolution.
+pub const MAX_DPI: f64 = 600.;
+/// Rows rendered at once when a page streams in bands.
+const BAND_ROWS: u32 = 1024;
 
 fn embeddable(data: &[u8], index: u32) -> bool {
     use read_fonts::{FontRef, TableProvider};
@@ -96,7 +101,7 @@ fn fill([r, g, b, a]: Rgba) -> Fill {
     }
 }
 impl Sink<'_, '_> {
-    fn path(&mut self, p: &sk::Path, ink: Rgba, width: Option<f32>) {
+    fn path(&mut self, p: &sk::Path, ink: Rgba, width: Option<f32>, dash: &[f32]) {
         match self {
             Self::Pdf(s, _) => {
                 let f = fill(ink);
@@ -106,6 +111,10 @@ impl Sink<'_, '_> {
                         width,
                         paint: f.paint,
                         opacity: f.opacity,
+                        dash: (!dash.is_empty()).then(|| StrokeDash {
+                            array: dash.to_vec(),
+                            offset: 0.,
+                        }),
                         ..Default::default()
                     }));
                 } else {
@@ -124,6 +133,7 @@ impl Sink<'_, '_> {
                         &paint,
                         &sk::Stroke {
                             width,
+                            dash: sk::StrokeDash::new(dash.to_vec(), 0.),
                             ..Default::default()
                         },
                         *t,
@@ -307,9 +317,53 @@ impl Sink<'_, '_> {
                     }
                 };
                 self.run(run, [x, y], ink, clip, fonts, swash)?;
+                let Layout::Cell(s, _) = layout else { continue };
+                let (a, b) = (x.max(clip.left()), (x + w).min(clip.right()));
+                for (on, dy) in [
+                    (s.font.underline, size * 0.12),
+                    (s.font.strike, -size * 0.3),
+                ] {
+                    let at = y + dy;
+                    if on && a < b && clip.top() <= at && at <= clip.bottom() {
+                        let mut p = PathBuilder::new();
+                        p.move_to(a, at);
+                        p.line_to(b, at);
+                        if let Some(p) = p.finish() {
+                            self.path(&p, ink, Some((size / 14.).max(0.5)), &[])
+                        }
+                    }
+                }
             }
             Ok(())
         })
+    }
+
+    /// PDF text turned about the cell center. Raster pages draw it unturned.
+    fn rotated(
+        &mut self,
+        text: &str,
+        clip: Rect,
+        rect: Rect,
+        size: f32,
+        ink: Rgba,
+        degrees: f32,
+    ) -> Result<()> {
+        let (cx, cy) = (rect.x() + rect.width() / 2., rect.y() + rect.height() / 2.);
+        let open = Rect::from_xywh(cx - 1e4, cy - 1e4, 2e4, 2e4).context("invalid cell")?;
+        if let Self::Pdf(s, _) = self {
+            s.push_clip_path(
+                &pdf_path(&PathBuilder::from_rect(clip)),
+                &Default::default(),
+            );
+            s.push_transform(&kg::Transform::from_rotate_at(degrees, cx, cy));
+        }
+        let label = Layout::Label(cx, cy + size * 0.35, ChartTextAlign::Center);
+        self.text(text, open, open, size, ink, label)?;
+        if let Self::Pdf(s, _) = self {
+            s.pop();
+            s.pop();
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Copy)]
@@ -445,7 +499,7 @@ impl Sink<'_, '_> {
                 }
             };
             if let Some(path) = p.finish() {
-                self.path(&path, ink, width)
+                self.path(&path, ink, width, &[])
             }
         }
         match self {
@@ -460,33 +514,15 @@ impl Sink<'_, '_> {
         let bounds =
             Rect::from_xywh(0., 0., page.width_pt, page.height_pt).context("invalid page size")?;
         let m = page.margins_pt;
-        for (value, y) in [
+        for (sections, y) in [
             (&page.header, m.header as f32 + 9.),
             (&page.footer, page.height_pt - m.footer as f32),
         ] {
-            let mut pos = ChartTextAlign::Center;
-            for part in value
-                .replace('\0', "")
-                .replace("&L", "\0L")
-                .replace("&R", "\0R")
-                .replace("&C", "\0C")
-                .split('\0')
-                .enumerate()
-            {
-                let mut s = part.1;
-                if part.0 > 0 {
-                    pos = match s.as_bytes()[0] {
-                        b'L' => ChartTextAlign::Left,
-                        b'R' => ChartTextAlign::Right,
-                        _ => ChartTextAlign::Center,
-                    };
-                    s = &s[1..];
-                }
-                let x = match pos {
-                    ChartTextAlign::Left => m.left as f32,
-                    ChartTextAlign::Right => page.width_pt - m.right as f32,
-                    _ => page.width_pt / 2.,
-                };
+            for (s, (x, pos)) in sections.iter().zip([
+                (m.left as f32, ChartTextAlign::Left),
+                (page.width_pt / 2., ChartTextAlign::Center),
+                (page.width_pt - m.right as f32, ChartTextAlign::Right),
+            ]) {
                 self.text(s, bounds, bounds, 9., BLACK, Layout::Label(x, y, pos))?
             }
         }
@@ -523,8 +559,8 @@ impl Sink<'_, '_> {
         for c in &page.cells {
             let r = c.clip_pt;
             let s = &c.style;
-            if let Some(fill) = s.fill.fg_color.as_ref().and_then(color) {
-                self.path(&PathBuilder::from_rect(r), fill, None)
+            if let Some(fill) = fill_color(s).and_then(color) {
+                self.path(&PathBuilder::from_rect(r), fill, None, &[])
             }
             let (l, t, b, u) = (r.left(), r.top(), r.bottom(), r.right());
             let border = &s.border;
@@ -535,23 +571,47 @@ impl Sink<'_, '_> {
                 (&border.right, [u, t], [u, b], u == c.rect_pt.right()),
             ] {
                 use BorderLineStyle::*;
-                let (ink, w) = match edge.style {
-                    None if page.print_gridlines => ([195, 195, 195, 255], 0.5),
+                let (ink, w, dash): (Rgba, f32, &[f32]) = match edge.style {
+                    None if page.print_gridlines => ([195, 195, 195, 255], 0.5, &[]),
                     None => continue,
                     _ if !visible => continue,
                     other => (
                         edge.color.as_ref().and_then(color).unwrap_or(BLACK),
                         match other {
-                            Thick | Double => 2.,
-                            Medium => 1.5,
+                            Thick => 2.,
+                            Medium | MediumDashed | MediumDashDot | MediumDashDotDot
+                            | SlantDashDot => 1.5,
+                            Double => 0.5,
+                            Hair => 0.25,
                             _ => 0.75,
+                        },
+                        match other {
+                            Dashed | MediumDashed => &[3., 1.5],
+                            Dotted => &[0.75, 0.75],
+                            DashDot | MediumDashDot | SlantDashDot => &[3., 1.5, 0.75, 1.5],
+                            DashDotDot | MediumDashDotDot => &[3., 1.5, 0.75, 1.5, 0.75, 1.5],
+                            _ => &[],
                         },
                     ),
                 };
-                let mut p = PathBuilder::new();
-                p.move_to(from[0], from[1]);
-                p.line_to(to[0], to[1]);
-                self.path(&p.finish().unwrap(), ink, Some(w * scale));
+                let dash: Vec<f32> = dash.iter().map(|d| d * scale).collect();
+                // A double border is two thin lines either side of the edge.
+                let offsets: &[f32] = if edge.style == Double {
+                    &[-0.75, 0.75]
+                } else {
+                    &[0.]
+                };
+                for o in offsets {
+                    let (dx, dy) = if from[1] == to[1] {
+                        (0., o * scale)
+                    } else {
+                        (o * scale, 0.)
+                    };
+                    let mut p = PathBuilder::new();
+                    p.move_to(from[0] + dx, from[1] + dy);
+                    p.line_to(to[0] + dx, to[1] + dy);
+                    self.path(&p.finish().unwrap(), ink, Some(w * scale), &dash);
+                }
             }
             let ink = c
                 .formatted
@@ -565,14 +625,32 @@ impl Sink<'_, '_> {
             } else {
                 11.
             };
-            self.text(
-                &c.formatted.text,
-                r,
-                c.rect_pt,
-                size * scale,
-                ink,
-                Layout::Cell(s, c.numeric),
-            )?;
+            let size = size * scale;
+            let turn = match s.alignment.text_rotation {
+                n @ 1..=90 => -(n as f32),
+                n @ 91..=180 => (n - 90) as f32,
+                _ => 0.,
+            };
+            let aligned = |h| {
+                let mut s = ResolvedStyle::clone(s);
+                s.alignment.horizontal = h;
+                s
+            };
+            if turn != 0. && matches!(self, Self::Pdf(..)) {
+                self.rotated(&c.formatted.text, r, c.rect_pt, size, ink, turn)?;
+            } else if let Some((symbol, amount)) = &c.formatted.accounting_split {
+                // The currency symbol keeps to the left edge, the amount to the right.
+                for (text, h) in [
+                    (symbol, HorizontalAlign::Left),
+                    (amount, HorizontalAlign::Right),
+                ] {
+                    let style = aligned(h);
+                    self.text(text, r, c.rect_pt, size, ink, Layout::Cell(&style, false))?;
+                }
+            } else {
+                let layout = Layout::Cell(s, c.numeric);
+                self.text(&c.formatted.text, r, c.rect_pt, size, ink, layout)?;
+            }
         }
         for c in &page.charts {
             self.chart(c)?
@@ -644,13 +722,17 @@ pub fn dimensions(page: &PageScene, dpi: f64) -> Result<(u32, u32)> {
         );
         Ok(n as u32)
     };
-    ensure!(dpi.is_finite() && dpi > 0., "expected positive finite DPI");
+    ensure!(
+        dpi.is_finite() && dpi > 0. && dpi <= MAX_DPI,
+        "DPI must be above 0 and at most {MAX_DPI}"
+    );
     let (w, h) = (px(page.width_pt)?, px(page.height_pt)?);
     (w as u64)
         .checked_mul(h as u64)
         .and_then(|n| n.checked_mul(4))
         .context("pixel count overflow")?;
-    check_rgba_cap(w, 1)?;
+    // The tallest band `write_png` allocates at once.
+    check_rgba_cap(w, h.min(BAND_ROWS))?;
     Ok((w, h))
 }
 
@@ -684,7 +766,7 @@ pub fn write_png(page: &PageScene, dpi: f64, mut out: impl Write) -> Result<()> 
         enc.set_compression(png::Compression::Fast);
         let mut writer = enc.write_header()?;
         let mut stream = writer.stream_writer()?;
-        let rows = (MAX_SURFACE_RGBA_BYTES / 4 / w as usize).min(1024);
+        let rows = (MAX_SURFACE_RGBA_BYTES / 4 / w as usize).min(BAND_ROWS as usize);
         for y in (0..h).step_by(rows) {
             stream
                 .write_all(&band(page, dpi, w, y, (h - y).min(rows as u32))?.take_demultiplied())?;
