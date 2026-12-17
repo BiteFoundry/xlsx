@@ -381,7 +381,7 @@ pub fn build_chart_scene(
         let kind = chart
             .unsupported_plot
             .clone()
-            .unwrap_or_else(|| format!("3D {:?}", chart.kind));
+            .unwrap_or_else(|| format!("3D {}", super::text_ui::words(&chart.kind)));
         text(
             &mut scene,
             mid,
@@ -1025,8 +1025,8 @@ pub fn chart_text_summary(
         ""
     };
     let mut lines = vec![format!(
-        "{:?}{status} {}",
-        chart.kind,
+        "{}{status} {}",
+        super::text_ui::words(&chart.kind),
         chart.title.as_deref().unwrap_or_default()
     )];
     let visible = wb

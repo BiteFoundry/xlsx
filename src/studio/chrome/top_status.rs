@@ -113,7 +113,9 @@ impl Chrome<'_, '_> {
         self.fill(row, p.chrome_bg);
         self.line(row, false);
         columns(&mut row, 1);
-        let (_, group, leader) = TABS.iter().find(|t| t.0 == view.ribbon_tab).unwrap();
+        let Some((_, group, leader)) = TABS.iter().find(|t| t.0 == view.ribbon_tab) else {
+            return;
+        };
         let tips = view
             .keytips
             .and_then(|k| k.leader)

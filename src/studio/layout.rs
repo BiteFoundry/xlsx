@@ -1,4 +1,4 @@
-use super::geom::StudioUiState;
+use super::geom::{DrawerKind, StudioUiState};
 use ratatui::layout::Rect;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +66,17 @@ impl StudioLayout {
             rail_cols,
         }
     }
+}
+
+/// Rows above a drawer's first item: one per title, and the pixel title takes two.
+pub fn drawer_header_rows(kind: DrawerKind, text_ui: bool) -> u16 {
+    let titles = match kind {
+        DrawerKind::Find => 4,
+        DrawerKind::Files => 5,
+        DrawerKind::Names => 2,
+        _ => 1,
+    };
+    titles + u16::from(!text_ui)
 }
 
 #[test]

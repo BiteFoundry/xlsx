@@ -56,11 +56,22 @@ enum Prompt {
     Warning(Vec<XlsxEdit>, SessionPosition),
     Dirty,
     Apply(Vec<XlsxEdit>),
-    Unhide(u32),
+    /// The hidden sheet of a find match, and whether the jump commits the search.
+    Unhide(u32, bool),
     Overwrite(PathBuf),
     Deferred(Vec<XlsxEdit>, SessionPosition),
 }
 type Draft = (String, usize, bool);
+/// What a modal key leaves behind; the caller owns the modal until then.
+/// It is matched as soon as it returns, so the inline modal costs no allocation.
+#[allow(clippy::large_enum_variant)]
+enum ModalStep {
+    Keep,
+    /// Cancelled: the modal and whatever it was waiting on go.
+    Close,
+    /// Submitted: `next`, or whatever the submission opened, takes the modal's place.
+    Replace(Option<ModalView>),
+}
 
 #[derive(Default)]
 pub(super) struct Input {
@@ -83,6 +94,9 @@ pub(super) struct Input {
     name: Option<DefinedNameInfo>,
     pending: Option<Box<FormatInspector>>,
     burst: PasteBurstDetector,
+    /// Whether the terminal frames real pastes as `Event::Paste`.
+    pub(super) bracketed_paste: bool,
+    composer: kit::HangulComposer,
     pub(super) burst_due: Option<Instant>,
     pub(super) drag_due: Option<Instant>,
     /// When the find query typed so far runs.
@@ -258,10 +272,20 @@ impl StudioApp {
             Event::Key(key) => self.handle_key(key),
             Event::Paste(s) => self.paste(&s),
             Event::Mouse(m) if m.kind == Mouse::Moved => {
+                let hit = self.hits.hit(m.column, m.row);
+                if let Some(ModalView::ThemePicker(t)) = &mut self.ui.modal {
+                    let hover = match hit {
+                        Some(StudioHit::ModalItem(i)) => Some(i),
+                        _ => None,
+                    };
+                    let changed = t.hover != hover;
+                    t.hover = hover;
+                    return flushed || changed;
+                }
                 // Tooltips under a modal would draw over it.
                 let hover = (self.ui.modal.is_none()
                     && matches!(
-                        self.hits.hit(m.column, m.row),
+                        hit,
                         Some(StudioHit::ChartObject(_) | StudioHit::CommentBadge(_))
                     ))
                 .then_some((m.column, m.row));
@@ -270,6 +294,7 @@ impl StudioApp {
                 return flushed || changed;
             }
             Event::Mouse(m) => {
+                self.input.composer.flush();
                 if let Err(e) = self.mouse(m) {
                     self.error(e);
                 }
@@ -282,7 +307,17 @@ impl StudioApp {
                     }
                 }
             }
-            Event::FocusLost | Event::Resize(..) => self.end_drag(),
+            Event::FocusLost => self.end_drag(),
+            Event::Resize(width, height) => {
+                self.end_drag();
+                // Clamp the drawer against the new size, not the last frame's.
+                self.area = ratatui::layout::Rect {
+                    width,
+                    height,
+                    ..self.area
+                };
+                self.drawer_move(0);
+            }
         }
         true
     }
@@ -326,6 +361,21 @@ impl StudioApp {
         if self.input.burst_due.take().is_none() {
             return false;
         }
+        let keys = self.input.burst.keys();
+        let breaks = keys.iter().filter(|k| matches!(k.code, Enter | Char('\t')));
+        // With bracketed paste on, a real paste arrives whole, so one line ending in Enter
+        // is fast typing (`1⏎` over SSH or tmux) and replays as keys outside modals.
+        if self.input.bracketed_paste
+            && self.ui.modal.is_none()
+            && self.ui.keytips.is_none()
+            && breaks.count() == 1
+            && keys.last().is_some_and(|k| k.code == Enter)
+        {
+            for k in mem::take(&mut self.input.burst).into_keys() {
+                self.handle_key(k);
+            }
+            return true;
+        }
         match mem::take(&mut self.input.burst).into_paste_or_keys() {
             Ok(s) => self.paste(&s),
             Err(keys) => {
@@ -368,6 +418,11 @@ impl StudioApp {
     /// Dispatch one already classified keystroke, without unframed paste detection.
     pub fn handle_key(&mut self, key: KeyEvent) {
         if kit::is_actionable_key(key) {
+            // Only text keys continue a syllable; any other key may leave its field.
+            if !matches!(key.code, Char(_) | Backspace) || !(key.modifiers - Mods::SHIFT).is_empty()
+            {
+                self.input.composer.flush();
+            }
             if let Err(e) = self.key(key) {
                 self.error(e);
             }
@@ -437,8 +492,8 @@ impl StudioApp {
             self.paste(&s);
             return Ok(());
         }
-        if shortcut(key) == Some(ViewToggleTextUi) {
-            return self.action(ViewToggleTextUi);
+        if let Some(id @ (ViewToggleTextUi | ViewToggleHangul)) = shortcut(key) {
+            return self.action(id);
         }
         if self.ui.modal.is_some() {
             return self.modal_key(key);
@@ -715,6 +770,7 @@ impl StudioApp {
     }
     pub fn paste(&mut self, s: &str) {
         self.end_drag();
+        self.input.composer.flush();
         let line = s.replace("\r\n", " ").replace(['\r', '\n'], " ");
         if let Some(modal) = &mut self.ui.modal {
             match modal {
@@ -757,7 +813,7 @@ impl StudioApp {
         if self.ui.focus == FocusArea::Drawer
             && self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Find)
         {
-            if let Err(e) = self.search_text(&line, false) {
+            if let Err(e) = self.search_text(&line, None) {
                 self.error(e);
             }
             return;
@@ -837,7 +893,11 @@ impl StudioApp {
         let draft = &self.ui.draft;
         if self.ui.focus == FocusArea::NameBox {
             let target = draft.clone();
-            self.jump(&target)?;
+            if target.trim().is_empty() {
+                self.cancel();
+            } else {
+                self.jump(&target)?;
+            }
         } else if self.ui.mode == EditMode::Ready
             || matches!(&self.ui.mode, EditMode::Edit { original_text, .. } if original_text == draft)
         {
@@ -1444,6 +1504,8 @@ impl StudioApp {
                     self.toasts.info("Halfblock uses text view");
                 } else {
                     self.text_ui ^= true;
+                    // Text and pixel drawers have different header heights.
+                    self.drawer_move(0);
                 }
             }
             ReviewDrawer
@@ -1478,6 +1540,7 @@ impl StudioApp {
             }
             ViewToggleHangul => {
                 self.editor.flush();
+                self.input.composer.flush();
                 self.ui.hangul ^= true;
                 self.editor.hangul = self.ui.hangul;
             }
@@ -1702,9 +1765,12 @@ impl StudioApp {
                 let mut state = ThemePickerState::new(ThemeCatalog { entries }, &current);
                 // Styles from outside the catalog tick no row.
                 state.active_id = current;
+                // A chart tooltip under the card would draw over it.
+                self.input.hover = None;
                 self.ui.modal = Some(ModalView::ThemePicker(Box::new(ThemePickerModal {
                     state,
                     original_styles: self.styles.clone(),
+                    hover: None,
                 })));
             }
         }
@@ -1737,13 +1803,33 @@ impl StudioApp {
         })])
     }
     fn batch(&mut self, edits: Vec<XlsxEdit>) -> Result<()> {
-        if !edits.is_empty() {
-            self.apply(edits, self.position())?;
-        }
-        if self.ui.drawer.is_some() {
+        self.submit(edits).map(drop)
+    }
+    /// Applies `edits`; `false` when a confirmation opened instead. Focus taken from
+    /// the drawer goes back to it once they are committed.
+    fn submit(&mut self, edits: Vec<XlsxEdit>) -> Result<bool> {
+        let drawer = self.ui.focus == FocusArea::Drawer;
+        let done = edits.is_empty() || self.apply(edits, self.position())?;
+        if done && drawer && self.ui.drawer.is_some() {
             self.ui.focus = FocusArea::Drawer;
         }
-        Ok(())
+        Ok(done)
+    }
+    /// Submits a modal's edits; a confirmation they open takes the modal's place.
+    fn submitted(&mut self, edits: Vec<XlsxEdit>) -> Result<ModalStep> {
+        self.submit(edits)?;
+        Ok(ModalStep::Replace(None))
+    }
+    /// Reports a failure once the modal's input is spent, so it is not submitted twice.
+    fn spent(&mut self, result: Result<()>) -> ModalStep {
+        if let Err(e) = result {
+            self.error(e);
+        }
+        ModalStep::Replace(None)
+    }
+    /// Edits a one-line field, composing Hangul while F8 has it on.
+    fn edit_ime(&mut self, buf: &mut String, k: KeyEvent) {
+        kit::edit_line(buf, k, self.ui.hangul.then_some(&mut self.input.composer));
     }
     fn filter(&mut self, owner: FilterOwner, col: u32) -> Result<()> {
         self.input.filter_index = 0;
@@ -1890,7 +1976,10 @@ impl StudioApp {
         ui.mouse_captured = self.ui.mouse_captured;
         self.generation += 1;
         self.ui = ui;
-        self.input = Input::default();
+        self.input = Input {
+            bracketed_paste: self.input.bracketed_paste,
+            ..Input::default()
+        };
         self.toasts.clear();
     }
     fn path_input(&mut self, open: bool) {
@@ -1913,7 +2002,10 @@ impl StudioApp {
             Ok(_) => {
                 self.toasts.success("Saved");
                 self.remember(true);
-                self.proceed()?;
+                // The save stands: a failed transition after it is reported, not retried.
+                if let Err(e) = self.proceed() {
+                    self.error(e);
+                }
             }
             Err(SessionError::NeedsPath) => self.path_input(false),
             Err(SessionError::NeedsOverwriteConfirm(name)) => self.confirm(
@@ -1935,11 +2027,44 @@ impl StudioApp {
         Ok(())
     }
     fn modal_key(&mut self, k: KeyEvent) -> Result<()> {
+        let Some(mut modal) = self.ui.modal.take() else {
+            return Ok(());
+        };
+        match self.modal_step(&mut modal, k) {
+            Ok(ModalStep::Keep) => self.ui.modal = Some(modal),
+            Ok(ModalStep::Replace(next)) => {
+                if next.is_some() {
+                    self.ui.modal = next;
+                }
+            }
+            Ok(ModalStep::Close) => {
+                self.input.unhide.clear();
+                self.input.leave = None;
+                // A declined paste does not keep its cut waiting.
+                if matches!(
+                    self.input.prompt.take(),
+                    Some(Prompt::Warning(..) | Prompt::Deferred(..))
+                ) {
+                    if let Some(c) = self.input.clip.as_mut().filter(|c| c.has_pending_cut()) {
+                        c.cancel();
+                        self.ui.clipboard_marker = None;
+                    }
+                }
+            }
+            // Edits are built from copies, so a failed submit keeps what was typed.
+            Err(e) => {
+                self.ui.modal.get_or_insert(modal);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    fn modal_step(&mut self, modal: &mut ModalView, k: KeyEvent) -> Result<ModalStep> {
         use kit::{
             ConfirmOutcome, ContextMenuOutcome, ListModalOutcome, PaletteOutcome, PathInputOutcome,
         };
+        use ModalStep::{Close, Keep, Replace};
         use ModalView::*;
-        let mut modal = self.ui.modal.take().unwrap();
         let sheet_id = self.session.position.active_sheet_id;
         let active = self.ui.view.selection.active;
         let range = self.ui.view.selection.range;
@@ -1947,55 +2072,74 @@ impl StudioApp {
         let advance = |index: usize, len: usize| {
             (index as isize + step).rem_euclid(len.max(1) as isize) as usize
         };
-        let close = match &mut modal {
+        Ok(match modal {
             Confirm(c) => {
                 if matches!(self.input.prompt, Some(Prompt::Dirty))
                     && (k.modifiers - Mods::SHIFT).is_empty()
                     && matches!(k.code, Char('s' | 'S' | 'd' | 'D'))
                 {
                     self.input.prompt = None;
-                    return if matches!(k.code, Char('d' | 'D')) {
+                    let done = if matches!(k.code, Char('d' | 'D')) {
                         self.proceed()
                     } else {
                         self.save(None, OverwritePolicy::Ask)
                     };
+                    return Ok(self.spent(done));
                 }
                 match c.handle_key(k) {
-                    ConfirmOutcome::Confirmed => match self.input.prompt.take().unwrap() {
-                        Prompt::Macro(path) => return self.save(Some(path), OverwritePolicy::Ask),
-                        Prompt::Warning(edits, after) => {
-                            self.apply_checked(edits, after, false)?;
-                            return Ok(());
-                        }
-                        Prompt::Apply(edits) => {
-                            self.batch(edits)?;
-                            if self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Find) {
-                                self.ui.find_state.refresh(&self.session)?;
+                    // The prompt is spent either way: a failed retry is reported, not re-asked.
+                    ConfirmOutcome::Confirmed => {
+                        let Some(prompt) = self.input.prompt.take() else {
+                            return Ok(Close);
+                        };
+                        let done = match prompt {
+                            Prompt::Macro(path) => self.save(Some(path), OverwritePolicy::Ask),
+                            Prompt::Warning(edits, after) => {
+                                self.apply_checked(edits, after, false).map(drop)
                             }
-                            return Ok(());
-                        }
-                        Prompt::Unhide(id) => {
-                            self.batch(vec![
-                                pop::unhide_sheet(&self.session.view_meta(), id).unwrap()
-                            ])?;
-                            return self.find_jump();
-                        }
-                        Prompt::Dirty => return self.save(None, OverwritePolicy::Ask),
-                        Prompt::Overwrite(path) => {
-                            return self.save(Some(path), OverwritePolicy::Confirmed)
-                        }
-                        Prompt::Deferred(edits, after) => {
-                            self.apply_checked(edits, after, true)?;
-                            return Ok(());
-                        }
-                    },
-                    ConfirmOutcome::Cancelled => true,
-                    ConfirmOutcome::Ignored => false,
+                            Prompt::Apply(edits) => self.batch(edits).and_then(|()| {
+                                if self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Find) {
+                                    self.ui.find_state.refresh(&self.session)?;
+                                }
+                                Ok(())
+                            }),
+                            Prompt::Unhide(id, commit) => {
+                                let edits = pop::unhide_sheet(&self.session.view_meta(), id);
+                                self.batch(edits.into_iter().collect())
+                                    .and_then(|()| self.find_jump(commit))
+                            }
+                            Prompt::Dirty => self.save(None, OverwritePolicy::Ask),
+                            Prompt::Overwrite(path) => {
+                                self.save(Some(path), OverwritePolicy::Confirmed)
+                            }
+                            Prompt::Deferred(edits, after) => {
+                                self.apply_checked(edits, after, true).map(drop)
+                            }
+                        };
+                        self.spent(done)
+                    }
+                    ConfirmOutcome::Cancelled => Close,
+                    ConfirmOutcome::Ignored => Keep,
                 }
+            }
+            PathInput(s)
+                if self.ui.hangul
+                    && (k.code == Backspace || kit::printable_text_char(k).is_some()) =>
+            {
+                self.edit_ime(
+                    if s.field == 1 {
+                        &mut s.caption
+                    } else {
+                        &mut s.path
+                    },
+                    k,
+                );
+                Keep
             }
             PathInput(s) => match s.handle_key(k) {
                 PathInputOutcome::Submitted { path, .. } if s.require_existing_file => {
-                    return self.choose_file(path);
+                    self.choose_file(path)?;
+                    Replace(None)
                 }
                 PathInputOutcome::Submitted { path, .. } => {
                     let path = ops::PathScope::default().resolve_path(&path)?;
@@ -2005,75 +2149,90 @@ impl StudioApp {
                             "Save as .xlsx?",
                             "The destination format may lose macros.".into(),
                         );
-                        return Ok(());
+                    } else {
+                        self.save(Some(path), OverwritePolicy::Ask)?;
                     }
-                    return self.save(Some(path), OverwritePolicy::Ask);
+                    Replace(None)
                 }
-                PathInputOutcome::Closed => true,
-                _ => false,
+                PathInputOutcome::Closed => Close,
+                _ => Keep,
             },
             List(s) => match s.handle_key(k) {
                 ListModalOutcome::Activated(i) if !self.input.unhide.is_empty() => {
-                    let id = mem::take(&mut self.input.unhide)[i];
-                    return self.batch(vec![
-                        pop::unhide_sheet(&self.session.view_meta(), id).unwrap()
-                    ]);
+                    let id = self.input.unhide.get(i).copied();
+                    let edit = id.and_then(|id| pop::unhide_sheet(&self.session.view_meta(), id));
+                    self.batch(edit.into_iter().collect())?;
+                    self.input.unhide.clear();
+                    Replace(None)
                 }
                 ListModalOutcome::Activated(0) => {
                     self.path_input(false);
-                    return Ok(());
+                    Replace(None)
                 }
-                ListModalOutcome::Activated(_) => return self.guard(Leave::Reload),
-                ListModalOutcome::Closed => true,
-                _ => false,
+                ListModalOutcome::Activated(_) => {
+                    self.guard(Leave::Reload)?;
+                    Replace(None)
+                }
+                ListModalOutcome::Closed => Close,
+                _ => Keep,
             },
             Palette(s) => match s.handle_key(k) {
-                PaletteOutcome::Selected(i) => return self.action(WAVE4_ACTIONS[i].id),
-                PaletteOutcome::Closed => true,
-                _ => false,
+                PaletteOutcome::Selected(i) => {
+                    let done = self.action(WAVE4_ACTIONS[i].id);
+                    self.spent(done)
+                }
+                PaletteOutcome::Closed => Close,
+                _ => Keep,
             },
             ContextMenu(s) => match s.handle_key(k) {
-                ContextMenuOutcome::Selected(i) => return self.action(self.input.menu[i]),
-                ContextMenuOutcome::Closed => true,
-                _ => false,
+                ContextMenuOutcome::Selected(i) => {
+                    let done = self.action(self.input.menu[i]);
+                    self.spent(done)
+                }
+                ContextMenuOutcome::Closed => Close,
+                _ => Keep,
             },
-            // Esc cancels at once, even with a filter typed; outside clicks arrive as Esc.
-            ThemePicker(t) if k.code == Esc => {
-                self.set_styles(t.original_styles.clone());
-                true
-            }
-            ThemePicker(t) => {
-                let outcome = t.state.handle_key(k);
-                let confirmed = matches!(outcome, ThemePickerOutcome::Confirmed(_));
-                if confirmed || matches!(outcome, ThemePickerOutcome::PreviewChanged(_)) {
-                    if let Some(styles) = highlighted(&t.state) {
-                        self.set_styles(styles);
+            ThemePicker(t) => match t.state.handle_key(k) {
+                // The first Esc clears a typed filter; the next one cancels.
+                ThemePickerOutcome::Cancelled { .. } => {
+                    self.set_styles(t.original_styles.clone());
+                    Close
+                }
+                outcome => {
+                    let confirmed = matches!(outcome, ThemePickerOutcome::Confirmed(_));
+                    if confirmed || matches!(outcome, ThemePickerOutcome::PreviewChanged(_)) {
+                        if let Some(styles) = highlighted(&t.state) {
+                            self.set_styles(styles);
+                        }
+                    }
+                    if confirmed {
+                        Close
+                    } else {
+                        Keep
                     }
                 }
-                confirmed
-            }
+            },
             QuickPopover(_, _) if k.code == Esc => {
-                self.ui.modal = self.input.pending.take().map(FormatInspector);
-                return Ok(());
+                Replace(self.input.pending.take().map(FormatInspector))
             }
-            _ if k.code == Esc => true,
+            _ if k.code == Esc => Close,
             _ => {
-                match &mut modal {
+                match modal {
                     Input(action, text) => {
                         if k.code == Enter {
                             if *action == ImportCsv {
-                                self.ui.modal = Some(CsvImportDialog(
+                                return Ok(Replace(Some(CsvImportDialog(
                                     print::CsvImportDialog::open(&Default::default(), text)?,
-                                ));
-                                return Ok(());
+                                ))));
                             }
                             if *action == SheetRename {
-                                return self.batch(vec![pop::rename_sheet(sheet_id, text.clone())]);
+                                return self
+                                    .submitted(vec![pop::rename_sheet(sheet_id, text.clone())]);
                             }
                             let (name, formula) = text
                                 .split_once('=')
                                 .ok_or_else(|| anyhow!("Use name=Sheet!A1"))?;
-                            let mut entry = self.input.name.take().unwrap_or(DefinedNameInfo {
+                            let mut entry = self.input.name.clone().unwrap_or(DefinedNameInfo {
                                 name: String::new(),
                                 formula: String::new(),
                                 hidden: false,
@@ -2086,9 +2245,11 @@ impl StudioApp {
                             entry.name = name.into();
                             entry.formula = formula.into();
                             edits.push(NamesState::set(entry));
-                            return self.batch(edits);
+                            self.batch(edits)?;
+                            self.input.name = None;
+                            return Ok(Replace(None));
                         } else {
-                            kit::edit_line(text, k, None);
+                            self.edit_ime(text, k);
                         }
                     }
                     QuickPopover(q, id) => match k.code {
@@ -2097,21 +2258,24 @@ impl StudioApp {
                             let mut f = self
                                 .input
                                 .pending
-                                .take()
+                                .clone()
                                 .unwrap_or_else(|| Box::new(self.inspector()));
                             q.choose(&mut f, sheet_id, self.ui.view.selection.active);
                             if *id == FormatCells {
-                                self.ui.modal = Some(FormatInspector(f));
-                                return Ok(());
+                                self.input.pending = None;
+                                return Ok(Replace(Some(FormatInspector(f))));
                             }
-                            self.input.recent = f.recent.clone();
-                            if *id == SheetTabColor {
-                                if let Some(pop::QuickItem::Color(c)) = q.items.get(q.selected) {
-                                    return self
-                                        .batch(vec![pop::set_tab_color(sheet_id, c.clone())]);
+                            let edits = match q.items.get(q.selected) {
+                                Some(pop::QuickItem::Color(c)) if *id == SheetTabColor => {
+                                    vec![pop::set_tab_color(sheet_id, c.clone())]
                                 }
+                                _ => f.build_edits(sheet_id, &self.ui.view.selection),
+                            };
+                            if self.submit(edits)? {
+                                self.input.recent = f.recent.clone();
                             }
-                            return self.batch(f.build_edits(sheet_id, &self.ui.view.selection));
+                            self.input.pending = None;
+                            return Ok(Replace(None));
                         }
                         _ => {}
                     },
@@ -2121,8 +2285,10 @@ impl StudioApp {
                         Down => f.next_field(),
                         Up => f.prev_field(),
                         Enter => {
-                            self.input.recent = f.recent.clone();
-                            return self.batch(f.build_edits(sheet_id, &self.ui.view.selection));
+                            if self.submit(f.build_edits(sheet_id, &self.ui.view.selection))? {
+                                self.input.recent = f.recent.clone();
+                            }
+                            return Ok(Replace(None));
                         }
                         Left | Right | Char(' ') => {
                             let field = f.focused();
@@ -2149,16 +2315,14 @@ impl StudioApp {
                                         Field::Horizontal | Field::Vertical => Quick::Alignment,
                                         _ => {
                                             f.toggle(field);
-                                            self.ui.modal = Some(modal);
-                                            return Ok(());
+                                            return Ok(Keep);
                                         }
                                     };
-                                    if let FormatInspector(f) = modal {
+                                    let next = QuickPopover(self.quick(kind), FormatCells);
+                                    if let FormatInspector(f) = mem::replace(modal, next) {
                                         self.input.pending = Some(f);
                                     }
-                                    self.ui.modal =
-                                        Some(QuickPopover(self.quick(kind), FormatCells));
-                                    return Ok(());
+                                    return Ok(Keep);
                                 }
                             }
                         }
@@ -2179,7 +2343,7 @@ impl StudioApp {
                             }
                         }
                         Delete => s.remove_key(),
-                        Enter => return self.batch(vec![s.build_edit()]),
+                        Enter => return self.submitted(vec![s.build_edit()]),
                         _ => {}
                     },
                     AutoFilterPopover(f) => {
@@ -2197,16 +2361,19 @@ impl StudioApp {
                                 }
                             }
                             Delete => f.clear_column(),
-                            Enter => return self.batch(vec![f.build_edit(sheet_id)]),
+                            Enter => return self.submitted(vec![f.build_edit(sheet_id)]),
                             _ => {
-                                kit::edit_line(&mut f.search, k, None);
                                 *idx = 0;
+                                self.edit_ime(&mut f.search, k);
                             }
                         }
                     }
                     PasteSpecial(mode) => match k.code {
                         Up | Down => *mode = PASTES[advance(*mode as usize, PASTES.len())],
-                        Enter => return self.paste_table(None, *mode),
+                        Enter => {
+                            self.paste_table(None, *mode)?;
+                            return Ok(Replace(None));
+                        }
                         _ => {}
                     },
                     ErrorInspector(e) => match k.code {
@@ -2215,12 +2382,12 @@ impl StudioApp {
                             if let Some(hit) = e.errors.get(e.selected) {
                                 self.goto(hit.sheet_id, hit.coord)
                             }
-                            return Ok(());
+                            return Ok(Replace(None));
                         }
                         _ => {}
                     },
                     Help(h) => match k.code {
-                        Enter | F(1) | Char('q') => return Ok(()),
+                        Enter | F(1) | Char('q') => return Ok(Replace(None)),
                         Down => h.scroll += 1,
                         Up => h.scroll = h.scroll.saturating_sub(1),
                         _ => {}
@@ -2266,7 +2433,7 @@ impl StudioApp {
                                     }),
                                 )
                             }
-                            Enter => return Ok(()),
+                            Enter => return Ok(Replace(None)),
                             _ => None,
                         };
                         if let Some(e) = edit {
@@ -2277,13 +2444,19 @@ impl StudioApp {
                                     0
                                 },
                             );
-                            self.batch(vec![e])?;
-                            *d = rules::CfRulesManager::open(&self.session, sheet_id)?;
+                            if !self.submit(vec![e])? {
+                                return Ok(Replace(None));
+                            }
+                            // Committed: a failed re-read closes the stale list instead.
+                            match rules::CfRulesManager::open(&self.session, sheet_id) {
+                                Ok(fresh) => *d = fresh,
+                                Err(e) => return Ok(self.spent(Err(e))),
+                            }
                             d.selected = i.min(d.rules.len().saturating_sub(1));
                         }
                     }
                     ValidationEditor(d) => match k.code {
-                        Delete => return self.batch(d.delete().into_iter().collect()),
+                        Delete => return self.submitted(d.delete().into_iter().collect()),
                         Tab => {
                             d.rule.error_style = match d.rule.error_style {
                                 ValidationAlert::Stop => ValidationAlert::Warning,
@@ -2292,21 +2465,25 @@ impl StudioApp {
                             }
                         }
                         Enter => {
-                            if d.rule.kind == ValidationKind::List {
-                                let f = d.rule.formula1.get_or_insert_default();
+                            let mut rule = d.rule.clone();
+                            if rule.kind == ValidationKind::List {
+                                let f = rule.formula1.get_or_insert_default();
                                 if f.contains(',') || !(f.contains(':') || f.starts_with('=')) {
                                     *f = format!("\"{f}\"")
                                 }
                             }
-                            return self.batch(vec![d.save()]);
+                            let sheet_id = d.sheet_id;
+                            return self.submitted(vec![rules::ValidationEditor {
+                                sheet_id,
+                                rule,
+                            }
+                            .save()]);
                         }
-                        _ => {
-                            kit::edit_line(d.rule.formula1.get_or_insert_default(), k, None);
-                        }
+                        _ => self.edit_ime(d.rule.formula1.get_or_insert_default(), k),
                     },
                     ValidationDropdown(d) => {
                         if let Some(value) = d.key(k.code) {
-                            return self.batch(vec![XlsxEdit::Set {
+                            return self.submitted(vec![XlsxEdit::Set {
                                 sheet_id,
                                 coord: active,
                                 value,
@@ -2314,8 +2491,8 @@ impl StudioApp {
                         }
                     }
                     CommentEditor(d) => match k.code {
-                        Delete => return self.batch(d.delete().into_iter().collect()),
-                        F(4) => return self.batch(d.resolve(true).into_iter().collect()),
+                        Delete => return self.submitted(d.delete().into_iter().collect()),
+                        F(4) => return self.submitted(d.resolve(true).into_iter().collect()),
                         Enter => {
                             let t = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)?
@@ -2325,34 +2502,33 @@ impl StudioApp {
                                 false,
                             )
                             .unwrap_or_default();
-                            return self.batch(vec![d.save(format!(
+                            return self.submitted(vec![d.save(format!(
                                 "{date}T{:02}:{:02}:{:02}Z",
                                 t / 3600 % 24,
                                 t / 60 % 60,
                                 t % 60
                             ))?]);
                         }
-                        _ => {
-                            kit::edit_line(&mut d.text, k, None);
-                        }
+                        _ => self.edit_ime(&mut d.text, k),
                     },
                     HyperlinkEditor(d) => match k.code {
-                        Delete => return self.batch(vec![d.delete()]),
+                        Delete => return self.submitted(vec![d.delete()]),
                         Enter => {
+                            let (sheet_id, link) = (d.sheet_id, d.link.clone());
+                            let mut d = review::HyperlinkEditor { sheet_id, link };
                             let dest = d.link.target.take().unwrap_or_default();
                             let internal = dest.starts_with('#')
                                 || dest.contains('!') && !dest.contains("://");
                             d.set_destination(dest.trim_start_matches('#').into(), internal);
-                            return self.batch(vec![d.save()?]);
+                            return self.submitted(vec![d.save()?]);
                         }
-                        _ => {
-                            kit::edit_line(d.link.target.get_or_insert_default(), k, None);
-                        }
+                        _ => self.edit_ime(d.link.target.get_or_insert_default(), k),
                     },
                     ProtectionDialog(d) => match k.code {
                         Char('s') => d.sheet.protected ^= true,
                         Char('w') => d.workbook.lock_structure ^= true,
                         Enter => {
+                            let mut d = d.clone();
                             d.confirm_unprotect = true;
                             let (edits, opts) = d.edits()?;
                             if !edits.is_empty() {
@@ -2360,7 +2536,7 @@ impl StudioApp {
                                 self.session.apply_edits(&edits, opts, self.position())?;
                                 self.restore_position(sheet_id, &edits)
                             }
-                            return Ok(());
+                            return Ok(Replace(None));
                         }
                         _ => {}
                     },
@@ -2379,17 +2555,24 @@ impl StudioApp {
                             };
                         }
                         Enter => {
-                            self.batch(vec![d.save()?])?;
-                            self.ui.selected_chart = if d.chart.id.is_empty() {
-                                self.session.charts(sheet_id)?.last().map(|c| c.id.clone())
+                            if !self.submit(vec![d.save()?])? {
+                                return Ok(Replace(None));
+                            }
+                            // Committed: a failed re-read is reported, never resubmitted.
+                            let id = if d.chart.id.is_empty() {
+                                self.session
+                                    .charts(sheet_id)
+                                    .map(|c| c.last().map(|c| c.id.clone()))
                             } else {
-                                Some(d.chart.id.clone())
+                                Ok(Some(d.chart.id.clone()))
                             };
-                            return Ok(());
+                            match id {
+                                Ok(id) => self.ui.selected_chart = id,
+                                Err(e) => self.error(e.into()),
+                            }
+                            return Ok(Replace(None));
                         }
-                        _ => {
-                            kit::edit_line(d.chart.title.get_or_insert_default(), k, None);
-                        }
+                        _ => self.edit_ime(d.chart.title.get_or_insert_default(), k),
                     },
                     PrintPreview(p) => {
                         let build = super::chart_builder(&self.session);
@@ -2400,11 +2583,10 @@ impl StudioApp {
                             }
                             Char('p' | 'a') if k.modifiers.is_empty() => {
                                 self.print_temps.push(p.print(&plan, k.code == Char('a'))?);
-                                return Ok(());
+                                return Ok(Replace(None));
                             }
                             Char('e') | Enter => {
-                                self.ui.modal = Some(ExportDialog(p.export()));
-                                return Ok(());
+                                return Ok(Replace(Some(ExportDialog(p.export()))))
                             }
                             _ => {}
                         }
@@ -2432,40 +2614,21 @@ impl StudioApp {
                                 Some(&super::chart_builder(&self.session)),
                             )?;
                             self.toasts.success("Exported");
-                            return Ok(());
+                            return Ok(Replace(None));
                         }
-                        _ => {
-                            kit::edit_line(&mut d.path, k, None);
-                        }
+                        _ => self.edit_ime(&mut d.path, k),
                     },
                     CsvImportDialog(d) => {
                         if k.code == Enter {
                             self.session.position = self.position();
-                            return self.batch(d.edits(&self.session)?);
+                            return self.submitted(d.edits(&self.session)?);
                         }
                     }
                     _ => unreachable!(),
                 }
-                false
+                Keep
             }
-        };
-        if !close {
-            self.ui.modal = Some(modal);
-            return Ok(());
-        }
-        self.input.unhide.clear();
-        self.input.leave = None;
-        // A declined paste does not keep its cut waiting.
-        if matches!(
-            self.input.prompt.take(),
-            Some(Prompt::Warning(..) | Prompt::Deferred(..))
-        ) {
-            if let Some(c) = self.input.clip.as_mut().filter(|c| c.has_pending_cut()) {
-                c.cancel();
-                self.ui.clipboard_marker = None;
-            }
-        }
-        Ok(())
+        })
     }
 
     fn goto(&mut self, id: u32, c: CellCoord) {
@@ -2473,11 +2636,18 @@ impl StudioApp {
         self.ui.view.selection = CellSelection::single(c);
         self.reveal();
     }
-    fn find_jump(&mut self) -> Result<()> {
+    /// Goes to the active match. A committed jump stays put when the drawer closes;
+    /// F3 browsing still returns to where the search began.
+    fn find_jump(&mut self, commit: bool) -> Result<()> {
         match self.ui.find_state.jump_target(&self.session) {
-            Some(JumpTarget::Visible(id, c)) => self.goto(id, c),
+            Some(JumpTarget::Visible(id, c)) => {
+                self.goto(id, c);
+                if commit {
+                    self.ui.find_state.restore_pre_search();
+                }
+            }
             Some(JumpTarget::Hidden(id, name)) => {
-                self.confirm(Prompt::Unhide(id), "Unhide sheet?", name)
+                self.confirm(Prompt::Unhide(id, commit), "Unhide sheet?", name)
             }
             None => {}
         }
@@ -2495,19 +2665,21 @@ impl StudioApp {
             d.selected = f.active_idx;
             self.drawer_move(0);
         }
-        self.find_jump()
+        self.find_jump(false)
     }
-    fn search_text(&mut self, s: &str, back: bool) -> Result<()> {
+    /// Adds pasted `s`, or edits with `key`, in the active find field.
+    fn search_text(&mut self, s: &str, key: Option<KeyEvent>) -> Result<()> {
         let f = &mut self.ui.find_state;
         let text = if f.replace_tab {
             &mut f.replacement
         } else {
             &mut f.query
         };
-        if back {
-            text.pop();
-        } else {
-            text.push_str(s);
+        match key {
+            Some(k) => {
+                kit::edit_line(text, k, self.ui.hangul.then_some(&mut self.input.composer));
+            }
+            None => text.push_str(s),
         }
         if !f.replace_tab {
             // Keys typed within 50 ms share one search; without an event loop it runs now.
@@ -2546,7 +2718,8 @@ impl StudioApp {
             (DrawerKind::Files, Backspace | Char(_))
                 if k.code == Backspace || kit::printable_text_char(k).is_some() =>
             {
-                kit::edit_line(self.ui.file_query.get_or_insert_default(), k, None);
+                let composer = self.ui.hangul.then_some(&mut self.input.composer);
+                kit::edit_line(self.ui.file_query.get_or_insert_default(), k, composer);
                 self.refresh_files(None)?;
             }
             (DrawerKind::Find, Tab | BackTab) => self.ui.find_state.replace_tab ^= true,
@@ -2562,9 +2735,10 @@ impl StudioApp {
                 }
                 self.confirm(Prompt::Apply(p.edits), "Replace all", msg);
             }
-            (DrawerKind::Find, Backspace) => self.search_text("", true)?,
-            (DrawerKind::Find, Char(c)) if kit::printable_text_char(k).is_some() => {
-                self.search_text(&c.to_string(), false)?
+            (DrawerKind::Find, Backspace | Char(_))
+                if k.code == Backspace || kit::printable_text_char(k).is_some() =>
+            {
+                self.search_text("", Some(k))?
             }
             (DrawerKind::Names, Insert | F(2) | Char('+' | 'e')) => {
                 self.input.name = self
@@ -2737,6 +2911,7 @@ impl StudioApp {
         Ok(())
     }
     fn drawer_move(&mut self, delta: isize) {
+        let rows = StudioLayout::compute(self.area, &self.ui).grid.height;
         if let Some(d) = &mut self.ui.drawer {
             let count = match d.kind {
                 DrawerKind::Files => self.ui.file_entries.len(),
@@ -2753,8 +2928,8 @@ impl StudioApp {
                 .selected
                 .saturating_add_signed(delta)
                 .min(count.saturating_sub(1));
-            let header = if d.kind == DrawerKind::Files { 6 } else { 2 };
-            let visible = self.geom.area.height.saturating_sub(header).max(1) as usize;
+            let header = super::layout::drawer_header_rows(d.kind, self.text_ui);
+            let visible = rows.saturating_sub(header).max(1) as usize;
             d.offset = d
                 .offset
                 .min(d.selected)
@@ -2768,7 +2943,7 @@ impl StudioApp {
         if d.kind == DrawerKind::Find && self.input.search_due.is_some() {
             // The listed matches are stale: search now and go to the first match.
             self.flush_search()?;
-            return self.find_jump();
+            return self.find_jump(true);
         }
         let Some(d) = &mut self.ui.drawer else {
             return Ok(());
@@ -2776,7 +2951,7 @@ impl StudioApp {
         d.selected = i;
         if d.kind == DrawerKind::Find {
             self.ui.find_state.active_idx = i;
-            return self.find_jump();
+            return self.find_jump(true);
         }
         if d.kind == DrawerKind::Names {
             if let Some(n) = self.ui.names_state.names.get(i) {
@@ -2907,6 +3082,12 @@ impl StudioApp {
             }
             let code = match hit {
                 Some(ModalArea) => return Ok(()),
+                Some(ModalFilter) => {
+                    if let ModalView::ThemePicker(t) = modal {
+                        t.state.filter_active = true;
+                    }
+                    return Ok(());
+                }
                 Some(FormatTab(i)) => {
                     if let ModalView::FormatInspector(f) = modal {
                         while f.tab != i {
@@ -2961,7 +3142,17 @@ impl StudioApp {
                     Enter
                 }
                 Some(ConfirmYes) => Enter,
-                _ => Esc,
+                // An outside click cancels the picker at once, even with a filter typed.
+                _ => match modal {
+                    ModalView::ThemePicker(t) => {
+                        let _ = t.state.cancel();
+                        let styles = t.original_styles.clone();
+                        self.ui.modal = None;
+                        self.set_styles(styles);
+                        return Ok(());
+                    }
+                    _ => Esc,
+                },
             };
             return self.modal_key(plain(code));
         }
@@ -3220,6 +3411,7 @@ impl StudioApp {
             RibbonOverflow => return self.action(ViewCommandPalette),
             NameBox => return self.action(EditFocusNameBox),
             FormulaBar => {
+                let was_formula = self.ui.focus == FocusArea::FormulaBar;
                 if self.ui.focus == FocusArea::NameBox {
                     self.cancel();
                 }
@@ -3229,6 +3421,10 @@ impl StudioApp {
                 self.ui.focus = FocusArea::FormulaBar;
                 if let Some(r) = self.hits.find_rect(|h| *h == FormulaBar) {
                     self.return_to_origin();
+                    // The bar opens unscrolled, so the click is measured from its start.
+                    if !was_formula {
+                        self.editor.caret = 0;
+                    }
                     self.editor.click(&self.ui.draft, r, x, y, r.height > 1);
                     self.formula();
                 }

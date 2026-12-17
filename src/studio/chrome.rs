@@ -216,7 +216,13 @@ pub fn render_top(
     };
     let mut rest = area;
     let layout = view.layout;
-    bar.title(rows(&mut rest, layout.title_rows), view);
+    let title = rows(&mut rest, layout.title_rows);
+    // A collapsed ribbon shows its keytips in the title row while a leader is down.
+    if layout.ribbon_rows == 0 && view.keytips.and_then(|k| k.leader).is_some() {
+        bar.ribbon(title, view);
+    } else {
+        bar.title(title, view);
+    }
     if layout.ribbon_rows > 0 {
         bar.ribbon(rows(&mut rest, layout.ribbon_rows), view);
     }
