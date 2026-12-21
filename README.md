@@ -4,6 +4,12 @@
 
 [![BiteFoundry/xlsx MCP server](https://glama.ai/mcp/servers/BiteFoundry/xlsx/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/xlsx)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://bitefoundry.dev/assets/demos/xlsx-dark.avif?v=20261221-4" type="image/avif">
+  <source media="(prefers-color-scheme: light)" srcset="https://bitefoundry.dev/assets/demos/xlsx-light.avif?v=20261221-4" type="image/avif">
+  <img alt="BiteFoundry xlsx v0.5.0 Terminal Spreadsheet Studio Demo" src="https://bitefoundry.dev/assets/demos/xlsx.gif?v=20261221-4">
+</picture>
+
 ## Install
 
 ```sh
