@@ -773,7 +773,7 @@ fn build_demo_workbook(path: &Path, is_light: bool) -> Result<()> {
                 user_id: None,
                 provider_id: None,
             },
-            text: "GPU cluster scale-up approved for v0.4 benchmark run.".to_string(),
+            text: "GPU cluster scale-up approved for v0.5 benchmark run.".to_string(),
             date_time: "2026-12-13T14:20:00Z".to_string(),
         }),
         XlsxEdit::Comment(CommentEdit::StartThread {
