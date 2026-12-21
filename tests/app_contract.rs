@@ -2784,6 +2784,43 @@ const READS: [&str; 14] = [
 ];
 
 #[test]
+fn mcp_workbook_safety_contract() {
+    use std::collections::HashSet;
+    let mut destructive: HashSet<_> =
+        "xlsx_set xlsx_edit xlsx_clear xlsx_format xlsx_copy xlsx_fill xlsx_rows xlsx_columns
+         xlsx_merge xlsx_freeze xlsx_sheet xlsx_name xlsx_sort xlsx_filter xlsx_replace
+         xlsx_conditional_format xlsx_validation xlsx_comment xlsx_hyperlink xlsx_chart
+         xlsx_sparkline xlsx_page_setup xlsx_protection xlsx_recalc xlsx_import_csv xlsx_print"
+            .split_whitespace()
+            .collect();
+    let mut writes = HashSet::from(["xlsx_new", "xlsx_export", "xlsx_index"]);
+    let flags = "force_unprotect strip_signatures confirm output_path defer";
+    let handler = XlsxMcp::new(PathScope::default());
+    for tool in handler.tools() {
+        let name = tool.name.as_str();
+        assert_eq!(tool.is_read_only(), READS.contains(&name), "{name}");
+        let hint = tool.annotations.destructive_hint;
+        assert_eq!(hint, destructive.remove(name), "{name}");
+        if !tool.is_read_only() && !hint {
+            assert!(writes.remove(name), "{name}");
+        }
+        assert_eq!(tool.requires_confirm, name == "xlsx_print", "{name}");
+        let props = &tool.input_schema["properties"];
+        for key in flags.split_whitespace() {
+            if let Some(prop) = props.get(key) {
+                let desc = prop["description"].as_str().unwrap_or_default();
+                assert!(!desc.trim().is_empty(), "{name}.{key}");
+            }
+        }
+        if name == "xlsx_edit" {
+            let items = props["edits"]["items"].to_string();
+            assert!(!items.contains("\"description\""));
+        }
+    }
+    assert!(destructive.is_empty() && writes.is_empty());
+}
+
+#[test]
 fn s4_schema_budget() {
     use bitefoundry_mcp::tool_catalog;
     let handler = XlsxMcp::new(PathScope::default());
