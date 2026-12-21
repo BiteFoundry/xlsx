@@ -2,6 +2,8 @@
 
 **ISO/IEC 29500 (`.xlsx` / `.xlsm`) terminal spreadsheet studio & AI agent toolkit** — open a blank workbook on zero-arg launch or edit existing workbooks losslessly in an 8-tab HiDPI pixel studio (with lossless `F6` `--text-ui` parity), live IronCalc recalculation, charts & sparklines, conditional formatting & validation, review threads, vector PDF/PNG/CSV/Markdown export, SQLite FTS5 cross-workbook search, and a unified 43-tool CLI, HTTP API, and MCP surface. One engine ([`bitefoundry-xlsx`](https://github.com/BiteFoundry/bitefoundry-ooxml)) behind four interfaces.
 
+[![BiteFoundry/xlsx MCP server](https://glama.ai/mcp/servers/BiteFoundry/xlsx/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/xlsx)
+
 ## Install
 
 ```sh
