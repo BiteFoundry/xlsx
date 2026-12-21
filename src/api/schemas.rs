@@ -24,7 +24,7 @@ fn legacy() -> Vec<McpToolDef> {
             ),
             McpToolDef::read_only(
                 "xlsx_list_sheets",
-                "Worksheet names in tab order",
+                "List tabs in order. Use xlsx_info for dimensions and counts.",
                 schema(json!({ "path": path }), &["path"]),
             ),
             McpToolDef::read_only(
@@ -39,7 +39,7 @@ fn legacy() -> Vec<McpToolDef> {
                     &["path", "address"],
                 ),
             ),
-            McpToolDef::write(
+            McpToolDef::destructive(
                 "xlsx_set",
                 "Set one existing cell, recalculate dependent formulas, and save in place or to output_path. Strings that look like numbers or TRUE/FALSE are stored as numbers/booleans. Returns the edited cell and every recalculated cell (before/after)",
                 schema(
@@ -52,7 +52,7 @@ fn legacy() -> Vec<McpToolDef> {
                     }),
                     &["path", "address", "value"],
                 ),
-            ),
+            ).with_requires_confirm(false),
     ]
 }
 
@@ -75,217 +75,237 @@ pub(crate) const SPECS: &[Spec] = &[
     (
         "find",
         Read,
-        "Find matching text and byte spans.",
+        "Find literal text in one workbook's values or formulas. Returns cells and byte spans. Edit with xlsx_replace.",
         "path query scope? mode? case_sensitive? whole_cell? offset?",
     ),
     (
         "inspect",
         Get,
-        "Inspect styling, layout, links and protection.",
+        "Read the first cell's style, range layout, links and protection.",
         "path address",
     ),
     (
         "list-names",
         Get,
-        "List global or local defined names.",
+        "List global and local defined names. Edit with xlsx_name.",
         "path sheet? offset?",
     ),
     (
         "list-comments",
         Get,
-        "List notes and threaded comments.",
+        "List notes and threads by cell or range. Edit with xlsx_comment.",
         "path address? offset?",
     ),
     (
         "list-charts",
         Get,
-        "List charts and sparklines.",
+        "List charts and sparklines by sheet. Use IDs with xlsx_chart.",
         "path sheet? offset?",
     ),
     (
         "list-rules",
         Get,
-        "List intersecting formatting and validation rules.",
+        "List formatting and validation rules intersecting a range, with IDs.",
         "path address offset?",
     ),
     (
         "trace",
         Read,
-        "Trace direct formula references.",
+        "Return sheet and address for direct precedents or dependents.",
         "path address direction",
     ),
     (
         "errors",
         Get,
-        "Inspect errors and circular references.",
+        "List cell errors and circular references by sheet and address.",
         "path sheet? offset?",
     ),
     (
         "functions",
         Read,
-        "Complete prefix or path/address/draft/character cursor.",
+        "Get signatures by prefix or supply path, address, draft and character cursor for completion.",
         "prefix? path? address? draft? cursor? offset?",
     ),
     (
         "page-preview",
         Read,
-        "Preview one printed page without writing.",
+        "Get page count and layout by page number (starts at 1).",
         "path scope? page?",
     ),
     (
         "search",
         Get,
-        "Search indexed workbooks.",
+        "Search the FTS5 index across workbooks for paths, cells and snippets. Use xlsx_find for one file.",
         "query dir? offset?",
     ),
     (
         "new",
         Write,
-        "Create a blank workbook exclusively.",
+        "Create a blank workbook and return its path. Refuses overwrite.",
         "output_path",
     ),
     (
         "edit",
         Write,
-        "Apply atomic edits. Use op for tool, action for sub-operation.",
+        "Apply an atomic batch and return changes. Use op for the tool, action for its subcommand. For one cell use xlsx_set.",
         "edits confirm?",
     ),
     (
         "clear",
         Write,
-        "Clear contents, formats or both.",
+        "Erase range contents, formats or both. Returns cell changes.",
         "address kind",
     ),
-    ("format", Write, "Patch cell styles.", "address patch"),
+    (
+        "format",
+        Write,
+        "Patch range styles. Null clears a field. Returns cell count.",
+        "address patch",
+    ),
     (
         "copy",
         Write,
-        "Copy or move within this workbook.",
+        "Overwrite cells with a range. Move or transpose requires mode all.",
         "address destination mode? transpose? move?",
     ),
     (
         "fill",
         Write,
-        "Extend a range along one axis.",
+        "Extend a series or copy cells or formats along one axis on one sheet.",
         "address destination mode? step?",
     ),
-    ("rows", Write, "Edit worksheet rows.", "address op pt?"),
+    (
+        "rows",
+        Write,
+        "Insert, delete, size in points, autofit, hide or group rows.",
+        "address op pt?",
+    ),
     (
         "columns",
         Write,
-        "Edit worksheet columns.",
+        "Insert, delete, resize, autofit, hide or group columns.",
         "address op width?",
     ),
     (
         "merge",
         Write,
-        "Merge or unmerge. Confirm data loss.",
+        "Merge, center or unmerge a range. Confirm data loss. Returns anchor.",
         "address op confirm?",
     ),
     (
         "freeze",
         Write,
-        "Freeze above or left of a cell.",
+        "Freeze above or left of a cell, or unfreeze. Returns pane sizes.",
         "address mode",
     ),
     (
         "sheet",
         Write,
-        "Manage sheets. Confirm nonempty deletion.",
+        "Add, rename, duplicate, move, hide, color or delete tabs. Confirm nonempty deletion. Returns names.",
         "op sheet? name? index? color? confirm?",
     ),
     (
         "name",
         Write,
-        "Define or delete a named reference.",
+        "Upsert or delete a workbook or sheet reference by name.",
         "op name scope? ref?",
     ),
     (
         "sort",
         Write,
-        "Sort by one-based columns.",
+        "Sort rows by 1-based range columns. Tables sort whole rows.",
         "address keys header? case_sensitive? owner?",
     ),
     (
         "filter",
         Write,
-        "Manage worksheet filters.",
+        "Apply, clear or remove sheet or table filters. Returns visible row count.",
         "address op columns? owner?",
     ),
     (
         "replace",
         Write,
-        "Replace the first or all matches.",
+        "Replace first or all literal matches. Returns count and skipped cells.",
         "query replacement scope? mode? case_sensitive? whole_cell? all?",
     ),
     (
         "conditional-format",
         Write,
-        "Manage formatting rules.",
+        "Upsert, delete or reorder formatting rules. See xlsx_list_rules for IDs.",
         "address op rule? id? priority? ids?",
     ),
     (
         "validation",
         Write,
-        "Manage validation rules.",
+        "Upsert or delete a range validation rule. Get IDs from xlsx_list_rules.",
         "address op id? kind? operator? formula1? formula2? allow_blank? show_dropdown? show_input_message? prompt_title? prompt? show_error_message? error_style? error_title? error?",
     ),
     (
         "comment",
         Write,
-        "Manage notes or threads.",
+        "Set a note or start, reply to, edit, resolve, reopen or delete a thread.",
         "address op id? author? text? date_time?",
     ),
     (
         "hyperlink",
         Write,
-        "Edit a link without opening it.",
+        "Set or remove a cell link without opening the target.",
         "address op target? location? label? tooltip?",
     ),
     (
         "chart",
         Write,
-        "Manage a chart.",
+        "Add a chart with series or update, move or delete by ID.",
         "op sheet? id? type? series? anchor? options?",
     ),
     (
         "sparkline",
         Write,
-        "Manage miniature charts.",
+        "Create or update in-cell charts from a source range or delete by cell.",
         "address op source? type? options?",
     ),
     (
         "page-setup",
         Write,
-        "Configure printed pages.",
+        "Set or clear print area, margins and scaling. Returns page setup.",
         "sheet area? titles? paper? margins? orientation? fit? breaks? scale? page_order? horizontal_centered? vertical_centered? grid_lines? headings? header? footer? clear?",
     ),
     (
         "protection",
         Write,
-        "Set or explicitly clear protection.",
+        "Set or clear workbook or sheet protection. Returns settings.",
         "scope op permissions?",
     ),
-    ("recalc", Write, "Recalculate all formulas.", ""),
+    (
+        "recalc",
+        Write,
+        "Recalculate all formulas now and save. Returns changed results.",
+        "",
+    ),
     (
         "import-csv",
         Write,
-        "Import delimited text.",
+        "Overwrite cells with delimited text or target new:Sheet. Returns row and column counts.",
         "source_path destination? delimiter? columns?",
     ),
     (
         "export",
         Write,
-        "Export workbook data or pages.",
+        "Export one range or sheet as CSV, TSV or MD, or pages as PDF or PNG. Refuses overwrite.",
         "path format scope? output_path dpi? escape_formulas? values? include_hidden? first_row_header?",
     ),
     (
         "print",
         Write,
-        "Submit one confirmed print job.",
+        "Submit one confirmed print job for consecutive 1-based pages. Returns page count.",
         "path scope? pages? confirm",
     ),
-    ("index", Write, "Index a directory.", "dir"),
+    (
+        "index",
+        Write,
+        "Refresh a directory's FTS5 index for xlsx_search. Returns file and error counts.",
+        "dir",
+    ),
 ];
 
 pub(crate) fn is_edit(name: &str) -> bool {
@@ -331,7 +351,7 @@ fn batch_items() -> Value {
                 };
                 json!({"oneOf":[scalar(&["Text","Formula"],"string"),scalar(&["Number"],"number"),scalar(&["Bool"],"boolean"),schema(json!({"type":{"const":"Empty"}}), &["type"])]})
             } else {
-                property(name, k)
+                property(name, k, false)
             };
         }
         variants.push(schema(props, &required))
@@ -343,7 +363,7 @@ pub(crate) fn batch_allowed(name: &str) -> bool {
     name == "set" || is_edit(name) && !matches!(name, "edit" | "import-csv" | "recalc")
 }
 
-fn property(name: &str, k: &str) -> Value {
+fn property(name: &str, k: &str, include_desc: bool) -> Value {
     let choices = match (name, k) {
         ("find" | "replace", "mode") => "values formulas",
         ("trace", "direction") => "precedents dependents",
@@ -409,7 +429,23 @@ fn property(name: &str, k: &str) -> Value {
         "margins"=>return fields("left right top bottom header footer","number"),
         _ => "string",
     };
-    json!({"type":kind})
+    let mut prop = json!({"type":kind});
+    if include_desc {
+        let desc = match (name, k) {
+            (_, "force_unprotect") => "Remove protection",
+            (_, "strip_signatures") => "Drop signatures",
+            ("new" | "export", "output_path") => "New file",
+            (_, "output_path") => "Omit to overwrite",
+            (_, "defer") => "Recalc on open",
+            ("merge", "confirm") => "Allow data loss",
+            ("sheet", "confirm") => "Delete nonempty tab",
+            ("edit", "confirm") => "Allow lossy merges and tab deletion",
+            ("print", "confirm") => "Send to printer",
+            _ => return prop,
+        };
+        prop["description"] = json!(desc);
+    }
+    prop
 }
 
 pub(crate) fn tools() -> Vec<McpToolDef> {
@@ -428,7 +464,7 @@ pub(crate) fn tools() -> Vec<McpToolDef> {
             if k == field {
                 required.push(k)
             }
-            props[k] = property(name, k);
+            props[k] = property(name, k, true);
         }
         let id = format!("xlsx_{}", name.replace('-', "_"));
         let mut schema = schema(props, &required);
@@ -436,10 +472,12 @@ pub(crate) fn tools() -> Vec<McpToolDef> {
             schema["oneOf"] =
                 json!([{"required":["prefix"]},{"required":["path","address","draft","cursor"]}])
         }
-        tools.push(if method == Write {
-            McpToolDef::write(id, desc, schema).with_requires_confirm(name == "print")
-        } else {
-            McpToolDef::read_only(id, desc, schema)
+        tools.push(match method {
+            Write if is_edit(name) || name == "print" => {
+                McpToolDef::destructive(id, desc, schema).with_requires_confirm(name == "print")
+            }
+            Write => McpToolDef::write(id, desc, schema),
+            Get | Read => McpToolDef::read_only(id, desc, schema),
         });
     }
     tools
