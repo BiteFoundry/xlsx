@@ -2821,6 +2821,27 @@ fn mcp_workbook_safety_contract() {
 }
 
 #[test]
+fn xlsx_edit_rejects_fields_from_other_operations_atomically() {
+    let (dir, book) = workbook();
+    let original = fs::read(&book).unwrap();
+    for mut item in [
+        number("A1", 7),
+        json!({"op":"sheet","action":"add","name":"Q2"}),
+    ] {
+        item["kind"] = json!("contents");
+        let args = json!({"path":"budget.xlsx","edits":[number("B2",1500),item]});
+        let reply = stdio(dir.path(), false, 32000, "xlsx_edit", args);
+        assert!(tool_failed(&reply), "{reply}");
+        let message = reply.to_string();
+        assert!(
+            message.contains("edit 2") && message.contains("kind"),
+            "{reply}"
+        );
+        assert_eq!(fs::read(&book).unwrap(), original);
+    }
+}
+
+#[test]
 fn s4_schema_budget() {
     use bitefoundry_mcp::tool_catalog;
     let handler = XlsxMcp::new(PathScope::default());
