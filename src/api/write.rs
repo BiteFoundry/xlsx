@@ -38,10 +38,16 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
     let output = output.map(Path::new);
     let defer = flag(a, "defer");
     if name == "set" {
+        let value = if flag(a, "formula") {
+            let s = string(a, "value")?;
+            EditValue::Formula(s.strip_prefix('=').unwrap_or(s).into())
+        } else {
+            super::edit_value(&a["value"])?
+        };
         return Ok(json!(scope.set_with_defer(
             path,
             string(a, "address")?,
-            super::edit_value(&a["value"])?,
+            value,
             output,
             defer
         )?));

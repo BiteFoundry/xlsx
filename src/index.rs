@@ -42,6 +42,7 @@ pub enum SearchMatchKind {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchHit {
+    #[serde(serialize_with = "serialize_clean_path")]
     pub path: PathBuf,
     pub file_name: String,
     pub sheet: String,
@@ -49,6 +50,10 @@ pub struct SearchHit {
     pub coord: CellCoord,
     pub snippet: String,
     pub match_kind: SearchMatchKind,
+}
+
+fn serialize_clean_path<S: serde::Serializer>(path: &Path, ser: S) -> Result<S::Ok, S::Error> {
+    ser.serialize_str(&strip_verbatim_prefix(&path.to_string_lossy()))
 }
 
 #[derive(Debug, Default, Serialize)]

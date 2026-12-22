@@ -2826,7 +2826,12 @@ impl StudioApp {
             return false;
         }
         match paths {
-            Ok(p) => (self.ui.file_entries, self.ui.search_hits) = p,
+            Ok((files, hits, warning)) => {
+                (self.ui.file_entries, self.ui.search_hits) = (files, hits);
+                if let Some(warning) = warning {
+                    self.toasts.warn(warning);
+                }
+            }
             Err(e) => self.error(e),
         }
         true
@@ -2843,13 +2848,13 @@ impl StudioApp {
         self.drawer_move(0);
         let path = self.index_path.clone();
         let query = self.ui.file_query.clone();
-        let search = move || -> Result<super::FileResults> {
+        let search = move |path: &std::path::Path| -> Result<super::FileResults> {
             let scope = ops::PathScope::default();
             // Clearing an index that was never created has nothing to clear.
             let missing =
                 matches!(action, Some(ClearRecent | ClearFolderIndex)) && !path.try_exists()?;
             if let Some(a) = action.filter(|_| !missing) {
-                let db = XlsxIndex::open(&path)?;
+                let db = XlsxIndex::open(path)?;
                 match a {
                     IndexFolder => {
                         db.index_dir(&scope, &dir, None)?;
@@ -2866,10 +2871,10 @@ impl StudioApp {
             let mut files = ops::list_workbook_dir(&dir)?;
             let mut hits = vec![];
             let Some(q) = query else {
-                return Ok((files, hits));
+                return Ok((files, hits, None));
             };
             let mut matches = vec![];
-            if let Some(db) = XlsxIndex::open_readonly(&path)? {
+            if let Some(db) = XlsxIndex::open_readonly(path)? {
                 let recent = db.recent_files(&scope, 50)?;
                 if q.is_empty() {
                     matches = recent
@@ -2889,7 +2894,16 @@ impl StudioApp {
             let mut seen = std::collections::HashSet::new();
             matches.extend(files);
             matches.retain(|p| seen.insert(dir.join(p)));
-            Ok((matches, hits))
+            Ok((matches, hits, None))
+        };
+        // Quick Open runs only in writable Studio sessions. Drop the reader before moving the DB.
+        let search = move || match search(&path) {
+            Err(err) if action.is_none() && bitefoundry_sqlite::is_corruption_error(&err) => {
+                let saved = bitefoundry_sqlite::quarantine_corrupt_db(&path)?;
+                let warning = format!("Corrupt index moved to {}", saved.display());
+                Ok((vec![], vec![], Some(warning)))
+            }
+            result => result,
         };
         if let Some(tx) = self.events.clone() {
             self.index_worker.run(Box::new(move || {

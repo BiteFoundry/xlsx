@@ -572,7 +572,7 @@ impl PathScope {
                     "set edits a single cell, got range {address:?}"
                 )));
             }
-            if !defer {
+            if !defer && !matches!(value, EditValue::Formula(_)) {
                 return Ok(wb.set_cell_bytes(&target.sheet, target.range.start, value)?);
             }
             let edit = BatchEditItem::Set {
@@ -580,7 +580,11 @@ impl PathScope {
                 value,
             }
             .resolve(wb)?;
-            let (bytes, out) = wb.apply_edits_deferred_bytes(&[edit], EditOptions::default())?;
+            let (bytes, out) = if defer {
+                wb.apply_edits_deferred_bytes(&[edit], EditOptions::default())?
+            } else {
+                wb.apply_edits_bytes(&[edit], EditOptions::default())?
+            };
             let outcome = SetCellOutcome {
                 edited: out
                     .edited

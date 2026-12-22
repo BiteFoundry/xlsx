@@ -41,12 +41,13 @@ fn legacy() -> Vec<McpToolDef> {
             ),
             McpToolDef::destructive(
                 "xlsx_set",
-                "Set one existing cell, recalculate dependent formulas, and save in place or to output_path. Strings that look like numbers or TRUE/FALSE are stored as numbers/booleans. Returns the edited cell and every recalculated cell (before/after)",
+                "Set one cell in place or to output_path. Use formula:true with a string for formulas. Otherwise =... stays text and numeric or TRUE/FALSE strings become numbers or booleans. Returns edited and recalculated cells.",
                 schema(
                     json!({
                         "path": path,
                         "address": address,
                         "value": { "type": ["string", "number", "boolean"] },
+                        "formula": { "type": "boolean" },
                         "output_path": { "type": "string", "description": "Save the edited workbook here instead of overwriting path" },
                         "defer": { "type": "boolean", "description": "Skip recalculation: clear dependent results and recalculate on open" }
                     }),

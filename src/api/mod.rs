@@ -189,7 +189,7 @@ pub(crate) fn execute(
     Ok(out)
 }
 
-fn minimum(n: usize) -> OpsError {
+pub(crate) fn minimum(n: usize) -> OpsError {
     bad(format!("min {n} chars required, raise --max-output-chars"))
 }
 

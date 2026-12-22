@@ -47,6 +47,43 @@ pub(super) fn intersects(a: CellRange, b: CellRange) -> bool {
         && a.start.col <= b.end.col
         && b.start.col <= a.end.col
 }
+pub(crate) fn run_local_search(scope: &PathScope, a: &Value, max: usize) -> anyhow::Result<String> {
+    crate::api::validate("search", a, false)?;
+    let query = string(a, "query")?;
+    let dir = a["dir"]
+        .as_str()
+        .map(|s| scope.resolve_dir(s))
+        .transpose()?;
+    let offset = a["offset"].as_u64().unwrap_or_default() as usize;
+    let path = default_db_path();
+    let results = match XlsxIndex::open_readonly(&path).and_then(|index| match index {
+        Some(db) => db.search(scope, query, dir.as_deref(), offset, max.max(1)),
+        None => Ok(Default::default()),
+    }) {
+        Ok(results) => results,
+        Err(err) if bitefoundry_sqlite::is_corruption_error(&err) => {
+            let saved = bitefoundry_sqlite::quarantine_corrupt_db(&path)?;
+            eprintln!("Corrupt index moved to {}", super::shown(&saved));
+            Default::default()
+        }
+        Err(err) => return Err(err),
+    };
+    let result = page(
+        json!({}),
+        "hits",
+        results.hits.into_iter().map(|h| json!(h)),
+        offset,
+        results.total,
+        max,
+    )?;
+    let result = result.to_string();
+    let n = result.chars().count();
+    if n > max {
+        return Err(crate::api::minimum(n).into());
+    }
+    Ok(result)
+}
+
 pub(crate) fn run(scope: &PathScope, name: &str, a: &Value, max: usize) -> Result<Value> {
     let offset = a["offset"].as_u64().unwrap_or_default() as usize;
     let list = |base, key, items: Vec<Value>| {

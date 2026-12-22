@@ -139,6 +139,9 @@ pub enum Command {
         /// Number, TRUE/FALSE, or text
         #[arg(allow_hyphen_values = true)]
         value: String,
+        /// Treat VALUE as a formula, with or without a leading =
+        #[arg(long)]
+        formula: bool,
         /// Save to this file instead of overwriting FILE
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -392,13 +395,18 @@ pub async fn run(cli: Cli) -> Result<()> {
                 file,
                 address,
                 value,
+                formula,
                 output,
                 defer,
                 json,
             }),
             _,
         ) => {
-            let value = EditValue::parse_user_input(&value);
+            let value = if formula {
+                EditValue::Formula(value.strip_prefix('=').unwrap_or(&value).into())
+            } else {
+                EditValue::parse_user_input(&value)
+            };
             let result = ops::set_with_defer(&file, &address, value, output.as_deref(), defer)?;
             if json {
                 return print_json(&result);
@@ -648,7 +656,11 @@ impl ApiCommand {
             .get_one::<usize>("max-output-chars")
             .copied()
             .unwrap_or(DEFAULT_MAX_OUTPUT_CHARS);
-        println!("{}", api::execute(scope, &self.name, &a, max)?.text);
+        if self.name == "search" {
+            println!("{}", ops::read::run_local_search(scope, &a, max)?);
+        } else {
+            println!("{}", api::execute(scope, &self.name, &a, max)?.text);
+        }
         Ok(())
     }
 }
