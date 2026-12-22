@@ -28,14 +28,16 @@ The npm package ships a prebuilt binary for Windows, macOS and Linux (x64 / arm6
 | `xlsx info <file> [--json]` | Sheets, dimensions, formula counts, date1904 and signature status |
 | `xlsx list-sheets <file> [--json]` | List worksheet names in tab order |
 | `xlsx get <file> <address> [--values\|--formulas] [--max-output-chars N] [--json]` | Read one cell or a range (with budget pagination) |
-| `xlsx set <file> <address> <value> [-o <output>] [--json]` | Edit one cell, recalculate, save atomically |
+| `xlsx set <file> <address> <value> [--formula] [--defer] [-o <output>] [--json]` | Edit one cell, recalculate, save atomically |
 | `xlsx edit <file> <json\|-> [-o <output>] [--strip-signatures] [--force-unprotect] [--confirm] [--json]` | Apply a validated atomic batch of workbook edits |
 | `xlsx <tool> ... [--json]` | Invoke any of the 43 read/write operations (charts, rules, review, export, search, etc.) |
 | `xlsx mcp [--read-only] [--root <dir>] [--max-output-chars N]` | MCP server on stdio (43 tools; 14 read-only with `--read-only`) |
 | `xlsx serve [--host 127.0.0.1] [--port 0] [--read-only] [--root <dir>] [--max-output-chars N]` | Loopback HTTP API (`/api/*`) + Streamable HTTP `/mcp` |
 
 Addresses: `"/예산/A1:C11"`, `"예산!B2"`, or `"B11"` (first sheet).
-Values: a number, `TRUE` / `FALSE`, or text.
+Values: a number, `TRUE` / `FALSE`, or text. To store a formula, run
+`xlsx set budget.xlsx C1 "=A1*2" --formula`. The leading `=` is optional with this flag.
+Add `--defer` to postpone recalculation until the workbook is opened.
 
 ```console
 $ xlsx get budget.xlsx 예산!B11 --formulas
@@ -96,6 +98,9 @@ Mouse: click/drag/Ctrl+click/Shift+click cells & headers, double-click borders t
 | Visual, rules & review (write) | `conditional_format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `protection`, `page_setup` |
 | I/O & indexing (write) | `import_csv`, `export` (`pdf`/`png`/`csv`/`tsv`/`markdown`), `print` (`confirm: true`), `index` |
 
+For `xlsx_set`, pass `{"path":"budget.xlsx","address":"C1","value":"=A1*2","formula":true}`
+to store a formula and recalculate dependent cells. Only string values support `formula: true`.
+
 With `--read-only`, all 29 write tools are hidden from `tools/list` and rejected on call. With `--root`, every `path` / `output_path` / `source_path` / `dir` is resolved inside that directory; symlinks, reparse points, and escaping paths are refused. Destructive merges, non-empty sheet deletions, and `xlsx_print` require explicit `confirm: true`.
 
 ## HTTP API
@@ -109,6 +114,23 @@ With `--read-only`, all 29 write tools are hidden from `tools/list` and rejected
 | `POST /api/*` (4 JSON read routes) | `find`, `trace`, `functions`, `page-preview` |
 | `POST /api/*` (29 write routes, `403` with `--read-only`) | `new`, `set`, `edit`, `clear`, `format`, `copy`, `fill`, `rows`, `columns`, `merge`, `freeze`, `sheet`, `name`, `sort`, `filter`, `replace`, `conditional-format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `page-setup`, `protection`, `recalc`, `import-csv`, `export`, `print`, `index` |
 | `POST /mcp` | Streamable HTTP MCP, same 43 tools & `--read-only` / `--root` enforcement as `xlsx mcp` |
+
+`POST /api/set` accepts the same JSON body as `xlsx_set`.
+
+## Security, Privacy & Local Storage
+
+- Opening, calculating and indexing workbooks run locally without telemetry. `xlsx serve` listens
+  on `127.0.0.1` by default. Choose the listening address with `--host`. Opening an external
+  hyperlink hands it to your system's default application, which may contact the destination.
+- The index stores workbook paths, recent files and searchable cell content. On Windows it lives
+  at `%LOCALAPPDATA%\xlsx-cli\index.db`. Set `XLSX_DATA_DIR` to choose a different directory.
+  To clear it, close all xlsx processes and delete `index.db` and any matching sidecars or
+  `index.db.corrupt-*` backups. Run `xlsx index <dir>` to rebuild it.
+- For `mcp` and `serve`, use `--root <dir>` to restrict file access and `--read-only` to reject writes.
+- Edits that would invalidate digital signatures or violate sheet protection are refused by default.
+  Use `xlsx edit --strip-signatures` or `--force-unprotect` only when you intend to remove those safeguards.
+- To prevent formula injection, `set` stores strings beginning with `=` as text by default.
+  Use `--formula` or `formula: true` only for trusted formulas.
 
 ## License
 

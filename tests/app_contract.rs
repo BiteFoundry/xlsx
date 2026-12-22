@@ -390,7 +390,7 @@ async fn mcp_preserves_legacy_contract_and_hides_all_writes() {
             json!(["path", "address"]),
         ),
         schema(
-            json!({"path":path,"address":address,"value":{"type":["string","number","boolean"]},"output_path":{"type":"string","description":"Save the edited workbook here instead of overwriting path"},"defer":{"type":"boolean","description":"Skip recalculation: clear dependent results and recalculate on open"}}),
+            json!({"path":path,"address":address,"value":{"type":["string","number","boolean"]},"formula":{"type":"boolean"},"output_path":{"type":"string","description":"Save the edited workbook here instead of overwriting path"},"defer":{"type":"boolean","description":"Skip recalculation: clear dependent results and recalculate on open"}}),
             json!(["path", "address", "value"]),
         ),
     ];
@@ -3322,6 +3322,173 @@ async fn s4_confirm_and_parallel_reads() {
         }
         let reply = http_rpc(&app, &tool, args).await;
         assert!(!tool_failed(&reply), "{reply}");
+    }
+}
+
+#[test]
+fn cli_search_quarantines_a_corrupt_local_index() {
+    let data = tempfile::tempdir().unwrap();
+    let db = data.path().join("index.db");
+    drop(xlsx_cli::index::XlsxIndex::open(&db).unwrap());
+    let mut bytes = fs::read(&db).unwrap();
+    bytes[..4096].fill(0);
+    fs::write(&db, &bytes).unwrap();
+    let search = |args: &[&str]| {
+        Process::new(env!("CARGO_BIN_EXE_xlsx"))
+            .env("XLSX_DATA_DIR", data.path())
+            .args(["search", "revenue", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!search(&[data.path().join("missing").to_str().unwrap()])
+        .status
+        .success());
+    assert_eq!(fs::read(&db).unwrap(), bytes);
+    let out = search(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        stdout_json(&out),
+        json!({"hits":[],"total":0,"truncated":false,"next_offset":null})
+    );
+    assert!(!db.exists());
+    let saved = fs::read_dir(data.path())
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+        .unwrap();
+    assert_eq!(fs::read(saved.path()).unwrap(), bytes);
+    assert!(String::from_utf8_lossy(&out.stderr).contains(saved.file_name().to_str().unwrap()));
+}
+
+#[test]
+fn search_hit_cleans_only_the_serialized_path() {
+    use xlsx_cli::index::{SearchHit, SearchMatchKind};
+    for (path, expected) in [
+        (r"\\?\C:\foo\a.xlsx", r"C:\foo\a.xlsx"),
+        (r"\\?\UNC\srv\share\a.xlsx", r"\\srv\share\a.xlsx"),
+    ] {
+        let hit = SearchHit {
+            path: path.into(),
+            file_name: "a.xlsx".into(),
+            sheet: "Sheet1".into(),
+            address: "A1".into(),
+            coord: CellCoord::from_a1("A1").unwrap(),
+            snippet: String::new(),
+            match_kind: SearchMatchKind::FileName,
+        };
+        assert_eq!(json!(hit)["path"], expected);
+        assert_eq!(hit.path, Path::new(path));
+    }
+}
+
+#[test]
+fn quick_open_quarantines_its_own_index_and_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = StudioApp::blank().unwrap();
+    app.ui.files_dir = dir.path().into();
+    app.index_path = dir.path().join("custom.db");
+    fs::write(&app.index_path, b"invalid local database").unwrap();
+    app.execute(xlsx_cli::studio::actions::ActionId::FileOpen);
+    app.paste("revenue");
+    assert!(app.ui.search_hits.is_empty() && app.ui.file_entries.is_empty());
+    assert!(!app.index_path.exists());
+    assert!(app
+        .toasts
+        .current()
+        .unwrap()
+        .message
+        .contains("custom.db.corrupt-"));
+}
+
+#[tokio::test]
+async fn explicit_set_formulas_across_transports() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = serve::router(PathScope::new(Some(dir.path())).unwrap(), false);
+    for transport in ["cli", "stdio", "rest", "http_mcp"] {
+        let file = format!("{transport}.xlsx");
+        let book = dir.path().join(&file);
+        ops::new_workbook(
+            &PathScope::default()
+                .resolve_write(book.to_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let edits = json!([number("A1", 5),number("C1", 2),
+            {"op":"set","address":"D1","value":{"type":"Formula","value":"C1+1"}}]);
+        ops::edit(
+            &PathScope::default(),
+            &book,
+            serde_json::from_value(edits).unwrap(),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let read = || ops::get(&book, "C1:D1", ops::Mode::Formulas).unwrap().cells;
+        for (formula, value) in [
+            (false, json!("=A1*2")),
+            (true, json!("=A1*2")),
+            (true, json!(123)),
+        ] {
+            let mut args = json!({"path":file,"address":"C1","value":value});
+            if formula {
+                args["formula"] = json!(true);
+            }
+            let result = match transport {
+                "cli" => {
+                    let Some(s) = value.as_str() else { continue };
+                    let mut args = vec!["set", book.to_str().unwrap(), "C1", s, "--json"];
+                    if formula {
+                        args.push("--formula");
+                    }
+                    let out = xlsx(&args);
+                    assert!(out.status.success(), "{out:?}");
+                    stdout_json(&out)
+                }
+                "rest" => {
+                    let (status, body) =
+                        send(&app, request("POST", "/api/set", None, Some(args))).await;
+                    if value.is_number() {
+                        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                        continue;
+                    }
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    body
+                }
+                _ => {
+                    let reply = if transport == "stdio" {
+                        stdio(dir.path(), false, 32000, "xlsx_set", args)
+                    } else {
+                        http_rpc(&app, "xlsx_set", args).await
+                    };
+                    assert_eq!(tool_failed(&reply), value.is_number(), "{reply}");
+                    if value.is_number() {
+                        continue;
+                    }
+                    reply["result"]["structuredContent"].clone()
+                }
+            };
+            let cells = read();
+            assert_eq!(
+                result["edited"]["coord"],
+                json!({"row":1,"col":3}),
+                "{result}"
+            );
+            if !formula {
+                assert_eq!(cells[0].value, CellValue::Text("=A1*2".into()));
+                assert_eq!(cells[0].formula, None);
+                continue;
+            }
+            assert_eq!(cells[0].formula.as_deref(), Some("A1*2"));
+            assert_eq!(cells[0].value, CellValue::Number(10.0));
+            assert_eq!(
+                result["recalculated"][0]["coord"],
+                json!({"row":1,"col":4}),
+                "{result}"
+            );
+            assert_eq!(result["recalculated"][0]["after"]["value"], 11.0);
+        }
+        assert_eq!(read()[1].value, CellValue::Number(11.0));
     }
 }
 

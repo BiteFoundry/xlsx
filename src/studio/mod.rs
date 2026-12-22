@@ -128,7 +128,11 @@ fn studio_palette(styles: &SemanticStyles) -> StudioPalette {
     StudioPalette::from_semantic(styles, !styles.tokens().is_light)
 }
 
-type FileResults = (Vec<std::path::PathBuf>, Vec<crate::index::SearchHit>);
+type FileResults = (
+    Vec<std::path::PathBuf>,
+    Vec<crate::index::SearchHit>,
+    Option<String>,
+);
 enum StudioEvent {
     Terminal(Event),
     Files(u64, Result<FileResults>),
@@ -1826,7 +1830,7 @@ mod tests {
         let moved = || mouse(M::Moved, KeyModifiers::NONE);
         let drag = |b, m| mouse(M::Drag(b), m);
         let key = |c| ev(Event::Key(KeyEvent::new(c, KeyModifiers::NONE)));
-        let files = || StudioEvent::Files(0, Ok((Vec::new(), Vec::new())));
+        let files = || StudioEvent::Files(0, Ok(Default::default()));
         // Event n arrives at n ms; Files shows as None.
         let shown = |(at, e): (Instant, StudioEvent)| match e {
             StudioEvent::Terminal(e) => ((at - t0).as_millis(), Some(e)),
