@@ -19,7 +19,7 @@ fn legacy() -> Vec<McpToolDef> {
     vec![
             McpToolDef::read_only(
                 "xlsx_info",
-                "Workbook summary: sheets with dimensions, cell and formula counts, date1904 and digital-signature flags",
+                "Summarize an ISO/IEC 29500 workbook (.xlsx or .xlsm). Returns sheet dimensions, cell and formula counts, date1904 and signature flags. Use xlsx_list_sheets for tab order or xlsx_inspect for range layout.",
                 schema(json!({ "path": path }), &["path"]),
             ),
             McpToolDef::read_only(
@@ -76,19 +76,19 @@ pub(crate) const SPECS: &[Spec] = &[
     (
         "find",
         Read,
-        "Find literal text in one workbook's values or formulas. Returns cells and byte spans. Edit with xlsx_replace.",
+        "Find literal text in values (default) or formulas across one workbook, sheet or range. Returns cell addresses and byte spans. Use xlsx_search across indexed files or xlsx_replace to edit matches.",
         "path query scope? mode? case_sensitive? whole_cell? offset?",
     ),
     (
         "inspect",
         Get,
-        "Read the first cell's style, range layout, links and protection.",
+        "Inspect a range without changing it. Returns the top-left cell's style, merges, row heights, column widths, links, frozen panes, filters and protection. Use xlsx_get for cell values.",
         "path address",
     ),
     (
         "list-names",
         Get,
-        "List global and local defined names. Edit with xlsx_name.",
+        "List defined names with their references and scopes. A sheet filter keeps global names and that tab's local names. Use xlsx_name to change a definition.",
         "path sheet? offset?",
     ),
     (
@@ -100,37 +100,37 @@ pub(crate) const SPECS: &[Spec] = &[
     (
         "list-charts",
         Get,
-        "List charts and sparklines by sheet. Use IDs with xlsx_chart.",
+        "List charts and sparkline groups across the workbook or on one named sheet. Use the returned chart IDs with xlsx_chart and cell addresses with xlsx_sparkline.",
         "path sheet? offset?",
     ),
     (
         "list-rules",
         Get,
-        "List formatting and validation rules intersecting a range, with IDs.",
+        "Find conditional formatting and validation rules intersecting a cell or range. Use the returned IDs with xlsx_conditional_format or xlsx_validation. For fixed styles use xlsx_inspect.",
         "path address offset?",
     ),
     (
         "trace",
         Read,
-        "Return sheet and address for direct precedents or dependents.",
+        "Trace direct formula references for a cell or range. Choose precedents for inputs or dependents for formulas that use the selection. Returns sheet names and addresses, skipping hidden formulas.",
         "path address direction",
     ),
     (
         "errors",
         Get,
-        "List cell errors and circular references by sheet and address.",
+        "Locate cell errors and circular references across a workbook or on one sheet. Returns addresses, errors and available formula details. Use xlsx_trace to follow inputs or xlsx_recalc to refresh results.",
         "path sheet? offset?",
     ),
     (
         "functions",
         Read,
-        "Get signatures by prefix or supply path, address, draft and character cursor for completion.",
+        "Look up function signatures and summaries by prefix, or supply path, address, draft and a character cursor for formula completion. Completion also returns the active argument and replacement start. Use one mode at a time.",
         "prefix? path? address? draft? cursor? offset?",
     ),
     (
         "page-preview",
         Read,
-        "Get page count and layout by page number (starts at 1).",
+        "Preview print layout for a sheet, range or workbook before xlsx_print or xlsx_export. Returns page count, dimensions, headers, footers and layout warnings for a 1-based page (default 1).",
         "path scope? page?",
     ),
     (
@@ -154,151 +154,151 @@ pub(crate) const SPECS: &[Spec] = &[
     (
         "clear",
         Write,
-        "Erase range contents, formats or both. Returns cell changes.",
+        "Clear contents, formats or both from a range and return cell changes. Cells stay in place. To delete entire rows or columns use xlsx_rows or xlsx_columns.",
         "address kind",
     ),
     (
         "format",
         Write,
-        "Patch range styles. Null clears a field. Returns cell count.",
+        "Apply a style patch to a range. Null clears a field and omitted fields stay unchanged. Returns cell count. Use xlsx_conditional_format for rule-based styles.",
         "address patch",
     ),
     (
         "copy",
         Write,
-        "Overwrite cells with a range. Move or transpose requires mode all.",
+        "Overwrite a destination with a source range, even across sheets. Move and transpose each require mode all and cannot be combined. Returns the destination. Use xlsx_fill for series.",
         "address destination mode? transpose? move?",
     ),
     (
         "fill",
         Write,
-        "Extend a series or copy cells or formats along one axis on one sheet.",
+        "Extend a series or repeat cells or formats along one axis on the same sheet. A numeric step needs a numeric seed. Returns the destination. Use xlsx_copy across sheets.",
         "address destination mode? step?",
     ),
     (
         "rows",
         Write,
-        "Insert, delete, size in points, autofit, hide or group rows.",
+        "Insert, delete, autofit, hide, show or group the rows spanned by a range. Use op=size with pt for height in points. Returns the address and changes. For column widths use xlsx_columns.",
         "address op pt?",
     ),
     (
         "columns",
         Write,
-        "Insert, delete, resize, autofit, hide or group columns.",
+        "Insert, delete, autofit, hide, show or group the columns spanned by a range. Use op=size with width to resize. Returns the address and changes. For row heights use xlsx_rows.",
         "address op width?",
     ),
     (
         "merge",
         Write,
-        "Merge, center or unmerge a range. Confirm data loss. Returns anchor.",
+        "Merge a range, optionally centering its contents, or unmerge it. Returns the top-left anchor. Set confirm=true to allow losing data outside the anchor.",
         "address op confirm?",
     ),
     (
         "freeze",
         Write,
-        "Freeze above or left of a cell, or unfreeze. Returns pane sizes.",
+        "Keep rows above a cell, columns to its left or both visible while scrolling. Use mode none to unfreeze. Returns frozen row and column counts.",
         "address mode",
     ),
     (
         "sheet",
         Write,
-        "Add, rename, duplicate, move, hide, color or delete tabs. Confirm nonempty deletion. Returns names.",
+        "Add, rename, duplicate, move, hide, show, color or delete a tab. Deleting a nonempty tab requires confirm=true. Returns sheet names. Use xlsx_clear to keep the tab.",
         "op sheet? name? index? color? confirm?",
     ),
     (
         "name",
         Write,
-        "Upsert or delete a workbook or sheet reference by name.",
+        "Define or replace a named reference with ref, or delete it by name. Scope defaults to workbook or can name an existing sheet. Returns the name. Check scope with xlsx_list_names.",
         "op name scope? ref?",
     ),
     (
         "sort",
         Write,
-        "Sort rows by 1-based range columns. Tables sort whole rows.",
+        "Reorder rows by 1-based column keys within a range. Set header=true to keep headings. Tables sort whole rows. Returns the address and changes. Use xlsx_filter to hide rows instead.",
         "address keys header? case_sensitive? owner?",
     ),
     (
         "filter",
         Write,
-        "Apply, clear or remove sheet or table filters. Returns visible row count.",
+        "Enable, apply, reapply, clear or remove sheet or table filters. Apply requires columns with criteria. Returns the visible row count. Use xlsx_sort to reorder rows.",
         "address op columns? owner?",
     ),
     (
         "replace",
         Write,
-        "Replace first or all literal matches. Returns count and skipped cells.",
+        "Replace the first literal match in values or formulas, or set all=true for every match. Preview with xlsx_find. Returns edited cell count and skipped coordinates.",
         "query replacement scope? mode? case_sensitive? whole_cell? all?",
     ),
     (
         "conditional-format",
         Write,
-        "Upsert, delete or reorder formatting rules. See xlsx_list_rules for IDs.",
+        "Upsert a formatting rule for a range, delete by id or reorder by ids from xlsx_list_rules. Returns the rule on upsert. For fixed styles use xlsx_format.",
         "address op rule? id? priority? ids?",
     ),
     (
         "validation",
         Write,
-        "Upsert or delete a range validation rule. Get IDs from xlsx_list_rules.",
+        "Set input constraints and messages for a range. Upsert requires kind. Delete requires an id from xlsx_list_rules. Returns the address and changes. Use xlsx_conditional_format for visual cues.",
         "address op id? kind? operator? formula1? formula2? allow_blank? show_dropdown? show_input_message? prompt_title? prompt? show_error_message? error_style? error_title? error?",
     ),
     (
         "comment",
         Write,
-        "Set a note or start, reply to, edit, resolve, reopen or delete a thread.",
+        "Write a cell note or start, reply to, edit, resolve, reopen or delete a thread. Supply text for new messages and get thread IDs from xlsx_list_comments. Returns the address and changes.",
         "address op id? author? text? date_time?",
     ),
     (
         "hyperlink",
         Write,
-        "Set or remove a cell link without opening the target.",
+        "Add or update a link on a range using a target or internal location, or delete the link. Returns the address without opening the link. Check links with xlsx_inspect.",
         "address op target? location? label? tooltip?",
     ),
     (
         "chart",
         Write,
-        "Add a chart with series or update, move or delete by ID.",
+        "Add a chart with series and an anchor, or update, move or delete by ID from xlsx_list_charts. Updates reject missing charts. Returns the output path and changes. Use xlsx_sparkline for in-cell charts.",
         "op sheet? id? type? series? anchor? options?",
     ),
     (
         "sparkline",
         Write,
-        "Create or update in-cell charts from a source range or delete by cell.",
+        "Create or update in-cell charts from a source range, or delete by cell. Multiple destinations must match the source row or column count. Returns the address and changes. Use xlsx_chart for floating charts.",
         "address op source? type? options?",
     ),
     (
         "page-setup",
         Write,
-        "Set or clear print area, margins and scaling. Returns page setup.",
+        "Set or clear print area, margins, scaling, headers and page breaks on an existing sheet. Returns updated print settings. Check pagination with xlsx_page_preview.",
         "sheet area? titles? paper? margins? orientation? fit? breaks? scale? page_order? horizontal_centered? vertical_centered? grid_lines? headings? header? footer? clear?",
     ),
     (
         "protection",
         Write,
-        "Set or clear workbook or sheet protection. Returns settings.",
+        "Set or clear protection for the workbook or a named sheet. New workbook protection locks structure by default. Returns the resulting permissions. Check locks with xlsx_inspect.",
         "scope op permissions?",
     ),
     (
         "recalc",
         Write,
-        "Recalculate all formulas now and save. Returns changed results.",
+        "Recalculate all formulas now, clear the pending recalculation flag and save in place or to output_path. Returns changed results. Use after edits with defer=true, then check xlsx_errors for formula failures.",
         "",
     ),
     (
         "import-csv",
         Write,
-        "Overwrite cells with delimited text or target new:Sheet. Returns row and column counts.",
+        "Import delimited text at a destination cell, overwriting cells, or use new:Sheet to add a tab. Accepts comma, semicolon or tab delimiters. Returns row and column counts.",
         "source_path destination? delimiter? columns?",
     ),
     (
         "export",
         Write,
-        "Export one range or sheet as CSV, TSV or MD, or pages as PDF or PNG. Refuses overwrite.",
+        "Write one range or sheet as CSV, TSV or Markdown, or render pages as PDF or PNG. Requires a new output_path and refuses overwrite. Returns output and row or page count. Check layout with xlsx_page_preview.",
         "path format scope? output_path dpi? escape_formulas? values? include_hidden? first_row_header?",
     ),
     (
         "print",
         Write,
-        "Submit one confirmed print job for consecutive 1-based pages. Returns page count.",
+        "Submit one print job for a sheet, range or workbook. Requires confirm=true and consecutive 1-based pages if specified. Returns submission status and page count. Check page numbers with xlsx_page_preview first.",
         "path scope? pages? confirm",
     ),
     (
@@ -313,7 +313,7 @@ pub(crate) fn is_edit(name: &str) -> bool {
     !matches!(name, "new" | "export" | "print" | "index" | "set")
 }
 
-// Build the short nested wire schemas once, also used by the batch catalog.
+// Build the short nested wire schemas.
 fn fields(keys: &str, kind: &str) -> Value {
     let mut props = json!({});
     for k in keys.split_whitespace() {
@@ -327,22 +327,20 @@ fn fields(keys: &str, kind: &str) -> Value {
 }
 
 fn batch_items() -> Value {
-    let mut variants = vec![];
+    // Each edit is validated against its operation at runtime.
+    let mut names = vec![];
+    let mut props = json!({});
     for &(name, method, _, params) in SPECS {
         if method != Write || !batch_allowed(name) {
             continue;
         }
-        let mut props = json!({"op":{"const":name}});
-        let mut required = vec!["op"];
+        names.push(name);
         for field in params.split_whitespace() {
             let k = field.trim_end_matches('?');
             if matches!(k, "path" | "output_path") {
                 continue;
             }
             let key = if k == "op" { "action" } else { k };
-            if k == field {
-                required.push(key)
-            }
             props[key] = if k == "value" {
                 let scalar = |tags: &[&str], kind: &str| {
                     schema(
@@ -352,19 +350,19 @@ fn batch_items() -> Value {
                 };
                 json!({"oneOf":[scalar(&["Text","Formula"],"string"),scalar(&["Number"],"number"),scalar(&["Bool"],"boolean"),schema(json!({"type":{"const":"Empty"}}), &["type"])]})
             } else {
-                property(name, k, false)
+                json!({})
             };
         }
-        variants.push(schema(props, &required))
     }
-    json!({"oneOf":variants})
+    props["op"] = json!({"type":"string","enum":names});
+    schema(props, &["op"])
 }
 
 pub(crate) fn batch_allowed(name: &str) -> bool {
     name == "set" || is_edit(name) && !matches!(name, "edit" | "import-csv" | "recalc")
 }
 
-fn property(name: &str, k: &str, include_desc: bool) -> Value {
+fn property(name: &str, k: &str) -> Value {
     let choices = match (name, k) {
         ("find" | "replace", "mode") => "values formulas",
         ("trace", "direction") => "precedents dependents",
@@ -431,28 +429,32 @@ fn property(name: &str, k: &str, include_desc: bool) -> Value {
         _ => "string",
     };
     let mut prop = json!({"type":kind});
-    if include_desc {
-        let desc = match (name, k) {
-            (_, "force_unprotect") => "Remove protection",
-            (_, "strip_signatures") => "Drop signatures",
-            ("new" | "export", "output_path") => "New file",
-            (_, "output_path") => "Omit to overwrite",
-            (_, "defer") => "Recalc on open",
-            ("merge", "confirm") => "Allow data loss",
-            ("sheet", "confirm") => "Delete nonempty tab",
-            ("edit", "confirm") => "Allow lossy merges and tab deletion",
-            ("print", "confirm") => "Send to printer",
-            _ => return prop,
-        };
-        prop["description"] = json!(desc);
-    }
+    let desc = match (name, k) {
+        (_, "force_unprotect") => "Remove protection",
+        (_, "strip_signatures") => "Drop signatures",
+        ("new" | "export", "output_path") => "New file",
+        (_, "output_path") => "Omit to overwrite",
+        (_, "defer") => "Recalc on open",
+        ("merge", "confirm") => "Allow data loss",
+        ("sheet", "confirm") => "Delete nonempty tab",
+        ("edit", "confirm") => "Allow lossy merges and tab deletion",
+        ("print", "confirm") => "Send to printer",
+        _ => return prop,
+    };
+    prop["description"] = json!(desc);
     prop
 }
 
 pub(crate) fn tools() -> Vec<McpToolDef> {
     let mut tools = legacy();
     for &(name, method, desc, fields) in &SPECS[4..] {
+        let mut desc = desc.to_owned();
         let fields = if method == Write && is_edit(name) {
+            if !matches!(name, "edit" | "recalc") {
+                desc.push_str(
+                    " Saves in place or to output_path. Set defer=true to recalculate on open.",
+                );
+            }
             let defer = if name == "recalc" { "" } else { " defer?" };
             format!("path {fields} output_path? strip_signatures? force_unprotect?{defer}")
         } else {
@@ -465,7 +467,7 @@ pub(crate) fn tools() -> Vec<McpToolDef> {
             if k == field {
                 required.push(k)
             }
-            props[k] = property(name, k, true);
+            props[k] = property(name, k);
         }
         let id = format!("xlsx_{}", name.replace('-', "_"));
         let mut schema = schema(props, &required);
