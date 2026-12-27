@@ -90,8 +90,9 @@ Mouse: click/drag/Ctrl+click/Shift+click cells & headers, double-click borders t
 ### Working with an agent on the same file
 
 When another program saves the open workbook, an idle studio shows the new version within a moment, on the
-same sheet and position. With unsaved edits the status line offers `[R]` Reload or `[K]` Keep my edits.
-In the middle of an action, such as typing, dragging or a pending cut, nothing is reloaded until it ends.
+same sheet and position. With unsaved edits the status line offers `Alt+R` to reload or `Alt+K` to keep
+your edits. In the middle of an action, such as typing, dragging or a pending cut, nothing is reloaded until it
+ends.
 
 An agent of the same OS user can read the current selection with `xlsx_inspect` op `selection` and show
 you a range with `xlsx_edit` op `goto`, which is refused while you have unsaved edits or are in the

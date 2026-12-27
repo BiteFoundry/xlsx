@@ -38,7 +38,7 @@ use ratatui::crossterm::event::{
     KeyEvent, KeyModifiers as Mods, MouseButton, MouseEvent, MouseEventKind as Mouse,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     mem,
     path::PathBuf,
     time::{Duration, Instant},
@@ -197,6 +197,12 @@ fn highlighted(picker: &ThemePickerState) -> Option<SemanticStyles> {
     picker
         .selected_entry()
         .map(|e| SemanticStyles::new(e.tokens.clone()))
+}
+/// The first index that is not hidden, or `first` if all are.
+fn first_visible(hidden: &BTreeSet<u32>, first: u32, last: u32) -> u32 {
+    (first..=last)
+        .find(|i| !hidden.contains(i))
+        .unwrap_or(first)
 }
 fn shortcut(key: KeyEvent) -> Option<ActionId> {
     let shift = key.modifiers.contains(Mods::SHIFT);
@@ -366,12 +372,6 @@ impl StudioApp {
             return false;
         }
         let keys = self.input.burst.keys();
-        let lone = (keys.len() == 1).then(|| keys[0]);
-        if lone.is_some_and(|key| self.conflict_key(key)) {
-            self.input.burst = Default::default();
-            return true;
-        }
-        let keys = self.input.burst.keys();
         let breaks = keys.iter().filter(|k| matches!(k.code, Enter | Char('\t')));
         // With bracketed paste on, a real paste arrives whole, so one line ending in Enter
         // is fast typing (`1⏎` over SSH or tmux) and replays as keys outside modals.
@@ -529,6 +529,9 @@ impl StudioApp {
                     });
                 }
             }
+            return Ok(());
+        }
+        if self.conflict_key(key) {
             return Ok(());
         }
         if self.ui.focus == FocusArea::Drawer
@@ -963,7 +966,7 @@ impl StudioApp {
         self.jump_to(id, ranges);
         Ok(())
     }
-    /// Selects `ranges` of a visible sheet and scrolls to the first.
+    /// Selects `ranges` of a visible sheet and scrolls to the first visible cell of the first.
     fn jump_to(&mut self, id: u32, mut ranges: Vec<CellRange>) {
         self.cancel();
         self.switch(id);
@@ -973,10 +976,19 @@ impl StudioApp {
         } else {
             range
         };
+        let view = &self.ui.view;
+        let mut active = CellCoord {
+            row: first_visible(&view.hidden_rows, range.start.row, range.end.row),
+            col: first_visible(&view.hidden_cols, range.start.col, range.end.col),
+        };
+        if active != range.start {
+            // A merge shows and edits its first cell, also when that row or column is hidden.
+            active = merged(&view.merges, active).start;
+        }
         self.ui.view.selection = CellSelection {
             range,
             additional: ranges,
-            ..CellSelection::single(range.start)
+            ..CellSelection::single(active)
         };
         self.reveal();
     }
@@ -1173,18 +1185,17 @@ impl StudioApp {
             row: if rows > 0 { r.end.row } else { r.start.row },
             col: if cols > 0 { r.end.col } else { r.start.col },
         };
-        let advance =
-            |start: u32, delta: i32, max: u32, hidden: &std::collections::BTreeSet<u32>| {
-                let mut at = start.saturating_add_signed(delta).clamp(1, max);
-                while hidden.contains(&at) {
-                    let next = at.saturating_add_signed(delta.signum());
-                    if next == at || next == 0 || next > max {
-                        return start;
-                    }
-                    at = next;
+        let advance = |start: u32, delta: i32, max: u32, hidden: &BTreeSet<u32>| {
+            let mut at = start.saturating_add_signed(delta).clamp(1, max);
+            while hidden.contains(&at) {
+                let next = at.saturating_add_signed(delta.signum());
+                if next == at || next == 0 || next > max {
+                    return start;
                 }
-                at
-            };
+                at = next;
+            }
+            at
+        };
         anchor(CellCoord {
             row: advance(c.row, rows, CellCoord::MAX_ROW, &v.hidden_rows),
             col: advance(c.col, cols, CellCoord::MAX_COL, &v.hidden_cols),

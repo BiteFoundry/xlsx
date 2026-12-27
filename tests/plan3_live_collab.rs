@@ -139,12 +139,12 @@ fn protects(name: &str, start: impl Fn(&mut StudioApp), end: impl Fn(&mut Studio
     start(&mut app);
     assert!(app.has_active_interaction(), "{name}");
     assert!(!takes_edit(&mut app, &path), "{name}");
-    assert!(screen(&mut app).contains("[R] Reload"), "{name}");
+    assert!(screen(&mut app).contains("[Alt+R] Reload"), "{name}");
     end(&mut app);
     assert!(!app.has_active_interaction(), "{name} ended");
     app.check_live();
     assert_ne!(shown(&app, "Z1"), "", "{name} ended");
-    assert!(!screen(&mut app).contains("[R] Reload"), "{name} ended");
+    assert!(!screen(&mut app).contains("[Alt+R] Reload"), "{name} ended");
 }
 fn allows(name: &str, start: impl Fn(&mut StudioApp)) {
     let (_dir, path) = book();
@@ -408,24 +408,32 @@ fn unsaved_edits_choose_between_reload_and_keep() {
     };
     dirty(&mut app);
     assert!(!takes_edit(&mut app, &path));
-    assert!(screen(&mut app).contains("[R] Reload / [K] Keep my edits"));
+    assert!(screen(&mut app).contains("[Alt+R] Reload · [Alt+K] Keep"));
 
-    // Typed words are not answers.
-    for c in "rk".chars() {
-        let k = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-        app.handle_event(Event::Key(k));
+    // Typed words are not answers, however slowly they start.
+    for word in ["rent", "kent", "Rent", "Kent"] {
+        at(&mut app, "A2");
+        for c in word.chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.ui.draft, word);
+        // Nor are the shortcuts while a cell is being typed.
+        key(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
+        key(&mut app, KeyCode::Char('k'), KeyModifiers::ALT);
+        assert_eq!(app.ui.draft, word);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            (shown(&app, "A1"), shown(&app, "A2")),
+            ("5".into(), word.into())
+        );
+        assert!(screen(&mut app).contains("[Alt+R] Reload"));
     }
-    app.tick(Instant::now() + Duration::from_millis(50));
-    assert_eq!(app.ui.draft, "rk");
-    press(&mut app, KeyCode::Char('r'));
-    assert_eq!(app.ui.draft, "rkr");
-    esc(&mut app);
 
-    press(&mut app, KeyCode::Char('k'));
-    assert!(!screen(&mut app).contains("[R] Reload"));
+    key(&mut app, KeyCode::Char('k'), KeyModifiers::ALT);
+    assert!(!screen(&mut app).contains("[Alt+R] Reload"));
     assert!(app.session.is_dirty() && !app.is_editing());
     app.check_live();
-    assert!(!screen(&mut app).contains("[R] Reload"));
+    assert!(!screen(&mut app).contains("[Alt+R] Reload"));
     // Saving would still overwrite the other version.
     assert!(matches!(
         app.session.save(),
@@ -434,17 +442,17 @@ fn unsaved_edits_choose_between_reload_and_keep() {
 
     // A newer version asks again. One that does not open keeps everything.
     assert!(!takes_edit(&mut app, &path));
-    assert!(screen(&mut app).contains("[R] Reload"));
+    assert!(screen(&mut app).contains("[Alt+R] Reload"));
     let good = fs::read(&path).unwrap();
     fs::write(&path, "not a workbook").unwrap();
     app.check_live();
-    press(&mut app, KeyCode::Char('r'));
+    key(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
     assert!(app.session.is_dirty() && shown(&app, "A1") == "5");
     assert!(app.session.undo_label().is_some());
     fs::write(&path, good).unwrap();
     app.toasts.clear();
     app.check_live();
-    press(&mut app, KeyCode::Char('r'));
+    key(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
     assert!(!app.session.is_dirty() && shown(&app, "A1").is_empty());
     assert_ne!(shown(&app, "Z1"), "");
 
@@ -459,7 +467,7 @@ fn unsaved_edits_choose_between_reload_and_keep() {
     dirty(&mut app);
     fs::write(&path, fs::read(&path).unwrap()).unwrap();
     app.check_live();
-    assert!(!screen(&mut app).contains("[R] Reload"));
+    assert!(!screen(&mut app).contains("[Alt+R] Reload"));
     app.session.save().unwrap();
 }
 
@@ -617,10 +625,18 @@ mod terminal {
             Self::start_with(dir, args, &[])
         }
         fn start_with(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Self {
+            Self::start_sized(dir, args, env, (140, 40))
+        }
+        fn start_sized(
+            dir: &Path,
+            args: &[&str],
+            env: &[(&str, &Path)],
+            (ws_col, ws_row): (u16, u16),
+        ) -> Self {
             let (mut master, mut slave) = (0, 0);
             let mut size = libc::winsize {
-                ws_row: 40,
-                ws_col: 140,
+                ws_row,
+                ws_col,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
@@ -737,11 +753,34 @@ mod terminal {
         entries.filter(|e| e["file_path"] == path).collect()
     }
 
-    /// Replaces the file in one step and times until `text` is on screen.
-    fn swap(studio: &Studio, path: &Path, bytes: &[u8], text: &str) -> Duration {
+    /// What the saved file shows in a cell.
+    fn saved(path: &Path, sheet: u32, a1: &str) -> String {
+        let session = WorkbookSession::open(path).unwrap();
+        let c = CellCoord::from_a1(a1).unwrap();
+        let cell = session
+            .active_grid(sheet)
+            .unwrap()
+            .cells
+            .get(&(c.row, c.col));
+        cell.map(|c| c.display.clone()).unwrap_or_default()
+    }
+    /// Types `text` into the active cell and saves.
+    fn type_and_save(studio: &mut Studio, path: &Path, text: &str) {
+        studio.send(text);
+        studio.send("\r");
+        until("edit", || fetch_selection("xlsx", path).unwrap().dirty);
+        studio.send("\x13"); // Ctrl+S
+        until("save", || !fetch_selection("xlsx", path).unwrap().dirty);
+    }
+
+    fn replace(path: &Path, bytes: &[u8]) {
         let next = path.with_extension("next");
         fs::write(&next, bytes).unwrap();
         fs::rename(&next, path).unwrap();
+    }
+    /// Replaces the file in one step and times until `text` is on screen.
+    fn swap(studio: &Studio, path: &Path, bytes: &[u8], text: &str) -> Duration {
+        replace(path, bytes);
         let start = Instant::now();
         studio.wait(text);
         start.elapsed()
@@ -795,7 +834,7 @@ mod terminal {
         studio.send("\x1bOP"); // F1
         studio.send("h");
         edit(&path, json!([set("C5", "WAITED")]));
-        studio.wait("[R] Reload");
+        studio.wait("[Alt+R] Reload");
         assert_eq!(goto(&path, "Costs!A1"), Err("active_interaction".into()));
         assert!(!studio.drew("WAITED"));
         assert_eq!(active(&path), "'Sheet1'!A1");
@@ -857,6 +896,164 @@ mod terminal {
         studio.send("\x13"); // Ctrl+S
         until("save", || !fetch_selection("xlsx", &path).unwrap().dirty);
         assert!(goto(&path, "Sheet1!A1").is_ok());
+    }
+
+    #[test]
+    fn words_typed_beside_the_conflict_message_reach_the_cells() {
+        let (dir, path) = book();
+        let mut studio = Studio::start(dir.path(), &["book.xlsx"]);
+        ready(&path);
+        studio.send("5\r");
+        edit(&path, json!([set("C5", "THEIRS")]));
+        studio.wait("[Alt+R] Reload · [Alt+K] Keep");
+        let preview = |address: &str| {
+            let selection = fetch_selection("xlsx", &path).unwrap();
+            assert!(selection.dirty, "{address}");
+            assert_eq!(selection.selection["active"], address);
+            selection.selection["text_preview"].clone()
+        };
+        for (word, address) in [("rent", "'Sheet1'!A2"), ("kent", "'Sheet1'!A3")] {
+            studio.send(&word[..1]);
+            thread::sleep(Duration::from_millis(90));
+            studio.send(&word[1..]);
+            studio.send("\r");
+            studio.send("\x1b[A"); // Up, back to the typed cell
+            until(word, || preview(address) == word);
+            studio.send("\x1b[B");
+        }
+        assert!(!studio.drew("THEIRS"));
+        studio.send("\x1br");
+        studio.wait("THEIRS");
+        assert!(!fetch_selection("xlsx", &path).unwrap().dirty);
+        goto(&path, "A1:A3").unwrap();
+        let selection = fetch_selection("xlsx", &path).unwrap().selection;
+        assert_eq!(selection["text_preview"], "");
+    }
+
+    #[test]
+    fn goto_activates_the_first_visible_cell_of_a_range() {
+        let (dir, path) = book();
+        edit(
+            &path,
+            json!([
+                set("B5", "HIDDEN"),
+                {"op":"rows","action":"hide","params":{"address":"A5"}},
+                {"op":"columns","action":"hide","params":{"address":"E1"}}
+            ]),
+        );
+        let mut studio = Studio::start(dir.path(), &["book.xlsx"]);
+        ready(&path);
+        assert_eq!(goto(&path, "B5"), Err("hidden_target".into()));
+        assert_eq!(active(&path), "'Sheet1'!A1");
+        goto(&path, "E5:F6").unwrap();
+        assert_eq!(active(&path), "'Sheet1'!F6");
+        let shown = goto(&path, "B5:B6").unwrap();
+        assert_eq!(shown, json!({"address":"'Sheet1'!B5:B6"}));
+        let selection = fetch_selection("xlsx", &path).unwrap().selection;
+        assert_eq!(selection["active"], "'Sheet1'!B6");
+        assert_eq!(selection["primary_range"], "'Sheet1'!B5:B6");
+        type_and_save(&mut studio, &path, "9");
+        assert_eq!(saved(&path, 1, "B5"), "HIDDEN");
+        assert_eq!(saved(&path, 1, "B6"), "9");
+    }
+
+    #[test]
+    fn a_goto_that_cannot_be_shown_goes_back() {
+        let (dir, path) = book();
+        edit(
+            &path,
+            json!([{"op":"freeze","params":{"address":"A31","mode":"row"}}]),
+        );
+        let small = |dir: &Path| Studio::start_sized(dir, &["book.xlsx"], &[], (80, 24));
+        let mut studio = small(dir.path());
+        ready(&path);
+        goto(&path, "A1").unwrap();
+        assert_eq!(goto(&path, "B70"), Err("not_visible".into()));
+        assert_eq!(active(&path), "'Sheet1'!A1");
+        type_and_save(&mut studio, &path, "9");
+        assert_eq!(saved(&path, 1, "A1"), "9");
+        assert_eq!(saved(&path, 1, "B70"), "");
+
+        // From another sheet as well, which both sheets still remember.
+        goto(&path, "Sheet1!C3").unwrap();
+        goto(&path, "Costs!D40:E41").unwrap();
+        assert_eq!(goto(&path, "Sheet1!B70"), Err("not_visible".into()));
+        let selection = fetch_selection("xlsx", &path).unwrap().selection;
+        assert_eq!(selection["active"], "'Costs'!D40");
+        assert_eq!(selection["primary_range"], "'Costs'!D40:E41");
+        studio.send("\x1b[5;5~"); // Ctrl+PgUp
+        until("Sheet1", || active(&path) == "'Sheet1'!C3");
+        studio.send("\x1b[6;5~");
+        until("Costs", || active(&path) == "'Costs'!D40");
+        type_and_save(&mut studio, &path, "8");
+        assert_eq!(saved(&path, 2, "D40"), "8");
+        assert_eq!(saved(&path, 1, "B70"), "");
+    }
+
+    #[test]
+    fn goto_never_reports_a_cell_behind_a_drawer() {
+        let (dir, path) = book();
+        // Below the targets, because the formula bar shows the target itself.
+        edit(&path, json!([set("A7", "COVERED"), set("E7", "BESIDE")]));
+        let mut studio = Studio::start_sized(dir.path(), &["book.xlsx"], &[], (80, 24));
+        ready(&path);
+        studio.wait("COVERED");
+        goto(&path, "F9").unwrap();
+        studio.send("\x1bOP"); // F1 W S opens the Sheets drawer over the grid.
+        studio.send("w");
+        studio.send("s");
+        studio.mark();
+        assert_eq!(goto(&path, "A6"), Err("not_visible".into()));
+        assert_eq!(active(&path), "'Sheet1'!F9");
+        assert!(!studio.drew("COVERED"));
+
+        // Scrolling brings any later column out from behind it.
+        goto(&path, "Z900").unwrap();
+        studio.mark();
+        goto(&path, "E6").unwrap();
+        assert_eq!(active(&path), "'Sheet1'!E6");
+        assert!(studio.drew("BESIDE"));
+
+        studio.send("\x1b");
+        studio.mark();
+        goto(&path, "A6").unwrap();
+        assert!(studio.drew("COVERED"));
+    }
+
+    #[test]
+    fn goto_loads_a_repaired_file_at_once() {
+        let (dir, path) = book();
+        let old = fs::read(&path).unwrap();
+        edit(
+            &path,
+            json!([
+                {"op":"sheet","action":"add","params":{"name":"Repaired"}},
+                set("Repaired!B2", "VALID")
+            ]),
+        );
+        let good = fs::read(&path).unwrap();
+        fs::write(&path, &old).unwrap();
+        let studio = Studio::start(dir.path(), &["book.xlsx"]);
+        ready(&path);
+        for repaired in [&good, &old] {
+            replace(&path, b"not a workbook");
+            assert_eq!(goto(&path, "Costs!A1"), Err("reload_failed".into()));
+            // The watcher has reported the broken version, too.
+            thread::sleep(Duration::from_millis(400));
+            assert_eq!(goto(&path, "Costs!A1"), Err("reload_failed".into()));
+            replace(&path, repaired);
+            let start = Instant::now();
+            let found = goto(&path, "Repaired!B2");
+            println!("goto after the repair: {:?}", start.elapsed());
+            if *repaired == good {
+                found.unwrap();
+                assert!(studio.drew("VALID"));
+                assert_eq!(active(&path), "'Repaired'!B2");
+            } else {
+                assert_eq!(found, Err("not_found".into()));
+                goto(&path, "Costs!A1").unwrap();
+            }
+        }
     }
 
     #[test]
