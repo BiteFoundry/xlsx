@@ -149,6 +149,52 @@ fn round(pt: f32) -> f64 {
     (f64::from(pt) * 10.).round() / 10.
 }
 
+/// Cells that show a data bar instead of their number, by the rules the grid follows.
+/// Evaluating an expression or a formula threshold runs the calculation engine, so a copy of the
+/// workbook takes those rules out: such an expression never matches and such a threshold is the
+/// lowest value.
+fn hidden_by_bars(book: &WorkbookSession, sheet_id: u32) -> anyhow::Result<BTreeSet<CellCoord>> {
+    let rules = book.conditional_formats(sheet_id)?;
+    if rules.iter().all(|r| r.show_value) {
+        return Ok(BTreeSet::new());
+    }
+    let mut edits = vec![];
+    for mut rule in rules {
+        let mut calculated = rule.kind == CfRuleKind::Expression;
+        if calculated {
+            rule.formulas.clear();
+        }
+        for t in &mut rule.thresholds {
+            if t.kind == CfValueType::Formula {
+                (t.kind, t.value) = (CfValueType::Min, None);
+                calculated = true;
+            }
+        }
+        if calculated {
+            edits.push(XlsxEdit::ConditionalFormat(RuleEdit::Upsert {
+                sheet_id,
+                rule,
+            }));
+        }
+    }
+    let cf = if edits.is_empty() {
+        book.evaluate_conditional_formats(sheet_id)?
+    } else {
+        let mut copy = book.workbook().duplicate()?;
+        let opts = EditOptions {
+            strip_signatures: true,
+            force_unprotect: true,
+        };
+        copy.apply_in_memory_deferred(&edits, opts)?;
+        copy.evaluate_conditional_formats(sheet_id)?
+    };
+    Ok(cf
+        .into_iter()
+        .filter(|(_, e)| e.bar_fraction.is_some() && !e.show_value)
+        .map(|(coord, _)| coord)
+        .collect())
+}
+
 fn numbers(
     book: &WorkbookSession,
     grid: &SheetGridData,
@@ -157,9 +203,7 @@ fn numbers(
     ctx: &mut DrawCtx<'_>,
     findings: &mut Vec<Value>,
 ) -> anyhow::Result<()> {
-    let mut bars = book.conditional_formats(view.sheet_id)?;
-    bars.retain(|r| r.kind == CfRuleKind::DataBar);
-    bars.sort_by_key(|r| r.priority);
+    let hidden = hidden_by_bars(book, view.sheet_id)?;
     let (rows, cols) = (
         axis_metrics(view, true, mdw),
         axis_metrics(view, false, mdw),
@@ -171,14 +215,10 @@ fn numbers(
         let CellValue::Number(n) = c.value else {
             continue;
         };
-        let at = CellRange::single(c.coord);
-        // The first data bar over a cell can hide its number. Its rule alone tells, uncalculated.
-        let bar = bars
-            .iter()
-            .find(|r| r.ranges.iter().any(|a| read::intersects(*a, at)));
-        if bar.is_some_and(|r| !r.show_value) {
+        if hidden.contains(&c.coord) {
             continue;
         }
+        let at = CellRange::single(c.coord);
         let merge = view.merges.iter().find(|m| read::intersects(**m, at));
         let r = merge.copied().unwrap_or(at);
         let px = |axis: &crate::studio::geom::AxisMetrics, a: u32, b: u32| {
