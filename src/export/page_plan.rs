@@ -74,7 +74,7 @@ struct Axis {
 }
 
 /// Row heights or column widths in points, from the `sheetFormatPr` defaults.
-fn axis_metrics(view: &SheetViewMeta, row: bool, mdw: f64) -> AxisMetrics {
+pub(crate) fn axis_metrics(view: &SheetViewMeta, row: bool, mdw: f64) -> AxisMetrics {
     let pt = |chars| styles::px_from_mdw_width(chars, mdw) as f64 * 0.75;
     let (sizes, hidden, default, fallback) = if row {
         (
@@ -472,6 +472,33 @@ impl<'a> PagePlan<'a> {
         setup: Option<&PageSetupInfo>,
         builder: Option<&'a ChartBuilder<'a>>,
     ) -> Result<Self> {
+        let plan = Self::build(book, scope, setup, builder, true)?;
+        ensure!(
+            !plan.groups.is_empty(),
+            "no printable cells; select a visible range"
+        );
+        Ok(plan)
+    }
+    /// All used cells of the active sheet, shrunk onto few pages that ignore its print area.
+    /// Conditional formats are left out: evaluating them runs the calculation engine.
+    pub(crate) fn for_audit(book: &'a WorkbookSession) -> Result<Self> {
+        let setup = PageSetupInfo {
+            paper_size: Some(66),
+            scale: Some(10),
+            header_footer: book
+                .page_setup(book.position.active_sheet_id)?
+                .header_footer,
+            ..Default::default()
+        };
+        Self::build(book, PrintScope::CurrentSheet, Some(&setup), None, false)
+    }
+    fn build(
+        book: &'a WorkbookSession,
+        scope: PrintScope,
+        setup: Option<&PageSetupInfo>,
+        builder: Option<&'a ChartBuilder<'a>>,
+        rules: bool,
+    ) -> Result<Self> {
         let mut plan = Self {
             book,
             sheets: vec![],
@@ -518,7 +545,11 @@ impl<'a> PagePlan<'a> {
             if let Some(n) = p.paper_size.filter(|&n| paper(n).is_none()) {
                 notices.push(format!("Paper size {n} unknown; printed on A4"))
             }
-            let cf = book.evaluate_conditional_formats(id)?;
+            let cf = if rules {
+                book.evaluate_conditional_formats(id)?
+            } else {
+                Default::default()
+            };
             let areas = match scope {
                 PrintScope::Selection(r) => vec![r],
                 _ if !p.print_area.is_empty() => p.print_area.clone(),
@@ -571,10 +602,6 @@ impl<'a> PagePlan<'a> {
                 notices,
             });
         }
-        ensure!(
-            !plan.groups.is_empty(),
-            "no printable cells; select a visible range"
-        );
         Ok(plan)
     }
     pub fn page_count(&self) -> usize {

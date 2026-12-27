@@ -41,11 +41,33 @@ pub(super) fn query(wb: &XlsxWorkbook, a: &Value) -> Result<FindQuery> {
         whole_cell: flag(a, "whole_cell"),
     })
 }
-pub(super) fn intersects(a: CellRange, b: CellRange) -> bool {
+pub(crate) fn intersects(a: CellRange, b: CellRange) -> bool {
     a.start.row <= b.end.row
         && b.start.row <= a.end.row
         && a.start.col <= b.end.col
         && b.start.col <= a.end.col
+}
+/// Errors and circular references of the visible sheets, then the saved errors of hidden ones.
+/// Protected formulas stay hidden, and nothing is recalculated.
+pub(crate) fn errors(book: &WorkbookSession, only: Option<u32>) -> Result<Vec<Value>> {
+    let mut items = vec![];
+    let wb = book.workbook();
+    let mut sheets = wb.view_meta().sheets;
+    sheets.retain(|s| only.is_none_or(|id| s.sheet_id == id));
+    for e in formula_ux::ErrorInspector::scan_workbook(book).errors {
+        if let Some(s) = sheets.iter().find(|s| s.sheet_id == e.sheet_id) {
+            items.push(json!({"sheet":s.name,"address":e.coord.to_a1(),"error":e.error,"formula":e.formula,"message":e.message}))
+        }
+    }
+    sheets.retain(|s| s.visibility != SheetVisibility::Visible);
+    for s in sheets {
+        for c in wb.read_sheet(&s.name)?.cells.into_values() {
+            if let CellValue::Error(e) = c.value {
+                items.push(json!({"sheet":s.name,"address":c.coord.to_a1(),"error":e,"formula":c.formula.filter(|_|!c.formula_hidden)}))
+            }
+        }
+    }
+    Ok(items)
 }
 pub(crate) fn run_local_search(scope: &PathScope, a: &Value, max: usize) -> anyhow::Result<String> {
     crate::api::validate("search", a, false)?;
@@ -180,7 +202,7 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value, max: usize) -> Resul
                 max,
             );
         }
-        "page-preview" => return super::write::pages(scope, name, a, &path),
+        "page-preview" => return Ok(super::write::pages(scope, name, a, &path)?.0),
         _ => {}
     }
     let session = if name == "errors" {
@@ -257,13 +279,7 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value, max: usize) -> Resul
         return Ok(json!({"direction":a["direction"],"refs":items}));
     }
     if let Some(book) = &session {
-        for e in formula_ux::ErrorInspector::scan_workbook(book).errors {
-            if let Some(s) = view.sheets.iter().find(|s| {
-                s.sheet_id == e.sheet_id && filter.as_ref().is_none_or(|f| f.sheet_id == s.sheet_id)
-            }) {
-                items.push(json!({"sheet":s.name,"address":e.coord.to_a1(),"error":e.error,"formula":e.formula,"message":e.message}))
-            }
-        }
+        return list(empty, "errors", errors(book, filter.map(|s| s.sheet_id))?);
     }
     for s in view.sheets {
         let id = s.sheet_id;
@@ -316,13 +332,6 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value, max: usize) -> Resul
                 for r in wb.data_validations(id)? {
                     if r.ranges.iter().any(|x| hit(*x)) {
                         items.push(json!({"validation":r}))
-                    }
-                }
-            }
-            "errors" if s.visibility != SheetVisibility::Visible => {
-                for c in wb.read_sheet(&s.name)?.cells.into_values() {
-                    if let CellValue::Error(e) = c.value {
-                        items.push(json!({"sheet":s.name,"address":c.coord.to_a1(),"error":e,"formula":c.formula.filter(|_|!c.formula_hidden)}))
                     }
                 }
             }

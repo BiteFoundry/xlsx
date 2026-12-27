@@ -26,7 +26,7 @@ info | | Sheet dimensions, cell and formula counts, date system and signature | 
 list_sheets | | Tab names in order | {}
 list_names | sheet? offset? | Defined names; a sheet keeps global names and its own | {}
 list_charts | sheet? offset? | Charts and sparkline groups with their ids | {}
-page_preview | scope? page? | Page count, size, header, footer and layout warnings before export or print | {"scope":"Budget","page":1}
+page_preview | scope? page? pages? dpi? inline_image? grid? | Page count, size, header, footer and layout warnings before export or print; inline_image or grid shows the pages as PNG without writing a file | {"scope":"Budget","page":1,"inline_image":true}
 search | query offset? | Full-text search across the workbooks that the index op indexed | {"query":"revenue"}
 @read cells
 find | query scope? mode? case_sensitive? whole_cell? offset? | Find literal text in values or formulas | {"query":"Total","scope":"Budget"}
@@ -35,6 +35,7 @@ list_comments | address? offset? | Notes and threads with their ids | {}
 list_rules | address offset? | Conditional formats and validation rules on a range, with their ids | {"address":"B2:B10"}
 trace | address direction | Direct precedents or dependents of a range | {"address":"B11","direction":"precedents"}
 errors | sheet? offset? | Cell errors and circular references | {}
+audit | offset? | Errors, numbers shown as # or rounded, cut-off wrapped text, leftover placeholders, unnamed chart series and characters without a font | {}
 functions | prefix? address? draft? cursor? offset? | Function signatures by prefix without path, or completion of a formula draft with path | {"prefix":"SUM"}
 @batch cells
 set | address value formula? | Write one cell | {"address":"Budget!B2","value":1500}
@@ -195,7 +196,11 @@ fn root(op: &str, mode: OpMode) -> Value {
 }
 
 fn params(op: &str, fields: &str) -> Value {
-    object(&legacy_name(op), fields)
+    let mut params = object(&legacy_name(op), fields);
+    if op == "page_preview" {
+        params["not"] = json!({ "required": ["page", "pages"] });
+    }
+    params
 }
 
 fn object(name: &str, fields: &str) -> Value {
@@ -235,7 +240,13 @@ fn described(name: &str, k: &str) -> Value {
             tagged(&["Bool"], Some("boolean")),
             tagged(&["Empty"], None)
         ] }),
-        ("set", "formula") | (_, "allow_macro_loss") => json!({ "type": "boolean" }),
+        ("set", "formula") | (_, "allow_macro_loss" | "inline_image") => {
+            json!({ "type": "boolean" })
+        }
+        (_, "grid") => json!({ "anyOf": [
+            { "type": "string", "enum": ["auto"] },
+            { "type": "integer", "minimum": 1 }
+        ] }),
         _ => property(name, k),
     };
     let note = match (name, k) {
@@ -276,6 +287,12 @@ fn described(name: &str, k: &str) -> Value {
         (_, "path") => "Path to a .xlsx or .xlsm workbook",
         (_, "dir") => "Directory of workbooks",
         (_, "allow_macro_loss") => "Allow saving .xlsm as .xlsx",
+        ("page-preview", "pages") => "1-based pages in the order to show; not together with page",
+        ("page-preview", "dpi") => "Image resolution, 150 by default",
+        ("page-preview", "inline_image") => "Return each page as a PNG image",
+        ("page-preview", "grid") => {
+            "Return one contact sheet with this many columns; all pages unless page or pages is set"
+        }
         _ => "",
     };
     if !note.is_empty() {
@@ -337,6 +354,10 @@ fn tools() -> Vec<McpToolDef> {
     inspect["properties"]["action"] = text.clone();
     inspect["properties"]["params"] = json!({ "type": "object" });
     inspect["required"] = json!(["op"]);
+    let mut export = single("xlsx_export");
+    for k in ["inline_image", "grid"] {
+        export["properties"][k] = described("export", k);
+    }
     let mut edit = object(
         "edit",
         &format!("dir? {} defer?", SAVE.replacen("path", "path?", 1)),
@@ -380,8 +401,8 @@ fn tools() -> Vec<McpToolDef> {
         .with_requires_confirm(false),
         McpToolDef::write(
             "xlsx_export",
-            "Write a range or sheet as CSV, TSV or Markdown, or render pages as PDF or PNG. Refuses to overwrite.",
-            single("xlsx_export"),
+            "Write a range or sheet as CSV, TSV or Markdown, or render pages as PDF or PNG. grid saves one PNG contact sheet; inline_image also returns the PNG. Refuses to overwrite.",
+            export,
         )
         .with_annotations(write()),
         McpToolDef::destructive(

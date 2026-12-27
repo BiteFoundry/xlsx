@@ -15,7 +15,7 @@ use crate::{
         self,
         schemas::{Method, SPECS},
     },
-    mcp,
+    audit, fonts, mcp,
     ops::{self, Mode, PathScope},
     serve, tui,
 };
@@ -63,6 +63,9 @@ pub struct UiFlags {
 pub struct Cli {
     #[command(flatten)]
     pub ui: UiFlags,
+    /// Also load the fonts in this directory, or in $BITEFOUNDRY_FONT_DIR
+    #[arg(long, value_name = "DIR", global = true)]
+    pub font_dir: Option<PathBuf>,
     /// Workbook to open in the interactive grid
     pub file: Option<PathBuf>,
     #[command(subcommand)]
@@ -85,6 +88,12 @@ pub enum Command {
     },
     /// List worksheet names in tab order
     ListSheets {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report cell errors, unreadable numbers, cut-off text, placeholders and missing fonts
+    Audit {
         file: PathBuf,
         #[arg(long)]
         json: bool,
@@ -190,6 +199,7 @@ impl Cli {
                 Command::Api(ApiCommand { json: true, .. })
                     | Command::Info { json: true, .. }
                     | Command::ListSheets { json: true, .. }
+                    | Command::Audit { json: true, .. }
                     | Command::New { json: true, .. }
                     | Command::Edit { json: true, .. }
                     | Command::Get { json: true, .. }
@@ -272,6 +282,7 @@ pub fn resolve_launch(cli: &Cli) -> Result<LaunchPlan> {
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
+    fonts::init(cli.font_dir.as_deref())?;
     let scope = PathScope::default();
     match resolve_launch(&cli)? {
         LaunchPlan::Interactive(launch) => {
@@ -293,6 +304,24 @@ pub async fn run(cli: Cli) -> Result<()> {
     match (cli.command, cli.file) {
         (Some(Command::Api(command)), _) => command.run(&scope),
         (None | Some(Command::Open { .. } | Command::New { .. }), _) => unreachable!(),
+        (Some(Command::Audit { file, json }), _) => {
+            let report = audit::report(&scope, &json!({"path":file}), usize::MAX)?;
+            if json {
+                return print_json(&report);
+            }
+            for f in report["findings"].as_array().into_iter().flatten() {
+                let at = ["sheet", "address", "part", "chart", "sample_chars"]
+                    .map(|k| audit::text(f, k));
+                let at: Vec<_> = at.into_iter().filter(|s| !s.is_empty()).collect();
+                let [severity, check, message] =
+                    ["severity", "check", "message"].map(|k| audit::text(f, k));
+                let line = format!("{severity} {check} {}: {message}", at.join(" "));
+                println!("{}", sanitize_terminal_inline(&line));
+            }
+            let s = &report["summary"];
+            println!("{} warnings, {} info", s["warnings"], s["info"]);
+            Ok(())
+        }
         (Some(Command::ListSheets { file, json }), _) => {
             let sheets = ops::list_sheets(&file)?;
             if json {
@@ -629,12 +658,12 @@ impl ApiCommand {
         let map = a
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("expected a JSON object"))?;
-        for k in self
-            .args
-            .ids()
-            .map(|id| id.as_str())
-            .filter(|k| !matches!(*k, "json" | "JSON" | "max-output-chars" | "defer"))
-        {
+        for k in self.args.ids().map(|id| id.as_str()).filter(|k| {
+            !matches!(
+                *k,
+                "json" | "JSON" | "max-output-chars" | "defer" | "font_dir"
+            )
+        }) {
             let v = self.args.get_one::<String>(k).unwrap();
             let value = if k == "offset" {
                 json!(v.parse::<usize>()?)

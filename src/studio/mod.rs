@@ -51,7 +51,7 @@ pub type LabelCache<'a> = (&'a mut TextShapeCache, u64);
 impl Default for StudioFonts {
     fn default() -> Self {
         Self {
-            fonts: cosmic_text::FontSystem::new(),
+            fonts: crate::fonts::system(),
             swash: cosmic_text::SwashCache::new(),
             text_cache: TextShapeCache::default(),
             font_gen: 0,
@@ -81,8 +81,8 @@ use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
 use bitefoundry_tui_chrome::{
     is_safe_terminal_area, refresh_cell_px_paused, write_chrome, Editor, EventReader, FramePacer,
-    SyncGuard, TerminalGuard, TerminalOptions, ToastQueue, BATCH_EVENT_CAP, BATCH_TIME_CAP,
-    FRAME_MIN_INTERVAL,
+    SyncGuard, TerminalGuard, TerminalOptions, ToastLevel, ToastQueue, BATCH_EVENT_CAP,
+    BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
 };
 use bitefoundry_tui_mouse::HitMap;
 use geom::{GridGeom, ModalView, StudioFrameView, StudioHit, StudioUiState};
@@ -194,6 +194,8 @@ pub struct StudioApp {
     area: Rect,
     protocol: ProtocolArg,
     overlay: geom::SheetOverlay,
+    /// The missing-glyph line of a workbook generation and sheet.
+    glyph_notice: (Option<(u64, u32)>, Option<String>),
 }
 
 impl StudioApp {
@@ -238,6 +240,7 @@ impl StudioApp {
             styles,
             area: Rect::ZERO,
             overlay: geom::SheetOverlay::default(),
+            glyph_notice: Default::default(),
         }
     }
 
@@ -252,6 +255,19 @@ impl StudioApp {
         if let Some(warning) = warning {
             self.toasts.warn(warning);
         }
+    }
+
+    /// Names the characters of the sheet that the pixel view can only draw as empty boxes.
+    fn prepare_glyph_notice(&mut self, id: u32) {
+        let key = Some((self.session.generation(), id));
+        if self.glyph_notice.0 == key {
+            return;
+        }
+        let fonts = &mut self.fonts.get_or_insert_with(StudioFonts::default).fonts;
+        let cells = self.session.active_grid(id).into_iter();
+        let texts = cells.flat_map(|g| g.cells.values().map(|c| c.display.as_str()));
+        let missing = crate::fonts::uncovered(fonts, texts);
+        self.glyph_notice = (key, missing.map(|w| w.notice()));
     }
 
     /// Repaints the whole studio in `styles`, as the theme picker previews and restores.
@@ -365,6 +381,7 @@ impl StudioApp {
             return None;
         }
         self.prepare_overlay_cache(self.session.position.active_sheet_id, self.ui.view_mode);
+        self.prepare_glyph_notice(self.session.position.active_sheet_id);
         let mut view = Self::view(
             &self.session,
             &self.ui,
@@ -375,6 +392,12 @@ impl StudioApp {
             &self.input,
             &self.overlay,
         );
+        // The notice shares the status line, below any toast and the totals of a selection.
+        let selection = &self.ui.view.selection;
+        if view.toast.is_none() && selection.range.is_single() && selection.additional.is_empty() {
+            let notice = self.glyph_notice.1.as_deref();
+            view.toast = notice.map(|text| (text, ToastLevel::Warning));
+        }
         let fonts = self.fonts.get_or_insert_with(StudioFonts::default);
         view.mdw = Some(popovers::measure_mdw(
             &mut fonts.fonts,
@@ -578,6 +601,11 @@ impl Display {
         app.text_ui = caps.protocol == Protocol::Halfblock;
         if app.text_ui {
             app.toasts.warn("No graphics reply. Using text view.");
+        } else if let Err(e) =
+            crate::fonts::ensure_usable(&app.fonts.get_or_insert_with(Default::default).fonts)
+        {
+            app.text_ui = true;
+            app.toasts.warn(format!("Using text view: {e}"));
         }
     }
 
@@ -871,6 +899,36 @@ mod tests {
         let mut bytes = Vec::new();
         display.paint(app, area, &mut bytes).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn missing_glyph_notice_yields_to_toasts_and_follows_edits() -> Result<()> {
+        use bitefoundry_xlsx::{CellCoord, EditValue, XlsxEdit};
+        let mut a = StudioApp::blank()?;
+        let set = |a: &mut StudioApp, text: &str| {
+            let edit = XlsxEdit::Set {
+                sheet_id: 1,
+                coord: CellCoord { row: 1, col: 1 },
+                value: EditValue::Text(text.into()),
+            };
+            let at = a.session.position.clone();
+            a.session.apply_edits(&[edit], Default::default(), at)
+        };
+        let paint = |a: &mut StudioApp| a.render_pixel_rgba(AREA, (8, 16)).unwrap().2;
+        // A private use character that no font draws.
+        set(&mut a, "x \u{10FFFD}")?;
+        let noticed = paint(&mut a);
+        let notice = a.glyph_notice.1.clone().unwrap();
+        assert!(notice.contains("Zyyy") && notice.contains("--font-dir"));
+        assert!(a.toasts.current().is_none());
+        a.toasts.warn("Changed on disk");
+        assert!(paint(&mut a) != noticed);
+        a.toasts = ToastQueue::new();
+        assert!(paint(&mut a) == noticed);
+        set(&mut a, "x")?;
+        paint(&mut a);
+        assert!(a.glyph_notice.1.is_none());
+        Ok(())
     }
 
     #[test]

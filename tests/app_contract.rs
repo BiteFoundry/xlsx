@@ -2855,7 +2855,9 @@ fn mcp_workbook_safety_contract() {
         names.sort_unstable();
         names.clone()
     };
-    assert_eq!(ops(&[OpMode::ReadOnly]), sorted(&mut READS.to_vec()));
+    // `audit` has a CLI command but no `/api` route.
+    let mut reads = [&READS[..], &["audit"]].concat();
+    assert_eq!(ops(&[OpMode::ReadOnly]), sorted(&mut reads));
     assert_eq!(
         ops(&[OpMode::BatchEdit, OpMode::StandaloneEdit]),
         sorted(&mut WRITES.split_whitespace().collect())
@@ -2866,7 +2868,7 @@ fn mcp_workbook_safety_contract() {
     );
     let all = json!(tools.iter().map(|t| &t.input_schema).collect::<Vec<_>>()).to_string()
         + &json!(mcp::catalog().specs()).to_string();
-    for absent in ["strip_macros", "inline_image", "\"grid\""] {
+    for absent in ["strip_macros", "font_dir"] {
         assert!(!all.contains(absent), "{absent}");
     }
 }

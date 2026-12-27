@@ -125,6 +125,16 @@ impl<'a> Source<'a> {
         };
         Self { wb, owner, views }
     }
+    fn local(&self, c: &ChartInfo, f: &str) -> Option<SheetTarget> {
+        target(f, self.owner).filter(|_| c.external_source.is_none())
+    }
+    fn name(&self, c: &ChartInfo, s: &ChartSeries) -> Option<String> {
+        (s.name_formula.as_deref())
+            .and_then(|f| self.local(c, f))
+            .and_then(|t| self.read(Some(&t), &[]).first().map(label))
+            .filter(|n| !n.is_empty())
+            .or_else(|| s.name.clone())
+    }
     // Preserve sparse positions, including blanks between two populated cells.
     fn read(&self, t: Option<&SheetTarget>, cache: &[CellValue]) -> Vec<CellValue> {
         let Some(t) = t else { return cache.to_vec() };
@@ -178,9 +188,14 @@ struct Series {
     color: Color,
     points: Vec<Point>,
 }
+/// The name of each series: its reference cell, or else the text saved with the chart.
+pub(crate) fn series_names(wb: &XlsxWorkbook, id: u32, c: &ChartInfo) -> Vec<Option<String>> {
+    let src = Source::new(wb, id, false);
+    c.series.iter().map(|s| src.name(c, s)).collect()
+}
 fn data(wb: &XlsxWorkbook, id: u32, c: &ChartInfo, visible_only: bool) -> Vec<Series> {
     let src = Source::new(wb, id, visible_only);
-    let local = |f: &str| target(f, src.owner).filter(|_| c.external_source.is_none());
+    let local = |f: &str| src.local(c, f);
     c.series
         .iter()
         .take(if c.kind == Pie { 1 } else { usize::MAX })
@@ -190,13 +205,8 @@ fn data(wb: &XlsxWorkbook, id: u32, c: &ChartInfo, visible_only: bool) -> Vec<Se
             let values = addresses.as_ref().filter(|_| c.external_source.is_none());
             let cats = s.categories_formula.as_deref().and_then(local);
             let categories = src.read(cats.as_ref(), &s.categories);
-            let name = s
-                .name_formula
-                .as_deref()
-                .and_then(local)
-                .and_then(|t| src.read(Some(&t), &[]).first().map(label))
-                .filter(|n| !n.is_empty())
-                .or_else(|| s.name.clone())
+            let name = src
+                .name(c, s)
                 .unwrap_or_else(|| format!("Series {}", i + 1));
             let points = src
                 .read(values, &s.values)

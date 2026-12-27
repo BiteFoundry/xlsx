@@ -5,7 +5,8 @@ use super::{
 };
 use crate::{
     api::{bad, decode, flag, string, validate, Result},
-    export::{page_plan::*, pdf_png, text_export::*},
+    export::{page_plan::*, pdf_png, scene::ChartScene, text_export::*},
+    fonts::GlyphWarning,
     studio::{
         autofill, charts_render, clipboard,
         geom::{AutoFillOption, CellSelection},
@@ -13,9 +14,10 @@ use crate::{
         rules_ui::ValidationEditor,
     },
 };
+use bitefoundry_media::GridCols;
 use bitefoundry_xlsx::{XlsxEdit as E, *};
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{collections::HashMap, fs, path::Path};
 
 pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
     if name == "index" {
@@ -33,7 +35,7 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
     }
     let path = string(a, "path")?;
     if matches!(name, "export" | "print") {
-        return pages(scope, name, a, &scope.resolve(path)?);
+        return Ok(pages(scope, name, a, &scope.resolve(path)?)?.0);
     }
     let path = Path::new(path);
     let output = output.map(Path::new);
@@ -716,7 +718,39 @@ fn variant(s: &str) -> Value {
     }
     json!(s)
 }
-pub(super) fn pages(scope: &PathScope, name: &str, a: &Value, path: &Path) -> Result<Value> {
+/// Owning sheet and display settings of each visible chart, by part path.
+pub(crate) type ChartDisplays = HashMap<String, (u32, bitefoundry_xlsx::charts::ChartDisplay)>;
+pub(crate) fn chart_displays(book: &WorkbookSession) -> Result<ChartDisplays> {
+    let mut charts = HashMap::new();
+    for tab in book.visible_sheets() {
+        for c in book.charts(tab.sheet_id)? {
+            let display = book.chart_display(tab.sheet_id, &c.id)?;
+            charts.insert(c.part_path, (tab.sheet_id, display));
+        }
+    }
+    Ok(charts)
+}
+pub(crate) fn chart_scene(
+    book: &WorkbookSession,
+    charts: &ChartDisplays,
+    c: &ChartInfo,
+    w: f32,
+    h: f32,
+) -> ChartScene {
+    let Some((id, display)) = charts.get(&c.part_path) else {
+        return Default::default();
+    };
+    charts_render::build_chart_scene(book.workbook(), *id, c, display, w, h)
+}
+
+/// Lays out, exports or prints pages. The PNG images are what an MCP call asked to see with
+/// `inline_image` or `grid`, which CLI and HTTP requests never carry.
+pub(crate) fn pages(
+    scope: &PathScope,
+    name: &str,
+    a: &Value,
+    path: &Path,
+) -> Result<(Value, Vec<Vec<u8>>)> {
     if name == "print" && !flag(a, "confirm") {
         return Err(bad("print requires confirm: true"));
     }
@@ -737,7 +771,19 @@ pub(super) fn pages(scope: &PathScope, name: &str, a: &Value, path: &Path) -> Re
     };
     let output = a["output_path"].as_str().unwrap_or_default();
     let format = a["format"].as_str().unwrap_or_default();
+    let grid = match &a["grid"] {
+        Value::Null => None,
+        Value::String(s) if s == "auto" => Some(GridCols::Auto),
+        n => match n.as_u64() {
+            Some(n @ 1..) => Some(GridCols::from_usize(n as usize).map_err(bad)?),
+            _ => return Err(bad("grid must be \"auto\" or a column count of at least 1")),
+        },
+    };
+    let inline = flag(a, "inline_image");
     if name == "export" {
+        if format != "png" && (inline || grid.is_some()) {
+            return Err(bad("grid and inline_image require format png"));
+        }
         let dst = scope.resolve_write(output)?;
         dst.check_not_same_file(path)?;
         if dst.raw_path.exists() {
@@ -770,33 +816,16 @@ pub(super) fn pages(scope: &PathScope, name: &str, a: &Value, path: &Path) -> Re
             };
             let text = render_text(&book, id, range, opts, format == "md").map_err(bad)?;
             export_text(scope, &book, output, false, &text).map_err(bad)?;
-            return Ok(json!({"output":output,"rows":range.end.row-range.start.row+1}));
+            let rows = range.end.row - range.start.row + 1;
+            return Ok((json!({"output":output,"rows":rows}), vec![]));
         }
     }
-    let mut charts = std::collections::HashMap::new();
-    for tab in book.visible_sheets() {
-        for c in book.charts(tab.sheet_id).map_err(bad)? {
-            let display = book.chart_display(tab.sheet_id, &c.id).map_err(bad)?;
-            charts.insert(c.part_path, (tab.sheet_id, display));
-        }
-    }
-    let build = |c: &ChartInfo, w, h| {
-        let Some((id, display)) = charts.get(&c.part_path) else {
-            return Default::default();
-        };
-        charts_render::build_chart_scene(book.workbook(), *id, c, display, w, h)
-    };
+    let charts = chart_displays(&book)?;
+    let build = |c: &ChartInfo, w, h| chart_scene(&book, &charts, c, w, h);
     let plan = PagePlan::new(&book, target, None, Some(&build)).map_err(bad)?;
     let count = plan.page_count();
     if name == "page-preview" {
-        let i = a.get("page").map(one_based).transpose()?.unwrap_or(0) as usize;
-        let p = plan.page(i).map_err(bad)?;
-        let setup = book
-            .page_setup(sheet(book.workbook(), &p.sheet)?.sheet_id)
-            .map_err(bad)?;
-        return Ok(
-            json!({"page_count":count,"page":i+1,"sheet":p.sheet,"setup":setup,"width_pt":p.width_pt,"height_pt":p.height_pt,"header":p.header,"footer":p.footer,"charts":p.charts.len(),"unprintable_objects":p.unprintable_objects,"fit_conflict":plan.fit_conflict}),
-        );
+        return preview(&book, &plan, a, inline, grid);
     }
     if name == "print" {
         let range = if let Some(v) = a.get("pages") {
@@ -827,28 +856,99 @@ pub(super) fn pages(scope: &PathScope, name: &str, a: &Value, path: &Path) -> Re
             }
         }
         let pages = range.len();
-        pdf_png::print_pdf(&plan, range)
-            .map_err(bad)?
-            .keep()
-            .map_err(bad)?;
-        return Ok(json!({"submitted":true,"pages":pages}));
+        let (file, warning) =
+            pdf_png::with_glyph_warning(|| pdf_png::print_pdf(&plan, range)).map_err(bad)?;
+        file.keep().map_err(bad)?;
+        return Ok((
+            warned(json!({"submitted":true,"pages":pages}), warning),
+            vec![],
+        ));
     }
-    let files = if format == "png" {
-        pdf_png::export_png(
-            &plan,
-            0..count,
-            scope,
-            output,
-            a["dpi"].as_f64().unwrap_or(144.),
-            false,
-        )
-        .map_err(bad)?
-    } else {
-        pdf_png::export_pdf(&plan, 0..count, scope, output, false).map_err(bad)?;
-        vec![output.into()]
-    };
+    let dpi = a["dpi"].as_f64().unwrap_or(144.);
+    let mut images = vec![];
+    if inline && grid.is_none() {
+        // Rendered before the files are saved, so a failure here leaves nothing behind.
+        for i in 0..count {
+            images.push(pdf_png::page_png(&plan.page(i).map_err(bad)?, dpi).map_err(bad)?);
+        }
+    }
+    let (files, warning) = pdf_png::with_glyph_warning(|| match (format, grid) {
+        ("png", Some(cols)) => {
+            let png = pdf_png::grid_png(&plan, &(0..count).collect::<Vec<_>>(), dpi, cols)?;
+            pdf_png::save_new(&plan, scope, output, &png)?;
+            images.extend(inline.then_some(png));
+            Ok(vec![output.into()])
+        }
+        ("png", None) => pdf_png::export_png(&plan, 0..count, scope, output, dpi, false),
+        _ => {
+            pdf_png::export_pdf(&plan, 0..count, scope, output, false)?;
+            Ok(vec![output.into()])
+        }
+    })
+    .map_err(bad)?;
     let unprintable = plan.unprintable_objects();
-    Ok(json!({"output":output,"files":files,"pages":count,"unprintable_objects":unprintable}))
+    let result =
+        json!({"output":output,"files":files,"pages":count,"unprintable_objects":unprintable});
+    Ok((warned(result, warning), images))
+}
+
+fn warned(mut result: Value, warning: Option<GlyphWarning>) -> Value {
+    if let Some(warning) = warning {
+        result["warnings"] = json!([warning]);
+    }
+    result
+}
+
+/// The metadata of one page, or of each of `pages`, with the images asked for.
+fn preview(
+    book: &WorkbookSession,
+    plan: &PagePlan<'_>,
+    a: &Value,
+    inline: bool,
+    grid: Option<GridCols>,
+) -> Result<(Value, Vec<Vec<u8>>)> {
+    let count = plan.page_count();
+    let chosen = match (a.get("page"), a.get("pages")) {
+        (Some(_), Some(_)) => return Err(bad("use page or pages, not both")),
+        (page, None) => match page.map(one_based).transpose()? {
+            None if grid.is_some() => (0..count).collect(),
+            page => vec![page.unwrap_or(0) as usize],
+        },
+        (None, Some(pages)) => {
+            let pages = pages.as_array().into_iter().flatten().map(one_based);
+            pages.map(|n| Ok(n? as usize)).collect::<Result<Vec<_>>>()?
+        }
+    };
+    if chosen.is_empty() {
+        return Err(bad("empty pages"));
+    }
+    let mut result = json!({"page_count":count,"fit_conflict":plan.fit_conflict});
+    let mut metadata = vec![];
+    for &i in &chosen {
+        let p = plan.page(i).map_err(bad)?;
+        metadata.push(json!({"page":i+1,"sheet":p.sheet,"width_pt":p.width_pt,"height_pt":p.height_pt,"header":p.header,"footer":p.footer,"charts":p.charts.len(),"unprintable_objects":p.unprintable_objects}));
+    }
+    if a.get("pages").is_some() || (a.get("page").is_none() && grid.is_some()) {
+        result["pages"] = json!(metadata);
+    } else {
+        let id = sheet(book.workbook(), string(&metadata[0], "sheet")?)?.sheet_id;
+        result["setup"] = json!(book.page_setup(id).map_err(bad)?);
+        let page = metadata.remove(0);
+        let fields = page.as_object().into_iter().flatten();
+        for (k, v) in fields {
+            result[k] = v.clone();
+        }
+    }
+    let dpi = a["dpi"].as_f64().unwrap_or(150.);
+    let (images, warning) = pdf_png::with_glyph_warning(|| match grid {
+        Some(cols) => Ok(vec![pdf_png::grid_png(plan, &chosen, dpi, cols)?]),
+        None if inline => (chosen.iter())
+            .map(|&i| pdf_png::page_png(&plan.page(i)?, dpi))
+            .collect(),
+        None => Ok(vec![]),
+    })
+    .map_err(bad)?;
+    Ok((warned(result, warning), images))
 }
 
 fn transfer(
@@ -1020,7 +1120,8 @@ fn axis(
                 size: decode(&a[if cols { "width" } else { "pt" }])?,
             },
             "autofit" => {
-                let mut fonts = cosmic_text::FontSystem::new();
+                let mut fonts = crate::fonts::system();
+                crate::fonts::ensure_usable(&fonts).map_err(bad)?;
                 return Ok((start..=end)
                     .map(|i| {
                         let size = if cols {
