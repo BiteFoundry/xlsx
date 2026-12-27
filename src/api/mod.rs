@@ -1,4 +1,5 @@
 //! Shared validation and compact output budgets for all four transports.
+pub(crate) mod catalog;
 pub(crate) mod schemas;
 use crate::ops::{self, OpsError, PathScope};
 use bitefoundry_mcp::{Args, McpToolDef, ToolCallOutput};
@@ -128,11 +129,21 @@ pub(crate) fn execute(
     max: usize,
 ) -> Result<ToolCallOutput> {
     let method = validate(name, a, false)?;
-    let mut v = if method == Method::Write {
+    let v = if method == Method::Write {
         ops::write::run(scope, name, a)?
     } else {
         ops::read::run(scope, name, a, max)?
     };
+    render(method, name, v, max)
+}
+
+/// Fits a result into `max` characters, summarizing what a write already saved.
+pub(crate) fn render(
+    method: Method,
+    name: &str,
+    mut v: Value,
+    max: usize,
+) -> Result<ToolCallOutput> {
     let warnings = v
         .as_object_mut()
         .and_then(|o| o.remove("warnings"))

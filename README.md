@@ -1,6 +1,6 @@
 # `@bitefoundry/xlsx`
 
-**ISO/IEC 29500 (`.xlsx` / `.xlsm`) terminal spreadsheet studio & AI agent toolkit** — open a blank workbook on zero-arg launch or edit existing workbooks losslessly in an 8-tab HiDPI pixel studio (with lossless `F6` `--text-ui` parity), live IronCalc recalculation, charts & sparklines, conditional formatting & validation, review threads, vector PDF/PNG/CSV/Markdown export, SQLite FTS5 cross-workbook search, and a unified 43-tool CLI, HTTP API, and MCP surface. One engine ([`bitefoundry-xlsx`](https://github.com/BiteFoundry/bitefoundry-ooxml)) behind four interfaces.
+**ISO/IEC 29500 (`.xlsx` / `.xlsm`) terminal spreadsheet studio & AI agent toolkit** — open a blank workbook on zero-arg launch or edit existing workbooks losslessly in an 8-tab HiDPI pixel studio (with lossless `F6` `--text-ui` parity), live IronCalc recalculation, charts & sparklines, conditional formatting & validation, review threads, vector PDF/PNG/CSV/Markdown export, SQLite FTS5 cross-workbook search, and 43 operations shared by the CLI, HTTP API, and a 7-tool MCP surface. One engine ([`bitefoundry-xlsx`](https://github.com/BiteFoundry/bitefoundry-ooxml)) behind four interfaces.
 
 [![BiteFoundry/xlsx MCP server](https://glama.ai/mcp/servers/BiteFoundry/xlsx/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/xlsx)
 
@@ -31,7 +31,7 @@ The npm package ships a prebuilt binary for Windows, macOS and Linux (x64 / arm6
 | `xlsx set <file> <address> <value> [--formula] [--defer] [-o <output>] [--json]` | Edit one cell, recalculate, save atomically |
 | `xlsx edit <file> <json\|-> [-o <output>] [--strip-signatures] [--force-unprotect] [--confirm] [--json]` | Apply a validated atomic batch of workbook edits |
 | `xlsx <tool> ... [--json]` | Invoke any of the 43 read/write operations (charts, rules, review, export, search, etc.) |
-| `xlsx mcp [--read-only] [--root <dir>] [--max-output-chars N]` | MCP server on stdio (43 tools; 14 read-only with `--read-only`) |
+| `xlsx mcp [--read-only] [--root <dir>] [--max-output-chars N]` | MCP server on stdio (7 tools; 3 read-only with `--read-only`) |
 | `xlsx serve [--host 127.0.0.1] [--port 0] [--read-only] [--root <dir>] [--max-output-chars N]` | Loopback HTTP API (`/api/*`) + Streamable HTTP `/mcp` |
 
 Addresses: `"/예산/A1:C11"`, `"예산!B2"`, or `"B11"` (first sheet).
@@ -88,20 +88,33 @@ Mouse: click/drag/Ctrl+click/Shift+click cells & headers, double-click borders t
 }
 ```
 
-43 MCP tools (**14 read / 29 write**) sharing one compact schema catalog:
+Seven tools, with every other operation one `xlsx_help` call away:
 
-| Category | Tools (`xlsx_*`) |
+| Tool | What it does |
 | :--- | :--- |
-| Core read | `info`, `list_sheets`, `get` (`mode`: `"values"` \| `"formulas"`, `@Coord` resume pagination) |
-| Inspect & search (read) | `find`, `inspect`, `list_names`, `list_comments`, `list_charts`, `list_rules`, `trace`, `errors`, `functions`, `page_preview`, `search` |
-| Authoring & structure (write) | `new`, `set`, `edit`, `clear`, `format`, `copy`, `fill`, `rows`, `columns`, `merge`, `freeze`, `sheet`, `name`, `sort`, `filter`, `replace`, `recalc` |
-| Visual, rules & review (write) | `conditional_format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `protection`, `page_setup` |
-| I/O & indexing (write) | `import_csv`, `export` (`pdf`/`png`/`csv`/`tsv`/`markdown`), `print` (`confirm: true`), `index` |
+| `xlsx_help` | List all ops, or get the schema and a callable example of one (`{"op":"sheet","action":"rename"}`) |
+| `xlsx_get` | Read a cell or range (`mode`: `"values"` \| `"formulas"`, `@Coord` resume pagination) |
+| `xlsx_inspect` | `info`, `list_sheets`, `list_names`, `list_comments`, `list_charts`, `list_rules`, `find`, `inspect`, `trace`, `errors`, `functions`, `page_preview`, `search` |
+| `xlsx_new` | Create a blank workbook |
+| `xlsx_edit` | One atomic batch of `set`, `clear`, `format`, `copy`, `fill`, `rows`, `columns`, `merge`, `freeze`, `sheet`, `name`, `sort`, `filter`, `replace`, `conditional_format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `protection`, `page_setup`; or `import_csv`, `recalc` or `index` on its own |
+| `xlsx_export` | `pdf`, `png`, `csv`, `tsv` or `md` to a new file |
+| `xlsx_print` | Print (`confirm: true`) |
 
-For `xlsx_set`, pass `{"path":"budget.xlsx","address":"C1","value":"=A1*2","formula":true}`
-to store a formula and recalculate dependent cells. Only string values support `formula: true`.
+```json
+{
+  "path": "budget.xlsx",
+  "ops": [
+    { "op": "set", "params": { "address": "B2", "value": 1500 } },
+    { "op": "set", "params": { "address": "C1", "value": "A1*2", "formula": true } },
+    { "op": "rows", "action": "insert", "params": { "address": "A3" } }
+  ]
+}
+```
 
-With `--read-only`, all 29 write tools are hidden from `tools/list` and rejected on call. With `--root`, every `path` / `output_path` / `source_path` / `dir` is resolved inside that directory; symlinks, reparse points, and escaping paths are refused. Destructive merges, non-empty sheet deletions, and `xlsx_print` require explicit `confirm: true`.
+String values are stored as text unless `formula` is `true`. If an op fails, nothing is saved and the
+error's `op_index` (counted from 0) names it. Saving `.xlsm` as `.xlsx` requires `allow_macro_loss: true`.
+
+With `--read-only`, only `xlsx_help`, `xlsx_get` and `xlsx_inspect` are listed and callable. With `--root`, every `path` / `output_path` / `source_path` / `dir` is resolved inside that directory; symlinks, reparse points, and escaping paths are refused. Destructive merges, non-empty sheet deletions, and `xlsx_print` require explicit `confirm: true`.
 
 ## HTTP API
 
@@ -113,9 +126,10 @@ With `--read-only`, all 29 write tools are hidden from `tools/list` and rejected
 | `GET /api/*` (10 read routes) | `info`, `list-sheets`, `get`, `inspect`, `list-names`, `list-comments`, `list-charts`, `list-rules`, `errors`, `search` |
 | `POST /api/*` (4 JSON read routes) | `find`, `trace`, `functions`, `page-preview` |
 | `POST /api/*` (29 write routes, `403` with `--read-only`) | `new`, `set`, `edit`, `clear`, `format`, `copy`, `fill`, `rows`, `columns`, `merge`, `freeze`, `sheet`, `name`, `sort`, `filter`, `replace`, `conditional-format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `page-setup`, `protection`, `recalc`, `import-csv`, `export`, `print`, `index` |
-| `POST /mcp` | Streamable HTTP MCP, same 43 tools & `--read-only` / `--root` enforcement as `xlsx mcp` |
+| `POST /mcp` | Streamable HTTP MCP, same 7 tools & `--read-only` / `--root` enforcement as `xlsx mcp` |
 
-`POST /api/set` accepts the same JSON body as `xlsx_set`.
+`POST /api/set` takes `{"path":"budget.xlsx","address":"C1","value":"=A1*2","formula":true}`; `formula` works with string values only.
+Unlike MCP, `/api/set` without `formula` reads a string as typed: `"42"` becomes a number.
 
 ## Security, Privacy & Local Storage
 

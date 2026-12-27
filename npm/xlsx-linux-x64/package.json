@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/xlsx-linux-x64",
-  "version": "0.5.4",
+  "version": "0.6.0",
   "description": "Prebuilt xlsx binary for Linux x64",
   "repository": {
     "type": "git",

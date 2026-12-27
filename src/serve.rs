@@ -7,7 +7,7 @@ use crate::{
         self,
         schemas::{Method, SPECS},
     },
-    mcp::{XlsxMcp, SERVER_NAME},
+    mcp::{self, XlsxMcp},
     ops::{OpsError, PathScope},
 };
 use anyhow::Result;
@@ -20,9 +20,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use bitefoundry_serve::{
-    bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
-};
+use bitefoundry_serve::{bind_and_serve, mcp_router, ApiError, ServeOptions};
 use serde_json::Value;
 #[derive(Clone)]
 struct AppState {
@@ -74,10 +72,8 @@ pub fn router(scope: PathScope, read_only: bool) -> Router {
     router_with_budget(scope, read_only, bitefoundry_mcp::DEFAULT_MAX_OUTPUT_CHARS)
 }
 pub fn router_with_budget(scope: PathScope, read_only: bool, max_output_chars: usize) -> Router {
-    let mcp = mcp_router(
-        default_http_mcp_config(SERVER_NAME, env!("CARGO_PKG_VERSION"))
-            .with_read_only(read_only)
-            .with_max_output_chars(max_output_chars),
+    let mcp_routes = mcp_router(
+        mcp::config(read_only).with_max_output_chars(max_output_chars),
         Arc::new(XlsxMcp::new(scope.clone()).with_max_output_chars(max_output_chars)),
     );
     let mut app = Router::new();
@@ -94,7 +90,7 @@ pub fn router_with_budget(scope: PathScope, read_only: bool, max_output_chars: u
         read_only,
         max_output_chars,
     })
-    .merge(mcp)
+    .merge(mcp_routes)
 }
 async fn http_get(
     State(s): State<AppState>,

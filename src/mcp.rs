@@ -1,17 +1,21 @@
-//! Workbook tools over stdio and HTTP MCP.
+//! The seven workbook tools over stdio and HTTP MCP.
 
 use std::path::Path;
 
 use crate::{
-    api,
-    ops::{self, PathScope},
+    api::{
+        self,
+        catalog::{legacy_name, CATALOG, INSTRUCTIONS, MCP_TOOLS},
+        schemas::Method,
+    },
+    ops::{self, OpsError, PathScope},
 };
 use anyhow::Result;
 use bitefoundry_mcp::{
-    run_stdio, BoxFuture, McpError, McpHandler, McpServerConfig, McpToolDef, ToolCallOutput,
-    DEFAULT_MAX_OUTPUT_CHARS,
+    invalid_op_params_error, op_failed_error, run_stdio, BoxFuture, McpError, McpHandler,
+    McpServerConfig, McpToolDef, OpCatalog, OpMode, ToolCallOutput, DEFAULT_MAX_OUTPUT_CHARS,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub const SERVER_NAME: &str = "xlsx";
 pub struct XlsxMcp {
@@ -30,18 +34,15 @@ impl XlsxMcp {
         self
     }
 }
-impl From<ops::OpsError> for McpError {
-    fn from(err: ops::OpsError) -> Self {
-        match err {
-            ops::OpsError::Conflict(message) => Self::coded("409", message),
-            other => Self::invalid_params(other.to_string()),
-        }
-    }
+
+/// Every op of `xlsx_inspect` and `xlsx_edit`.
+pub fn catalog() -> &'static OpCatalog {
+    &CATALOG
 }
 
 impl McpHandler for XlsxMcp {
     fn tools(&self) -> &[McpToolDef] {
-        &api::TOOLS
+        &MCP_TOOLS
     }
 
     fn call_tool<'a>(
@@ -54,14 +55,17 @@ impl McpHandler for XlsxMcp {
             let max = self.max_output_chars;
             let name = name.to_owned();
             tokio::task::spawn_blocking(move || {
-                let i = api::TOOLS
-                    .iter()
-                    .position(|t| t.name == name)
-                    .ok_or_else(|| McpError::unknown_tool(&name))?;
-                match api::execute(&scope, api::schemas::SPECS[i].0, &raw, max) {
-                    Err(ops::OpsError::BadRequest(message)) => Ok(ToolCallOutput::error(message)),
-                    other => other.map_err(Into::into),
-                }
+                // Failures are finished tool outputs on both sides.
+                let (Ok(output) | Err(output)) = match name.as_str() {
+                    "xlsx_help" => help(&raw),
+                    "xlsx_inspect" => inspect(&scope, &raw, max),
+                    "xlsx_edit" => edit(&scope, raw, max),
+                    "xlsx_get" | "xlsx_new" | "xlsx_export" | "xlsx_print" => {
+                        single(&scope, &name["xlsx_".len()..], &raw, max)
+                    }
+                    _ => return Err(McpError::unknown_tool(&name)),
+                };
+                Ok(output)
             })
             .await
             .map_err(|_| McpError::internal("workbook task failed"))?
@@ -69,8 +73,140 @@ impl McpHandler for XlsxMcp {
     }
 }
 
+type Reply = std::result::Result<ToolCallOutput, ToolCallOutput>;
+
+fn help(args: &Value) -> Reply {
+    let field = |k: &str| match &args[k] {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.as_str())),
+        _ => Err(format!("{k} must be a string")),
+    };
+    let unknown = (args.as_object().into_iter().flatten())
+        .find(|(k, _)| !matches!(k.as_str(), "op" | "action"))
+        .map_or(Ok(()), |(k, _)| Err(format!("unknown field {k}")));
+    let (op, action) = unknown
+        .and_then(|()| Ok((field("op")?, field("action")?)))
+        .map_err(|e| {
+            let hint = "Call xlsx_help with op and action, or with no arguments.";
+            invalid_op_params_error(None, "help", None, e, hint, None)
+        })?;
+    Ok(CATALOG.help(op, action))
+}
+
+fn single(scope: &PathScope, op: &str, args: &Value, max: usize) -> Reply {
+    api::validate(op, args, false).map_err(|e| {
+        let hint = format!("Match the input schema of xlsx_{op}.");
+        invalid_op_params_error(None, op, None, e.to_string(), hint, None)
+    })?;
+    api::execute(scope, op, args, max).map_err(|e| failed(None, op, None, &e))
+}
+
+fn inspect(scope: &PathScope, args: &Value, max: usize) -> Reply {
+    let op = &CATALOG.validate_inspect_request(args)?.op;
+    let mut body = args["params"].as_object().cloned().unwrap_or_default();
+    for key in ["path", "dir"] {
+        if let Some(value) = args.get(key) {
+            body.insert(key.into(), value.clone());
+        }
+    }
+    api::execute(scope, &legacy_name(op), &Value::Object(body), max)
+        .map_err(|e| failed(None, op, None, &e))
+}
+
+fn edit(scope: &PathScope, mut args: Value, max: usize) -> Reply {
+    let specs = CATALOG.validate_edit_request(&args)?;
+    let root = args.as_object_mut().expect("validated request");
+    let ops = root.remove("ops").unwrap_or_default();
+    let ops = ops.as_array().map_or(&[][..], Vec::as_slice);
+    let macro_loss = root.remove("allow_macro_loss") == Some(json!(true));
+    let file = |k: &str| root.get(k).and_then(Value::as_str).map(Path::new);
+    if let (false, Some(output)) = (macro_loss, file("output_path")) {
+        if ops::is_macro_format_mismatch(file("path"), output) {
+            let hint = "Save to .xlsm, or set allow_macro_loss: true at the root.";
+            let message = "saving .xlsm as .xlsx loses macros";
+            return Err(op_failed_error(
+                None,
+                &specs[0].op,
+                None,
+                message,
+                hint,
+                None,
+            ));
+        }
+    }
+    if specs[0].mode == OpMode::StandaloneEdit {
+        let op = &specs[0].op;
+        root.extend(ops[0]["params"].as_object().cloned().unwrap_or_default());
+        return api::execute(scope, &legacy_name(op), &args, max).map_err(|e| {
+            let index = matches!(e, OpsError::BadRequest(_)).then_some(0);
+            failed(index, op, None, &e)
+        });
+    }
+    let mut edits = vec![];
+    for (i, (spec, op)) in specs.iter().zip(ops).enumerate() {
+        let mut item = op["params"].as_object().cloned().unwrap_or_default();
+        if spec.op == "set" {
+            let formula = item.remove("formula") == Some(json!(true));
+            let value = typed(item["value"].take(), formula).map_err(|e| {
+                let hint = "Omit formula for a value that is not a formula.";
+                invalid_op_params_error(Some(i), "set", None, e, hint, None)
+            })?;
+            item.insert("value".into(), value);
+        }
+        item.insert("op".into(), json!(legacy_name(&spec.op)));
+        if let Some(action) = &spec.action {
+            item.insert("action".into(), json!(action));
+        }
+        edits.push(Value::Object(item));
+    }
+    root.insert("edits".into(), Value::Array(edits));
+    ops::write::run_ops(scope, &args)
+        .map_err(|(index, e)| {
+            // Without an index the request as a whole failed, which no single op describes.
+            let spec = index.map(|i| specs[i]);
+            let op = spec.map_or("edit", |s| &s.op);
+            failed(index, op, spec.and_then(|s| s.action.as_deref()), &e)
+        })
+        .and_then(|result| {
+            api::render(Method::Write, "edit", result, max)
+                .map_err(|e| failed(None, "edit", None, &e))
+        })
+}
+
+/// The tagged form of a `set` value. Strings are text unless `formula` is set.
+fn typed(value: Value, formula: bool) -> std::result::Result<Value, &'static str> {
+    let kind = match &value {
+        Value::String(_) if formula => "Formula",
+        _ if formula => return Err("formula: true requires a string value"),
+        Value::String(_) => "Text",
+        Value::Number(_) => "Number",
+        Value::Bool(_) => "Bool",
+        _ => return Ok(value),
+    };
+    Ok(json!({ "type": kind, "value": value }))
+}
+
+fn failed(
+    index: Option<usize>,
+    op: &str,
+    action: Option<&str>,
+    error: &OpsError,
+) -> ToolCallOutput {
+    let hint = match (error, CATALOG.find(op, action).is_empty()) {
+        (OpsError::Conflict(_), _) => "Nothing was written. Retry after checking the file.",
+        (OpsError::Forbidden(_) | OpsError::NotFound(_), _) => {
+            "Nothing was written. Check the path."
+        }
+        (_, false) => "Nothing was written. xlsx_help with this op has its schema and an example.",
+        _ => "Nothing was written.",
+    };
+    op_failed_error(index, op, action, error.to_string(), hint, None)
+}
+
 pub fn config(read_only: bool) -> McpServerConfig {
-    McpServerConfig::new(SERVER_NAME, env!("CARGO_PKG_VERSION")).with_read_only(read_only)
+    McpServerConfig::new(SERVER_NAME, env!("CARGO_PKG_VERSION"))
+        .with_instructions(INSTRUCTIONS)
+        .with_read_only(read_only)
 }
 
 pub async fn run(read_only: bool, root: Option<&Path>, max_output_chars: usize) -> Result<()> {

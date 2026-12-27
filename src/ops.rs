@@ -25,6 +25,8 @@ use serde_json::Value;
 #[path = "session.rs"]
 pub mod session;
 // Workbook access remains under ops, including the transport-independent planners.
+#[path = "api/blame.rs"]
+mod blame;
 #[path = "api/read.rs"]
 pub(crate) mod read;
 #[path = "api/write.rs"]

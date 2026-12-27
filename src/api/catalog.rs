@@ -1,0 +1,387 @@
+//! The MCP surface: seven tools, with every other operation in one catalog that drives request
+//! validation and `xlsx_help`. CLI and HTTP `/api/*` keep using [`super::schemas`].
+
+use super::{
+    schemas::{property, schema},
+    TOOLS,
+};
+use bitefoundry_mcp::{McpToolDef, OpCatalog, OpMode, OpSpec, ToolAnnotations};
+use serde_json::{json, Map, Value};
+use std::sync::LazyLock;
+
+pub(crate) static MCP_TOOLS: LazyLock<Vec<McpToolDef>> = LazyLock::new(tools);
+pub(crate) static CATALOG: LazyLock<OpCatalog> =
+    LazyLock::new(|| OpCatalog::new("xlsx", specs().collect()));
+
+pub(crate) const INSTRUCTIONS: &str = "Work with .xlsx/.xlsm workbooks. Read cells with xlsx_get, \
+look up anything else with xlsx_inspect, and change a workbook with one atomic xlsx_edit batch. \
+Call xlsx_help for the list of ops and xlsx_help {op, action} for a schema and a callable example. \
+A failed edit leaves the file unchanged and reports the 0-based op_index at fault.";
+
+// `@mode category` starts a section. Each row is: op, actions | params (? is optional) |
+// summary ($ is the action) | example params. Actions listed together share the row.
+const OPS: &str = r##"
+@read workbook
+info | | Sheet dimensions, cell and formula counts, date system and signature | {}
+list_sheets | | Tab names in order | {}
+list_names | sheet? offset? | Defined names; a sheet keeps global names and its own | {}
+list_charts | sheet? offset? | Charts and sparkline groups with their ids | {}
+page_preview | scope? page? | Page count, size, header, footer and layout warnings before export or print | {"scope":"Budget","page":1}
+search | query offset? | Full-text search across the workbooks that the index op indexed | {"query":"revenue"}
+@read cells
+find | query scope? mode? case_sensitive? whole_cell? offset? | Find literal text in values or formulas | {"query":"Total","scope":"Budget"}
+inspect | address | Top-left style, merges, sizes, links, panes, filters and protection of a range | {"address":"Budget!A1:C10"}
+list_comments | address? offset? | Notes and threads with their ids | {}
+list_rules | address offset? | Conditional formats and validation rules on a range, with their ids | {"address":"B2:B10"}
+trace | address direction | Direct precedents or dependents of a range | {"address":"B11","direction":"precedents"}
+errors | sheet? offset? | Cell errors and circular references | {}
+functions | prefix? address? draft? cursor? offset? | Function signatures by prefix without path, or completion of a formula draft with path | {"prefix":"SUM"}
+@batch cells
+set | address value formula? | Write one cell | {"address":"Budget!B2","value":1500}
+clear | address kind | Clear contents, formats or both; cells stay in place | {"address":"B2:B10","kind":"contents"}
+replace | query replacement scope? mode? case_sensitive? whole_cell? all? | Replace the first literal match, or every match with all | {"query":"2025","replacement":"2026","all":true}
+copy | address destination mode? transpose? move? | Copy or move a range, also across sheets | {"address":"A1:B2","destination":"Summary!A1","mode":"values"}
+fill | address destination mode? step? | Extend a series or repeat cells along one axis | {"address":"A2","destination":"A3:A12","step":1}
+sort | address keys header? case_sensitive? owner? | Sort rows by columns counted from 1 within the range | {"address":"A1:C10","keys":[{"column":2,"order":"desc"}],"header":true}
+filter apply | address columns owner? | $ criteria, enabling the filter | {"address":"A1:C10","columns":[{"column":1,"values":["Rent"]}]}
+filter enable,reapply,clear,remove | address owner? | $ filter | {"address":"A1:C10"}
+hyperlink upsert | address target? location? label? tooltip? | $ a link to a target URL or an internal location | {"address":"A1","target":"https://example.com"}
+hyperlink delete | address | $ links | {"address":"A1"}
+comment note | address text author? | Write a plain $ | {"address":"B2","text":"Check this"}
+comment start | address text author? date_time? | $ a thread | {"address":"B2","text":"Is this final?"}
+comment reply | address id text author? date_time? | $ to a thread | {"address":"B2","id":"{THREAD-ID}","text":"Yes"}
+comment edit | address id text | $ a message | {"address":"B2","id":"{THREAD-ID}","text":"Yes, final"}
+comment resolve,reopen | address id | $ a thread | {"address":"B2","id":"{THREAD-ID}"}
+comment delete | address id? | $ a thread by id, or the note without id | {"address":"B2"}
+@batch layout
+format | address patch | Apply a style patch | {"address":"A1:C1","patch":{"bold":true,"fill_color":"DDEBF7"}}
+rows insert,delete,autofit,hide,show,group,ungroup,collapse,expand | address | $ rows | {"address":"A3:A4"}
+rows size | address pt | $ rows in points | {"address":"A1","pt":24}
+columns insert,delete,autofit,hide,show,group,ungroup,collapse,expand | address | $ columns | {"address":"C1:D1"}
+columns size | address width | $ columns in characters | {"address":"B1","width":18}
+merge merge,center | address confirm? | $ a range | {"address":"A1:C1"}
+merge unmerge | address | $ a range | {"address":"A1:C1"}
+freeze | address mode | Freeze rows above, columns left of, or both at a cell | {"address":"B2","mode":"cell"}
+conditional_format upsert | address rule id? priority? | $ a rule | {"address":"B2:B10","rule":{"kind":"Expression","formulas":["B2>1000"],"dxf":{"font":{"bold":true}}}}
+conditional_format delete | address id | $ a rule | {"address":"B2","id":"cf:1"}
+conditional_format reorder | address ids | $ all rules of the sheet | {"address":"B2","ids":["cf:2","cf:1"]}
+page_setup | sheet area? titles? paper? margins? orientation? fit? breaks? scale? page_order? horizontal_centered? vertical_centered? grid_lines? headings? header? footer? clear? | Print area, scaling, margins, headers and breaks | {"sheet":"Budget","orientation":"landscape","fit":{"width":1,"height":0}}
+@batch structure
+sheet add | name index? | $ a tab | {"name":"Q2"}
+sheet rename | sheet? name | $ a tab | {"sheet":"Sheet1","name":"Budget"}
+sheet duplicate | sheet? name index? | $ a tab | {"sheet":"Budget","name":"Copy"}
+sheet delete | sheet? confirm? | $ a tab | {"sheet":"Old","confirm":true}
+sheet move | sheet? index | $ a tab to a position counted from 1 | {"sheet":"Budget","index":1}
+sheet hide,show | sheet? | $ a tab | {"sheet":"Budget"}
+sheet color | sheet? color | Set the tab $; null clears it | {"sheet":"Budget","color":"00B050"}
+name upsert | name ref scope? | $ a defined name | {"name":"Total","ref":"Budget!$B$11"}
+name delete | name scope? | $ a defined name | {"name":"Total"}
+validation upsert | address kind id? operator? formula1? formula2? allow_blank? show_dropdown? show_input_message? prompt_title? prompt? show_error_message? error_style? error_title? error? | $ an input rule | {"address":"B2:B10","kind":"whole","operator":"between","formula1":"1","formula2":"100"}
+validation delete | address id | $ a rule | {"address":"B2","id":"dv:1"}
+protection set | scope permissions? | $ protection of a sheet or the workbook | {"scope":"Budget"}
+protection clear | scope | $ protection with force_unprotect | {"scope":"workbook"}
+chart add | sheet? type? series? anchor? options? | $ a chart | {"sheet":"Budget","type":"col","series":[{"values_formula":"Budget!$B$2:$B$10"}]}
+chart update | sheet? id type? series? anchor? options? | $ a chart | {"id":"CHART-ID","type":"line"}
+chart move | sheet? id anchor | $ a chart | {"id":"CHART-ID","anchor":{"from_col":4,"from_row":1,"to_col":10,"to_row":16}}
+chart delete | sheet? id | $ a chart | {"id":"CHART-ID"}
+sparkline upsert | address source type? options? | $ in-cell charts | {"address":"E2","source":"B2:D2"}
+sparkline delete | address | $ the sparkline of a cell | {"address":"E2"}
+@standalone files
+import_csv | source_path destination? delimiter? columns? | Import delimited text at a cell, or into a new tab with new:Name | {"source_path":"data.csv","destination":"new:Import"}
+recalc | | Recalculate every formula and clear the pending flag | {}
+index | | Index the workbooks of dir for search | {}
+"##;
+
+const SAVE: &str = "path output_path? strip_signatures? force_unprotect? allow_macro_loss?";
+
+/// The CLI and HTTP spelling of an op.
+pub(crate) fn legacy_name(op: &str) -> String {
+    op.replace('_', "-")
+}
+
+fn specs() -> impl Iterator<Item = OpSpec> {
+    let mut mode = OpMode::ReadOnly;
+    let mut category = "";
+    OPS.trim().lines().flat_map(move |line| {
+        if let Some((kind, name)) = line.strip_prefix('@').and_then(|s| s.split_once(' ')) {
+            category = name;
+            mode = match kind {
+                "read" => OpMode::ReadOnly,
+                "batch" => OpMode::BatchEdit,
+                _ => OpMode::StandaloneEdit,
+            };
+            return vec![];
+        }
+        let cols: Vec<_> = line.splitn(4, '|').map(str::trim).collect();
+        let [head, fields, summary, example] = cols[..] else {
+            panic!("bad op row: {line}")
+        };
+        let example: Value = serde_json::from_str(example).expect("example params");
+        let (op, actions) = head.split_once(' ').unwrap_or((head, ""));
+        (actions.split(','))
+            .map(|action| {
+                let summary = summary.replace('$', action);
+                let spec = OpSpec::new(
+                    op,
+                    category,
+                    summary,
+                    mode,
+                    root(op, mode),
+                    params(op, fields),
+                    request(op, action, mode, &example),
+                );
+                match action {
+                    "" => spec,
+                    _ => spec.with_action(action),
+                }
+            })
+            .collect()
+    })
+}
+
+fn request(op: &str, action: &str, mode: OpMode, params: &Value) -> Value {
+    let mut item = json!({ "op": op });
+    if !action.is_empty() {
+        item["action"] = json!(action);
+    }
+    if params != &json!({}) {
+        item["params"] = params.clone();
+    }
+    match (op, mode) {
+        ("search" | "functions", _) => item,
+        ("index", _) => json!({ "dir": "workbooks", "ops": [item] }),
+        ("protection", _) if action == "clear" => {
+            json!({ "path": "budget.xlsx", "force_unprotect": true, "ops": [item] })
+        }
+        (_, OpMode::ReadOnly) => {
+            item["path"] = json!("budget.xlsx");
+            item
+        }
+        _ => json!({ "path": "budget.xlsx", "ops": [item] }),
+    }
+}
+
+fn root(op: &str, mode: OpMode) -> Value {
+    if op == "functions" {
+        // `path` belongs to completion only, so the two modes exclude each other.
+        return json!({
+            "type": "object",
+            "properties": { "path": described("", "path"), "params": { "type": "object" } },
+            "additionalProperties": false,
+            "required": ["params"],
+            "oneOf": [
+                {
+                    "properties": { "params": { "required": ["prefix"] } },
+                    "not": { "required": ["path"] }
+                },
+                {
+                    "required": ["path"],
+                    "properties": { "params": {
+                        "required": ["address", "draft", "cursor"],
+                        "not": { "required": ["prefix"] }
+                    } }
+                }
+            ]
+        });
+    }
+    let fields = match (op, mode) {
+        ("search", _) => "dir?".into(),
+        ("index", _) => "dir".into(),
+        (_, OpMode::ReadOnly) => "path".into(),
+        ("recalc", _) => SAVE.into(),
+        ("import_csv", _) => format!("{SAVE} defer?"),
+        _ => format!("{SAVE} defer? confirm?"),
+    };
+    object("edit", &fields)
+}
+
+fn params(op: &str, fields: &str) -> Value {
+    object(&legacy_name(op), fields)
+}
+
+fn object(name: &str, fields: &str) -> Value {
+    let mut props = Map::new();
+    let mut required = vec![];
+    for field in fields.split_whitespace() {
+        let k = field.trim_end_matches('?');
+        if k == field {
+            required.push(k);
+        }
+        props.insert(k.into(), described(name, k));
+    }
+    schema(Value::Object(props), &required)
+}
+
+/// The CLI schema of a field in portable form, with the notes an agent needs.
+fn described(name: &str, k: &str) -> Value {
+    let mut prop = match (name, k) {
+        ("set", "value") => json!({ "anyOf": [
+            { "type": "string" },
+            { "type": "number" },
+            { "type": "boolean" },
+            {
+                "type": "object",
+                "properties": {
+                    "type": { "enum": ["Text", "Number", "Bool", "Formula", "Empty"] },
+                    "value": {}
+                },
+                "required": ["type"],
+                "additionalProperties": false
+            }
+        ] }),
+        ("set", "formula") | (_, "allow_macro_loss") => json!({ "type": "boolean" }),
+        _ => property(name, k),
+    };
+    let note = match (name, k) {
+        ("set", "value") => {
+            "A number, a boolean, or a string that is stored as text: \"42\" and \"=A1\" stay \
+             text. An object states the type, such as {\"type\":\"Formula\",\"value\":\"A1*2\"}; \
+             {\"type\":\"Empty\"} takes no value"
+        }
+        ("set", "formula") => "true writes the string value as a formula; a leading = is optional",
+        ("format", "patch") => "null clears a field; omitted fields stay. Colors are RRGGBB",
+        ("filter", "columns") => {
+            "column counts from 1 within address; values lists the displayed texts to keep"
+        }
+        ("conditional-format", "rule") => {
+            "kind: Expression, CellIs, DuplicateValues, UniqueValues, ColorScale or DataBar"
+        }
+        ("validation", "kind") => {
+            "any, whole, decimal, list, date, time, textLength or custom (formula1 is the test)"
+        }
+        ("validation", "operator") => {
+            "between, notBetween, equal, notEqual, lessThan, lessThanOrEqual, greaterThan or \
+             greaterThanOrEqual"
+        }
+        ("chart", "type") => "col, bar, line, area, pie, doughnut or scatter",
+        ("chart", "series") => "Formulas are references such as Budget!$B$2:$B$10",
+        ("chart", "anchor") => "Drawing cells counted from 0",
+        ("sparkline", "type") => "line, column or stacked",
+        ("sheet", "name") => "New tab name",
+        ("sheet" | "chart", "sheet") => "Tab name, the first tab when omitted",
+        ("protection", "scope") => "workbook or a tab name",
+        ("name", "scope") => "workbook (default) or a tab name",
+        ("find" | "replace" | "page-preview", "scope") => {
+            "A tab name or a range; the whole workbook when omitted for find and replace"
+        }
+        ("sparkline", "address") | (_, "address") => {
+            "Cell or range such as Budget!A1:C11 or 'My Sheet'!A1; the first tab without a name"
+        }
+        (_, "path") => "Path to a .xlsx or .xlsm workbook",
+        (_, "dir") => "Directory of workbooks",
+        (_, "allow_macro_loss") => "Allow saving .xlsm as .xlsx",
+        _ => "",
+    };
+    if !note.is_empty() {
+        prop["description"] = json!(note);
+    }
+    portable(prop)
+}
+
+/// Some clients reject an array-valued `type` or an `enum` without one.
+fn portable(v: Value) -> Value {
+    let map = match v {
+        Value::Object(map) => map,
+        Value::Array(items) => return items.into_iter().map(portable).collect(),
+        _ => return v,
+    };
+    let mut map: Map<_, _> = map.into_iter().map(|(k, v)| (k, portable(v))).collect();
+    if map.get("enum").is_some_and(Value::is_array) {
+        map.entry("type").or_insert(json!("string"));
+    }
+    match map.remove("type") {
+        Some(Value::Array(types)) => {
+            let branch = |t: Value| {
+                let mut b = if t == "object" {
+                    map.clone()
+                } else {
+                    Map::new()
+                };
+                b.insert("type".into(), t);
+                b
+            };
+            json!({ "anyOf": types.into_iter().map(branch).collect::<Vec<_>>() })
+        }
+        Some(t) => {
+            map.insert("type".into(), t);
+            Value::Object(map)
+        }
+        None => Value::Object(map),
+    }
+}
+
+fn tools() -> Vec<McpToolDef> {
+    let write = || ToolAnnotations::write().with_idempotent(false);
+    let single = |name: &str| {
+        let tool = TOOLS.iter().find(|t| t.name == name).expect("known tool");
+        portable(tool.input_schema.clone())
+    };
+    let text = json!({ "type": "string" });
+    let name = |mode: &[OpMode]| {
+        let mut ops: Vec<&str> = vec![];
+        for spec in CATALOG.specs().iter().filter(|s| mode.contains(&s.mode)) {
+            if !ops.contains(&spec.op.as_str()) {
+                ops.push(&spec.op);
+            }
+        }
+        json!({ "type": "string", "enum": ops })
+    };
+    let mut inspect = object("", "path? dir?");
+    inspect["properties"]["op"] = name(&[OpMode::ReadOnly]);
+    inspect["properties"]["action"] = text.clone();
+    inspect["properties"]["params"] = json!({ "type": "object" });
+    inspect["required"] = json!(["op"]);
+    let mut edit = object(
+        "edit",
+        &format!("dir? {} defer? confirm?", SAVE.replacen("path", "path?", 1)),
+    );
+    edit["properties"]["ops"] = json!({ "type": "array", "items": schema(
+        json!({
+            "op": name(&[OpMode::BatchEdit, OpMode::StandaloneEdit]),
+            "action": text,
+            "params": { "type": "object" }
+        }),
+        &["op"],
+    ) });
+    edit["required"] = json!(["ops"]);
+    vec![
+        McpToolDef::read_only(
+            "xlsx_help",
+            "List the ops of xlsx_inspect and xlsx_edit, or get the schema and a callable example of one op.",
+            schema(json!({ "op": text, "action": text }), &[]),
+        ),
+        McpToolDef::read_only(
+            "xlsx_get",
+            "Read a cell or range: address, typed value and formatted display of each populated cell; mode formulas adds formulas. Continue a truncated read from next_address.",
+            single("xlsx_get"),
+        ),
+        McpToolDef::read_only(
+            "xlsx_inspect",
+            "Look up anything but cell values without changing a file, e.g. {\"op\":\"find\",\"path\":\"budget.xlsx\",\"params\":{\"query\":\"Total\"}}. search takes dir instead of path. Get params from xlsx_help.",
+            inspect,
+        ),
+        McpToolDef::write(
+            "xlsx_new",
+            "Create a blank workbook. Refuses to overwrite.",
+            single("xlsx_new"),
+        )
+        .with_annotations(write()),
+        McpToolDef::destructive(
+            "xlsx_edit",
+            "Change one workbook, in place or to output_path. All ops are saved together or not at all, e.g. {\"path\":\"budget.xlsx\",\"ops\":[{\"op\":\"set\",\"params\":{\"address\":\"B2\",\"value\":\"A1*2\",\"formula\":true}},{\"op\":\"rows\",\"action\":\"insert\",\"params\":{\"address\":\"A3\"}}]}. import_csv, recalc and index (with dir, no path) must be the only op. Get actions and params from xlsx_help.",
+            edit,
+        )
+        .with_requires_confirm(false),
+        McpToolDef::write(
+            "xlsx_export",
+            "Write a range or sheet as CSV, TSV or Markdown, or render pages as PDF or PNG. Refuses to overwrite.",
+            single("xlsx_export"),
+        )
+        .with_annotations(write()),
+        McpToolDef::destructive(
+            "xlsx_print",
+            "Send one job to the default printer. Check pages first with xlsx_inspect op page_preview.",
+            single("xlsx_print"),
+        ),
+    ]
+}
