@@ -135,7 +135,7 @@ fn export(scope: &PathScope, args: &Value, max: usize) -> Reply<ToolCallResponse
     paged(scope, Method::Write, "export", args, max)
 }
 
-/// Runs a page op and attaches its images.
+/// Runs a page op and attaches its images. `grid` is checked here for both ops that take it.
 fn paged(
     scope: &PathScope,
     method: Method,
@@ -143,11 +143,19 @@ fn paged(
     args: &Value,
     max: usize,
 ) -> Reply<ToolCallResponse> {
+    let op = name.replace('-', "_");
+    if (args.get("grid")).is_some_and(|g| g != "auto" && g.as_u64().is_none_or(|n| n == 0)) {
+        let hint = "Omit grid for separate pages.";
+        let message = "grid must be \"auto\" or a column count of at least 1";
+        return Err(invalid_op_params_error(
+            None, &op, None, message, hint, None,
+        ));
+    }
     let path = args["path"].as_str().unwrap_or_default();
     let (output, images) = (scope.resolve(path))
         .and_then(|path| ops::write::pages(scope, name, args, &path))
         .and_then(|(v, images)| Ok((api::render(method, name, v, max)?, images)))
-        .map_err(|e| failed(None, &name.replace('-', "_"), None, &e))?;
+        .map_err(|e| failed(None, &op, None, &e))?;
     Ok(images.iter().fold(output.into(), |out, png| {
         ToolCallResponse::with_image(out, "image/png", STANDARD.encode(png))
     }))

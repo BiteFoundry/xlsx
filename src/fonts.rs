@@ -1,8 +1,11 @@
 //! The fonts every renderer starts from, and the characters none of them can draw.
-use cosmic_text::{Attrs, Buffer, FontSystem, LayoutRun, Metrics, Shaping};
+use cosmic_text::{
+    Attrs, AttrsOwned, Buffer, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, LayoutRun,
+    Metrics, Shaping, Wrap,
+};
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -88,14 +91,26 @@ impl MissingGlyphs {
             self.count += 1;
             for c in drawn {
                 self.scripts.insert(script(c));
-                if self.sample.chars().count() < 12 && !self.sample.contains(c) {
-                    self.sample.push(c);
-                }
+                self.sample(c);
             }
             if !font.is_empty() && !self.requested_fonts.contains(font) {
                 self.requested_fonts.insert(font.to_owned());
             }
         }
+    }
+
+    fn sample(&mut self, c: char) {
+        if self.sample.chars().count() < 12 && !self.sample.contains(c) {
+            self.sample.push(c);
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.count += other.count;
+        self.scripts.extend(&other.scripts);
+        self.requested_fonts
+            .extend(other.requested_fonts.iter().cloned());
+        other.sample.chars().for_each(|c| self.sample(c));
     }
 
     pub fn warning(self) -> Option<GlyphWarning> {
@@ -110,22 +125,70 @@ impl MissingGlyphs {
     }
 }
 
-/// The characters of `texts` that no font covers.
-pub(crate) fn uncovered<'a>(
-    fonts: &mut FontSystem,
-    texts: impl Iterator<Item = &'a str>,
-) -> Option<GlyphWarning> {
-    let chars: BTreeSet<char> = texts
-        .flat_map(str::chars)
-        .filter(|c| !c.is_ascii())
-        .collect();
-    let text: String = chars.into_iter().flat_map(|c| [c, ' ']).collect();
-    let mut buf = Buffer::new_empty(Metrics::new(12., 14.));
-    buf.set_text(&text, &Attrs::new(), Shaping::Advanced, None);
-    buf.shape_until_scroll(fonts, false);
-    let mut missing = MissingGlyphs::default();
-    buf.layout_runs().for_each(|run| missing.add(&run, ""));
-    missing.warning()
+type Lines = HashMap<(String, AttrsOwned, u32, Option<u32>), MissingGlyphs>;
+
+/// The missing glyphs of the text one studio frame draws.
+#[derive(Debug, Default)]
+pub struct FrameGlyphs {
+    missing: MissingGlyphs,
+    /// What each line of this frame and of the last one is missing, to shape a line only once.
+    lines: Lines,
+    last: Lines,
+}
+
+impl FrameGlyphs {
+    pub(crate) fn begin(&mut self) {
+        self.missing = MissingGlyphs::default();
+        self.last = std::mem::take(&mut self.lines);
+    }
+
+    /// Count a drawn line, cut to `width` with an ellipsis as `DrawCtx::draw_text` does.
+    pub(crate) fn add(
+        &mut self,
+        fonts: &mut FontSystem,
+        text: &str,
+        px: f32,
+        attrs: &Attrs<'_>,
+        width: Option<f32>,
+    ) {
+        if text.is_empty() || px <= 0. || width.is_some_and(|w| w <= 0.) {
+            return;
+        }
+        let width_bits = width.map(f32::to_bits);
+        let key = (
+            text.into(),
+            AttrsOwned::new(attrs),
+            px.to_bits(),
+            width_bits,
+        );
+        let last = &mut self.last;
+        let line = self.lines.entry(key).or_insert_with_key(|key| {
+            last.remove(key).unwrap_or_else(|| {
+                let mut buf = Buffer::new_empty(Metrics::new(px, px * 1.2));
+                buf.set_wrap(Wrap::None);
+                if width.is_some() {
+                    buf.set_size(width, None);
+                    buf.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+                }
+                buf.set_text(text, attrs, Shaping::Advanced, None);
+                buf.shape_until_scroll(fonts, false);
+                let font = match attrs.family {
+                    Family::Name(name) => name,
+                    _ => "",
+                };
+                let mut missing = MissingGlyphs::default();
+                if let Some(run) = buf.layout_runs().next() {
+                    missing.add(&run, font);
+                }
+                missing
+            })
+        });
+        self.missing.merge(line);
+    }
+
+    pub(crate) fn warning(&self) -> Option<GlyphWarning> {
+        self.missing.clone().warning()
+    }
 }
 
 /// The ISO 15924 code of the scripts people install fonts for; `Zyyy` for anything else.

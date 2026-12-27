@@ -330,7 +330,6 @@ impl Sink<'_, '_> {
         if text.is_empty() || size <= 0. || !size.is_finite() {
             return Ok(());
         }
-        require_fonts()?;
         // Every band draws the whole page, so only its first one counts missing glyphs.
         let first_band = match self {
             Self::Pdf(..) | Self::Shape => true,
@@ -339,13 +338,14 @@ impl Sink<'_, '_> {
         FONTS.with_borrow_mut(|(fonts, swash)| {
             let style = match layout {
                 Layout::Cell(s, _) => Some(s),
-                Layout::Label(..) => None,
+                _ => None,
             };
             let (buf, height) = shape(fonts, text, style, rect.width(), size);
             for run in buf.layout_runs() {
                 if first_band {
                     let font = match layout {
                         Layout::Cell(s, _) => s.font.name.as_str(),
+                        Layout::Turned(_, _, font) => font,
                         Layout::Label(..) => "",
                     };
                     MISSING.with_borrow_mut(|m| m.add(&run, font));
@@ -360,6 +360,7 @@ impl Sink<'_, '_> {
                         },
                         y,
                     ),
+                    Layout::Turned(x, y, _) => (x - w / 2., y),
                     Layout::Cell(s, num) => {
                         let pad = size * (0.15 + s.alignment.indent as f32);
                         let x = match s.alignment.horizontal {
@@ -401,26 +402,19 @@ impl Sink<'_, '_> {
     }
 
     /// PDF text turned about the cell center. Raster pages draw it unturned.
-    fn rotated(
-        &mut self,
-        text: &str,
-        clip: Rect,
-        rect: Rect,
-        size: f32,
-        ink: Rgba,
-        degrees: f32,
-    ) -> Result<()> {
+    fn rotated(&mut self, c: &PageCell, size: f32, ink: Rgba, degrees: f32) -> Result<()> {
+        let rect = c.rect_pt;
         let (cx, cy) = (rect.x() + rect.width() / 2., rect.y() + rect.height() / 2.);
         let open = Rect::from_xywh(cx - 1e4, cy - 1e4, 2e4, 2e4).context("invalid cell")?;
         if let Self::Pdf(s, _) = self {
             s.push_clip_path(
-                &pdf_path(&PathBuilder::from_rect(clip)),
+                &pdf_path(&PathBuilder::from_rect(c.clip_pt)),
                 &Default::default(),
             );
             s.push_transform(&kg::Transform::from_rotate_at(degrees, cx, cy));
         }
-        let label = Layout::Label(cx, cy + size * 0.35, ChartTextAlign::Center);
-        self.text(text, open, open, size, ink, label)?;
+        let turned = Layout::Turned(cx, cy + size * 0.35, &c.style.font.name);
+        self.text(&c.formatted.text, open, open, size, ink, turned)?;
         if let Self::Pdf(s, _) = self {
             s.pop();
             s.pop();
@@ -432,6 +426,8 @@ impl Sink<'_, '_> {
 enum Layout<'a> {
     Cell(&'a ResolvedStyle, bool),
     Label(f32, f32, ChartTextAlign),
+    /// Turned cell text about its center, with the font the cell asks for.
+    Turned(f32, f32, &'a str),
 }
 
 impl Sink<'_, '_> {
@@ -574,6 +570,8 @@ impl Sink<'_, '_> {
     }
 
     fn page(&mut self, page: &PageScene) -> Result<()> {
+        // Checked here and not per text, so that an empty page fails like any other.
+        require_fonts()?;
         let scale = page.scale;
         let bounds =
             Rect::from_xywh(0., 0., page.width_pt, page.height_pt).context("invalid page size")?;
@@ -696,7 +694,7 @@ impl Sink<'_, '_> {
                 s
             };
             if turn != 0. && matches!(self, Self::Pdf(..)) {
-                self.rotated(&c.formatted.text, r, c.rect_pt, size, ink, turn)?;
+                self.rotated(c, size, ink, turn)?;
             } else if let Some((symbol, amount)) = &c.formatted.accounting_split {
                 // The currency symbol keeps to the left edge, the amount to the right.
                 for (text, h) in [

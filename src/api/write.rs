@@ -771,10 +771,10 @@ pub(crate) fn pages(
     };
     let output = a["output_path"].as_str().unwrap_or_default();
     let format = a["format"].as_str().unwrap_or_default();
-    let grid = match &a["grid"] {
-        Value::Null => None,
-        Value::String(s) if s == "auto" => Some(GridCols::Auto),
-        n => match n.as_u64() {
+    let grid = match a.get("grid") {
+        None => None,
+        Some(Value::String(s)) if s == "auto" => Some(GridCols::Auto),
+        Some(n) => match n.as_u64() {
             Some(n @ 1..) => Some(GridCols::from_usize(n as usize).map_err(bad)?),
             _ => return Err(bad("grid must be \"auto\" or a column count of at least 1")),
         },
