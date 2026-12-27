@@ -709,6 +709,171 @@ fn a_formula_may_name_a_table_a_later_op_adds() {
 }
 
 #[test]
+fn a_copy_before_a_sort_reads_the_spills_of_the_batch() {
+    let write = |f: &str| {
+        let rows = json!([[1, null, null, f], [-1], [2]]);
+        formulas("A1", rows)
+    };
+    for f in ["=SEQUENCE(1,2,10)", "={10,11}"] {
+        for protected in [false, true] {
+            let base = || {
+                let book = Book::with(json!([
+                    positive("A2:A3"),
+                    set("F5", 42),
+                    set("G5", 99),
+                    op(
+                        "format",
+                        json!({"address":"A1:G5","patch":{"locked":false}})
+                    )
+                ]));
+                if protected {
+                    let set = json!({"scope":"Sheet1","permissions":{"sort":false}});
+                    book.edit(json!([act("protection", "set", set)]), false);
+                }
+                book
+            };
+            for (from, defer, value) in
+                [("E1", false, "11"), ("F5", false, "42"), ("F5", true, "42")]
+            {
+                let label = format!("{f} {protected} {from} {defer}");
+                let book = base();
+                let ops = json!([write(f), copy(from, "G5"), sort("A1:A3", "asc")]);
+                book.edit(ops, defer);
+                assert_eq!(book.shown("A1 A2 A3"), "-1|1|2", "{label}");
+                assert_eq!(book.shown("G5"), value, "{label}");
+                if !defer {
+                    assert_eq!(book.shown("D1 E1"), "10|11", "{label}");
+                }
+            }
+            // How far it spills is not known before it is calculated.
+            let ops = json!([write(f), copy("E1", "G5"), sort("A1:A3", "asc")]);
+            let message = base().fails(ops, true, 1);
+            assert!(message.contains("not calculated yet"), "{message}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_reads_results_a_formula_without_its_table_does_not_reach() {
+    let base = || {
+        Book::with(json!([
+            range("A1", json!([["Price"], [4], [6]])),
+            set("B5", 1),
+            formula("F5", "2*21"),
+            formula("F6", "B5*2"),
+            formula("F7", "IFERROR(D1,0)"),
+            formula("F8", "F7+1"),
+            formula("F9", "INDIRECT(\"D\"&1)")
+        ]))
+    };
+    let total = formulas("D1", json!([["=SUM(Sales[Price])"]]));
+    let add = act("table", "add", json!({"name":"Sales","range":"A1:A3"}));
+    let book = base();
+    book.edit(json!([total, copy("F5", "G5"), add]), false);
+    assert_eq!(book.shown("D1 F5 G5 F8"), "10|42|42|11");
+    assert_eq!(book.formula("G5"), "");
+    assert!(!book.open().full_calc_on_load());
+    // What reads the formula, even through another one, is not known yet.
+    for from in ["D1", "F7", "F8", "F9", "F5:F8"] {
+        let message = base().fails(json!([total, copy(from, "H1"), add]), false, 0);
+        assert!(message.contains("Sheet1!D1"), "{from}: {message}");
+    }
+    // An input written before it is calculated; the result of one written after is not copied stale.
+    let book = base();
+    book.edit(json!([set("B5", 7), total, copy("F6", "G6"), add]), false);
+    assert_eq!(book.shown("F6 G6"), "14|14");
+    let ops = json!([total, set("B5", 7), copy("F6", "G6"), add]);
+    base().fails(ops, false, 0);
+    // Nor is a cell that a formula next to it can still spill into.
+    let spill = formulas("D1", json!([["=SEQUENCE(1,2,10)"], ["=SUM(Sales[Price])"]]));
+    base().fails(json!([spill, copy("E1", "G5"), add]), false, 0);
+    let book = base();
+    book.edit(json!([spill, copy("F5", "G5"), add]), false);
+    assert_eq!(book.shown("D1 E1 D2 G5"), "10|11|10|42");
+}
+
+#[test]
+fn a_spill_is_not_copied_blank_after_a_sort_by_a_formula() {
+    let base = || {
+        Book::with(json!([
+            range("A1", json!([["Price"], [4], [6]])),
+            formula("B2", "A2*2"),
+            formula("B3", "A3*2"),
+            range("F5", json!([[42, 99]]))
+        ]))
+    };
+    let first = formulas("D1", json!([["=SUM(Sales[Price])"], ["=SEQUENCE(1,2,10)"]]));
+    let mut by_result = sort("A2:B3", "asc");
+    by_result["params"]["keys"][0]["column"] = json!(2);
+    let add = act("table", "add", json!({"name":"Sales","range":"A1:A3"}));
+    let ops = |from| json!([first, set("A2", 9), by_result, copy(from, "G5"), add]);
+    base().fails(ops("E2"), false, 0);
+    let book = base();
+    book.edit(ops("F5"), false);
+    assert_eq!(book.shown("A2 A3 D1 E2 G5"), "6|9|15|11|42");
+}
+
+#[test]
+fn extension_rules_wait_for_the_sort_too() {
+    let rule = "<extLst><ext uri=\"{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}\" \
+        xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\">\
+        <x14:dataValidations count=\"1\" \
+        xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\">\
+        <x14:dataValidation type=\"whole\" operator=\"greaterThan\" showErrorMessage=\"1\">\
+        <x14:formula1><xm:f>0</xm:f></x14:formula1><xm:sqref>A2:A3</xm:sqref>\
+        </x14:dataValidation></x14:dataValidations></ext></extLst>";
+    let add = raw_set(
+        SHEET1,
+        "/x:worksheet",
+        "append",
+        json!({"xml_fragment":rule}),
+    );
+    let book = Book::with(json!([formula("F5", "\"\""), add]));
+    let write = formulas("A1", json!([[1, null, null, "={10,11}"], [-1], [2]]));
+    let copies = [copy("E1", "G5"), copy("F5", "G6")];
+    book.fails(json!([write, copies[0]]), false, 0);
+    book.edit(
+        json!([write, copies[0], copies[1], sort("A1:A3", "asc")]),
+        false,
+    );
+    assert_eq!(book.shown("A1 A2 A3 G5 G6"), "-1|1|2|11|");
+}
+
+#[test]
+fn planning_without_rules_keeps_hidden_formulas_hidden() {
+    let format = |a: &str, patch: Value| op("format", json!({"address":a,"patch":patch}));
+    let book = Book::with(json!([
+        positive("A2:A3"),
+        formula("F5", "A1*42"),
+        format("F5", json!({"hidden":true})),
+        format("A1:A3", json!({"locked":false})),
+        act("sheet", "add", json!({"name":"Out"})),
+    ]));
+    let set = json!({"scope":"Sheet1","permissions":{"sort":false}});
+    book.edit(json!([act("protection", "set", set)]), false);
+    let write = range("A1", json!([[1], [-1], [2]]));
+    let copy = |mode: &str| {
+        let params = json!({"address":"Sheet1!F5","destination":"Out!A1","mode":mode});
+        op("copy", params)
+    };
+    let sort = sort("Sheet1!A1:A3", "asc");
+    let ops = |mode| json!([write, copy(mode), sort]);
+    let out = || book.open().get_cell("Out", at("A1")).unwrap();
+    for (mode, value) in [("formulas", ""), ("all", "42"), ("values", "42")] {
+        book.edit(
+            json!([op("clear", json!({"address":"Out!A1","kind":"all"}))]),
+            false,
+        );
+        book.edit(ops(mode), false);
+        assert_eq!((out().display.as_str(), out().formula), (value, None));
+    }
+    book.edit(ops("formulas"), true);
+    assert_eq!(out().formula, None);
+    let message = book.fails(ops("values"), true, 1);
+    assert!(message.contains("not calculated yet"), "{message}");
+}
+
+#[test]
 fn a_raw_edit_is_named_for_the_formulas_it_writes() {
     let first = formulas("A1", json!([["=7+3"]]));
     let raw =

@@ -303,11 +303,11 @@ pub(super) fn plan_edits(
                         // A later op can still move an input to where it is valid, or add the
                         // table a formula names. Only the whole batch is held to that.
                         let view = staged(wb, &edits, defer, opts, blame.as_deref_mut())?;
-                        session = Some(if reads_results {
-                            WorkbookSession::load_calculated(view, defer, opts)?
+                        if reads_results {
+                            book.apply_for_results(view, &edits[applied..], defer, opts)?;
                         } else {
-                            WorkbookSession::load(view, None, None)?
-                        });
+                            *book = WorkbookSession::load(view, None, None)?;
+                        }
                         viewing = true;
                     }
                     applied = edits.len()
@@ -1231,11 +1231,9 @@ fn transfer(
 const NOT_CALCULATED: &str =
     "formula results are not calculated yet; recalculate before copying values";
 
-/// Deferred formula results are not computed yet; refuse to copy them as values.
+/// Formula results that are not computed yet, all of them in a deferred workbook and else those
+/// left empty, are refused as values. So are cells such a formula can still spill into.
 fn calculated(book: &WorkbookSession, tab: &SheetViewMeta, range: CellRange) -> Result<()> {
-    if !book.deferred_recalc() {
-        return Ok(());
-    }
     let owned;
     let grid = match book.active_grid(tab.sheet_id) {
         Some(grid) => grid,
@@ -1244,13 +1242,27 @@ fn calculated(book: &WorkbookSession, tab: &SheetViewMeta, range: CellRange) -> 
             &owned
         }
     };
-    let cols = range.start.col..=range.end.col;
-    let formula = grid
-        .cells
-        .range((range.start.row, 0)..=(range.end.row, u32::MAX))
-        .any(|(&(_, col), c)| cols.contains(&col) && (c.formula.is_some() || c.formula_hidden));
-    let array = (book.array_ranges(tab.sheet_id).iter()).any(|&(_, r, _)| intersects(r, range));
-    if formula || array {
+    let is_formula = |c: &CellData| c.formula.is_some() || c.formula_hidden;
+    let unknown =
+        |c: &CellData| is_formula(c) && (book.deferred_recalc() || c.value == CellValue::Empty);
+    let any = |r: CellRange, test: &dyn Fn(&CellData) -> bool| {
+        (grid.cells.range((r.start.row, 0)..=(r.end.row, u32::MAX)))
+            .any(|(&(_, col), c)| (r.start.col..=r.end.col).contains(&col) && test(c))
+    };
+    let filled = |c: &CellData| is_formula(c) || c.value != CellValue::Empty;
+    let array = |&(at, r, dynamic): &(CellCoord, CellRange, bool)| {
+        // A spill that covers any cell of the range covers the nearest one, if nothing blocks it.
+        let near = CellCoord {
+            row: at.row.max(range.start.row),
+            col: at.col.max(range.start.col),
+        };
+        let reaches = dynamic
+            && near.row <= range.end.row
+            && near.col <= range.end.col
+            && !any(CellRange::new(at, near), &|c| c.coord != at && filled(c));
+        any(CellRange::single(at), &unknown) && (intersects(r, range) || reaches)
+    };
+    if any(range, &unknown) || book.array_ranges(tab.sheet_id).iter().any(array) {
         return Err(bad(NOT_CALCULATED));
     }
     Ok(())
