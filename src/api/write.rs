@@ -1,6 +1,7 @@
 use super::{
+    blame::Blame,
     read::{intersects, locate, query, sheet},
-    BatchEditItem, PathScope, WorkbookSession,
+    session, BatchEditItem, OpsError, PathScope, WorkbookSession,
 };
 use crate::{
     api::{bad, decode, flag, string, validate, Result},
@@ -52,10 +53,7 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
             defer
         )?));
     }
-    let opts = EditOptions {
-        strip_signatures: flag(a, "strip_signatures"),
-        force_unprotect: flag(a, "force_unprotect"),
-    };
+    let opts = options(a);
     let mut result = json!({});
     if name == "edit"
         && a["edits"]
@@ -85,42 +83,58 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
             let outcome = copy.apply_in_memory_recalc(&diff, opts)?.outcome;
             return Ok((copy.serialize_working_copy(opts)?, outcome));
         }
-        let edits = plan_edits(scope, wb, path, name, a, opts, &mut result)?;
+        let edits = plan_edits(scope, wb, path, name, a, &mut result, None)?;
         let (bytes, outcome) = if defer {
             wb.apply_edits_deferred_bytes(&edits, opts)?
         } else {
             wb.apply_edits_bytes(&edits, opts)?
         };
-        if matches!(name, "sheet" | "filter" | "protection" | "page-setup") {
-            let after = XlsxWorkbook::from_bytes(bytes.clone(), Default::default())?;
-            result["sheets"] = json!(after.sheet_names());
-            if name == "filter" {
-                let (id, r) = locate(&after, string(a, "address")?)?;
-                let hidden = after
-                    .view_meta()
-                    .sheets
-                    .into_iter()
-                    .find(|s| s.sheet_id == id)
-                    .unwrap()
-                    .hidden_rows;
-                result["visible_rows"] = json!((r.start.row..=r.end.row)
-                    .filter(|i| !hidden.contains(i))
-                    .count())
-            }
-            if name == "protection" {
-                result["protection"] = if a["scope"] == "workbook" {
-                    json!(after.workbook_protection())
-                } else {
-                    json!(after.sheet_protection(string(a, "scope")?)?)
-                }
-            }
-            if name == "page-setup" {
-                result["setup"] =
-                    json!(after.page_setup(sheet(&after, string(a, "sheet")?)?.sheet_id)?)
-            }
-        }
+        describe(name, &bytes, a, &mut result)?;
         Ok((bytes, outcome))
     })?;
+    Ok(finish(result, output, outcome, warnings))
+}
+
+/// An MCP batch: one atomic save of `a["edits"]`. A failure comes with the 0-based position of
+/// the item that caused it, or none when the request or the save as a whole failed.
+pub(crate) fn run_ops(
+    scope: &PathScope,
+    a: &Value,
+) -> std::result::Result<Value, (Option<usize>, OpsError)> {
+    let mut blame = Blame::default();
+    let mut result = json!({});
+    let saved = string(a, "path").and_then(|path| {
+        let (path, opts) = (Path::new(path), options(a));
+        scope.update(path, a["output_path"].as_str().map(Path::new), |wb| {
+            let edits = plan_edits(scope, wb, path, "edit", a, &mut result, Some(&mut blame))?;
+            let mut copy = wb.duplicate()?;
+            let mut trace = EditTrace::default();
+            let applied =
+                session::apply_traced(&mut copy, &edits, opts, flag(a, "defer"), &mut trace);
+            blame.restart();
+            let outcome = blame.settle(wb, &edits, 0, trace, applied)?;
+            let bytes = copy.serialize_working_copy(opts)?;
+            if let [item] = a["edits"].as_array().unwrap().as_slice() {
+                let (op, body) = operation(item)?;
+                describe(op, &bytes, &body, &mut result)?;
+            }
+            Ok((bytes, outcome))
+        })
+    });
+    match saved {
+        Ok((output, outcome, warnings)) => Ok(finish(result, output, outcome, warnings)),
+        Err(e) => Err((blame.op, e)),
+    }
+}
+
+fn options(a: &Value) -> EditOptions {
+    EditOptions {
+        strip_signatures: flag(a, "strip_signatures"),
+        force_unprotect: flag(a, "force_unprotect"),
+    }
+}
+
+fn finish(mut result: Value, output: String, outcome: EditOutcome, warnings: Vec<String>) -> Value {
     result["output"] = json!(output);
     result
         .as_object_mut()
@@ -129,7 +143,50 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings)
     }
-    Ok(result)
+    result
+}
+
+/// Adds the state after a sheet, filter, protection or page setup edit.
+fn describe(name: &str, bytes: &[u8], a: &Value, result: &mut Value) -> Result<()> {
+    if matches!(name, "sheet" | "filter" | "protection" | "page-setup") {
+        let after = XlsxWorkbook::from_bytes(bytes.to_vec(), Default::default())?;
+        result["sheets"] = json!(after.sheet_names());
+        if name == "filter" {
+            let (id, r) = locate(&after, string(a, "address")?)?;
+            let hidden = after
+                .view_meta()
+                .sheets
+                .into_iter()
+                .find(|s| s.sheet_id == id)
+                .unwrap()
+                .hidden_rows;
+            result["visible_rows"] = json!((r.start.row..=r.end.row)
+                .filter(|i| !hidden.contains(i))
+                .count())
+        }
+        if name == "protection" {
+            result["protection"] = if a["scope"] == "workbook" {
+                json!(after.workbook_protection())
+            } else {
+                json!(after.sheet_protection(string(a, "scope")?)?)
+            }
+        }
+        if name == "page-setup" {
+            result["setup"] = json!(after.page_setup(sheet(&after, string(a, "sheet")?)?.sheet_id)?)
+        }
+    }
+    Ok(())
+}
+
+/// The operation of a batch item, and its body in the single-operation form.
+fn operation(item: &Value) -> Result<(&str, Value)> {
+    let mut body = item.clone();
+    let map = body.as_object_mut().unwrap();
+    map.remove("op");
+    if let Some(action) = map.remove("action") {
+        map.insert("op".into(), action);
+    }
+    Ok((string(item, "op")?, body))
 }
 
 // Keep consecutive set/clear items on the fast path. Advance a private session only
@@ -140,9 +197,10 @@ pub(super) fn plan_edits(
     path: &Path,
     name: &str,
     a: &Value,
-    opts: EditOptions,
     result: &mut Value,
+    mut blame: Option<&mut Blame>,
 ) -> Result<Vec<XlsxEdit>> {
+    let opts = options(a);
     let mut session = None;
     let mut applied = 0;
     let mut edits = vec![];
@@ -159,7 +217,8 @@ pub(super) fn plan_edits(
             let simple = batch && matches!(op, "set" | "clear");
             if !simple || structural {
                 if session.is_none() {
-                    let s = WorkbookSession::open(&scope.resolve_path(path)?)?;
+                    let mut s = WorkbookSession::open(&scope.resolve_path(path)?)?;
+                    s.trace = blame.as_ref().map(|_| EditTrace::default());
                     if s.workbook().source_bytes() != wb.source_bytes() {
                         return Err(super::changed());
                     }
@@ -168,10 +227,16 @@ pub(super) fn plan_edits(
                 let book = session.as_mut().unwrap();
                 if applied < edits.len() {
                     let at = book.position.clone();
-                    if flag(a, "defer") {
-                        book.apply_edits_deferred(&edits[applied..], opts, at)?;
+                    let done = if flag(a, "defer") {
+                        book.apply_edits_deferred(&edits[applied..], opts, at)
                     } else {
-                        book.apply_edits(&edits[applied..], opts, at)?;
+                        book.apply_edits(&edits[applied..], opts, at)
+                    };
+                    match (&mut blame, &mut book.trace) {
+                        (Some(blame), Some(trace)) => {
+                            blame.settle(wb, &edits, applied, std::mem::take(trace), done)?
+                        }
+                        _ => done?,
                     }
                     applied = edits.len()
                 }
@@ -185,26 +250,32 @@ pub(super) fn plan_edits(
                         .resolve(live)?,
                 );
             } else {
-                let mut body = item.clone();
-                if batch {
-                    let map = body.as_object_mut().unwrap();
-                    map.remove("op");
-                    if let Some(action) = map.remove("action") {
-                        map.insert("op".into(), action);
-                    }
+                let body = if batch {
+                    let body = operation(item)?.1;
                     validate(op, &body, true)?;
-                }
+                    body
+                } else {
+                    item.clone()
+                };
                 let book = session.as_mut().unwrap();
                 let confirmed = flag(a, "confirm") || flag(&body, "confirm");
-                edits.extend(plan(scope, book, op, &body, confirmed, result)?);
+                let mut planned = plan(scope, book, op, &body, confirmed, result)?;
+                if let Some(blame) = &mut blame {
+                    blame.record_copies(book.workbook(), edits.len(), &mut planned)?;
+                }
+                edits.extend(planned);
                 structural = true;
             }
             Ok(())
         };
-        if batch {
-            step().map_err(|e| bad(format!("edit {}: {e}", i + 1)))?
+        let done = step();
+        if let Some(blame) = &mut blame {
+            done.map_err(|e| blame.planning(i, e))?;
+            blame.origins.resize(edits.len(), i);
+        } else if batch {
+            done.map_err(|e| bad(format!("edit {}: {e}", i + 1)))?
         } else {
-            step()?
+            done?
         }
     }
     Ok(edits)

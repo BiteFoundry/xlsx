@@ -1,7 +1,7 @@
 use bitefoundry_mcp::McpToolDef;
 use serde_json::{json, Value};
 
-fn schema(properties: Value, required: &[&str]) -> Value {
+pub(super) fn schema(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
         "properties": properties,
@@ -362,7 +362,7 @@ pub(crate) fn batch_allowed(name: &str) -> bool {
     name == "set" || is_edit(name) && !matches!(name, "edit" | "import-csv" | "recalc")
 }
 
-fn property(name: &str, k: &str) -> Value {
+pub(super) fn property(name: &str, k: &str) -> Value {
     let choices = match (name, k) {
         ("find" | "replace", "mode") => "values formulas",
         ("trace", "direction") => "precedents dependents",

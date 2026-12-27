@@ -7,10 +7,10 @@ use bitefoundry_xlsx::{
     rules::EvaluatedCf,
     sort_filter::{infer_hidden_reasons, HiddenRowReasons},
     AxisEdit, BatchReplay, CalcDiff, ChartInfo, ConditionalFormatRule, DataValidationRule,
-    DefinedNameInfo, FindMatch, FindQuery, HyperlinkInfo, LegacyComment, NormalFontSpec,
-    PageSetupInfo, PersonEntry, RefreshScope, ReplacePlan, ResolvedStyle, SheetEdit, SheetGridData,
-    SheetProtection, SheetVisibility, SparklineGroupInfo, ThreadedComment, ValidationAlert,
-    ValidationResult, WorkbookProtection, WorkbookViewMeta,
+    DefinedNameInfo, EditOutcome, EditTrace, FindMatch, FindQuery, HyperlinkInfo, LegacyComment,
+    NormalFontSpec, PageSetupInfo, PersonEntry, RefreshScope, ReplacePlan, ResolvedStyle,
+    SheetEdit, SheetGridData, SheetProtection, SheetVisibility, SparklineGroupInfo,
+    ThreadedComment, ValidationAlert, ValidationResult, WorkbookProtection, WorkbookViewMeta,
 };
 use same_file::Handle;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -42,6 +42,7 @@ pub enum SessionError {
         message: String,
     },
     MergeDataLoss {
+        index: usize,
         sheet: String,
         range: String,
         losing_coords: Vec<CellCoord>,
@@ -70,6 +71,7 @@ impl fmt::Display for SessionError {
                 sheet,
                 range,
                 losing_coords,
+                ..
             } => write!(
                 f,
                 "{sheet}!{range}: merge would discard {} cells",
@@ -112,13 +114,14 @@ impl From<XlsxError> for SessionError {
             };
         }
         if let XlsxError::MergeDataLoss {
+            index,
             sheet,
             range,
             losing_coords,
-            ..
         } = e
         {
             return Self::MergeDataLoss {
+                index,
                 sheet,
                 range,
                 losing_coords,
@@ -141,6 +144,51 @@ fn evaluation_error(e: XlsxError) -> SessionError {
         _ => return e.into(),
     };
     SessionError::NeedsDeferredConfirm { reason }
+}
+
+/// Whether `Set` and `Clear` edits can change a formula result.
+fn needs_calc(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> bool {
+    let formula = |e: &XlsxEdit| {
+        matches!(
+            e,
+            XlsxEdit::Set {
+                value: EditValue::Formula(_),
+                ..
+            }
+        )
+    };
+    !edits.iter().all(format_only)
+        && (wb.info().sheets.iter().any(|s| s.formula_count != 0) || edits.iter().any(formula))
+}
+
+fn cells_only(edits: &[XlsxEdit]) -> bool {
+    edits
+        .iter()
+        .all(|e| matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
+}
+
+/// Applies a whole batch to `wb` as [`WorkbookSession::apply_edits`] would, without history.
+pub(super) fn apply_traced(
+    wb: &mut XlsxWorkbook,
+    edits: &[XlsxEdit],
+    opts: EditOptions,
+    defer: bool,
+    trace: &mut EditTrace,
+) -> Result<EditOutcome> {
+    if defer {
+        let applied = wb.apply_in_memory_deferred_traced(edits, opts, trace);
+        return Ok(applied.map_err(evaluation_error)?.0.outcome);
+    }
+    // The engine evaluates other batches itself, once on the final grid.
+    let diff = if cells_only(edits) && needs_calc(wb, edits) {
+        CalcSession::open(wb)
+            .and_then(|mut c| c.apply_edits_and_evaluate_traced(wb, edits, opts, trace))
+            .map_err(evaluation_error)?
+    } else {
+        CalcDiff::default()
+    };
+    let applied = wb.apply_in_memory_traced(edits, &diff, opts, trace);
+    Ok(applied.map_err(evaluation_error)?.outcome)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +314,8 @@ pub struct WorkbookSession {
     pub(crate) calc_calls: (usize, usize),
     // Clipboard selects the trusted HTML/internal/TSV plan before calling apply_edits.
     pub(crate) paste_plan: Option<Vec<XlsxEdit>>,
+    /// When set, edits run through the engine's traced calls and leave the last trace here.
+    pub(super) trace: Option<EditTrace>,
     wb: XlsxWorkbook,
     calc: Option<CalcSession>,
     path: Option<PathBuf>,
@@ -329,6 +379,7 @@ impl WorkbookSession {
             #[cfg(test)]
             calc_calls: (0, 0),
             paste_plan: None,
+            trace: None,
             disk_source_bytes: wb.source_bytes().to_owned(),
             wb,
             calc: None,
@@ -583,30 +634,15 @@ impl WorkbookSession {
         }
         let mut calc = self.calc.take();
         // Non-cell batches are staged and evaluated once on the final grid by the engine.
-        if edits
-            .iter()
-            .any(|e| !matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
-        {
+        if !cells_only(edits) {
             self.commit(edits, Calc::Diff(CalcDiff::default()), opts, after)?;
             if edits.iter().all(preserves_calc) {
                 self.calc = calc;
             }
             return Ok(());
         }
-        let info = self.wb.info();
-        let formats = edits.iter().all(format_only);
-        let formula_free = info.sheets.iter().all(|s| s.formula_count == 0)
-            && !edits.iter().any(|e| {
-                matches!(
-                    e,
-                    XlsxEdit::Set {
-                        value: EditValue::Formula(_),
-                        ..
-                    }
-                )
-            });
-        let diff = if formats || formula_free {
-            if !formats {
+        let diff = if !needs_calc(&self.wb, edits) {
+            if !edits.iter().all(format_only) {
                 // A warm evaluator opened for completion would keep the old values.
                 calc = None;
             }
@@ -620,10 +656,12 @@ impl WorkbookSession {
             if calc.is_none() {
                 calc = Some(CalcSession::open(&self.wb).map_err(evaluation_error)?);
             }
-            calc.as_mut()
-                .unwrap()
-                .apply_edits_and_evaluate_with_options(&self.wb, edits, opts)
-                .map_err(evaluation_error)?
+            let calc = calc.as_mut().unwrap();
+            match &mut self.trace {
+                Some(t) => calc.apply_edits_and_evaluate_traced(&self.wb, edits, opts, t),
+                None => calc.apply_edits_and_evaluate_with_options(&self.wb, edits, opts),
+            }
+            .map_err(evaluation_error)?
         };
         self.commit(edits, Calc::Diff(diff), opts, after)?;
         self.calc = calc;
@@ -816,10 +854,15 @@ impl WorkbookSession {
             .position(|s| s.sheet_id == position.active_sheet_id)
             .unwrap_or_default();
         // Refresh and replay use the diff the engine applied, including cleared caches.
-        let (batch, diff) = match calc {
-            Calc::Diff(d) => self.wb.apply_in_memory(edits, &d, opts).map(|b| (b, d)),
-            Calc::Deferred => self.wb.apply_in_memory_deferred(edits, opts),
-            Calc::Recalc(d) => self.wb.apply_in_memory_recalc(&d, opts).map(|b| (b, d)),
+        let (batch, diff) = match (calc, &mut self.trace) {
+            (Calc::Diff(d), None) => self.wb.apply_in_memory(edits, &d, opts).map(|b| (b, d)),
+            (Calc::Diff(d), Some(t)) => self
+                .wb
+                .apply_in_memory_traced(edits, &d, opts, t)
+                .map(|b| (b, d)),
+            (Calc::Deferred, None) => self.wb.apply_in_memory_deferred(edits, opts),
+            (Calc::Deferred, Some(t)) => self.wb.apply_in_memory_deferred_traced(edits, opts, t),
+            (Calc::Recalc(d), _) => self.wb.apply_in_memory_recalc(&d, opts).map(|b| (b, d)),
         }
         .map_err(evaluation_error)?;
         let hidden = self.hidden.clone();
@@ -1312,7 +1355,7 @@ mod tests {
             })
         };
         assert!(
-            matches!(edit(&mut s,merge(false)), Err(SessionError::MergeDataLoss { sheet, range, losing_coords }) if sheet == "Sheet1" && range == "A1:B1" && losing_coords == [b1])
+            matches!(edit(&mut s,merge(false)), Err(SessionError::MergeDataLoss { index: 1, sheet, range, losing_coords }) if sheet == "Sheet1" && range == "A1:B1" && losing_coords == [b1])
         );
         edit(&mut s, merge(true))?;
         assert_eq!(s.view_meta().sheets[0].merges, [range]);

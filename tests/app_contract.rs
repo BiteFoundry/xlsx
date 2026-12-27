@@ -9,7 +9,7 @@ use axum::{
     http::{header, Request, StatusCode},
     Router,
 };
-use bitefoundry_mcp::{handle_json_line, validate_schema_additional_properties, McpHandler};
+use bitefoundry_mcp::{handle_json_line, McpHandler};
 use bitefoundry_serve::{harden_router, HardenedServeConfig, ServeOptions};
 use bitefoundry_theme::{editorial_dark, SemanticStyles};
 use bitefoundry_xlsx::{CellCoord, CellValue};
@@ -73,6 +73,72 @@ async fn mcp_call(handler: &XlsxMcp, read_only: bool, name: &str, args: Value) -
         .await
         .unwrap();
     serde_json::from_str(&reply).unwrap()
+}
+
+/// The seven-tool request for an operation in its CLI / HTTP form.
+fn request_for(name: &str, args: Value) -> (&'static str, Value) {
+    match name {
+        "get" => return ("xlsx_get", args),
+        "new" => return ("xlsx_new", args),
+        "export" => return ("xlsx_export", args),
+        "print" => return ("xlsx_print", args),
+        _ => {}
+    }
+    let Value::Object(mut params) = args else {
+        panic!("{args}")
+    };
+    let mut root = serde_json::Map::new();
+    for key in
+        "path dir output_path defer confirm strip_signatures force_unprotect allow_macro_loss"
+            .split_whitespace()
+    {
+        if let Some(value) = params.remove(key) {
+            root.insert(key.into(), value);
+        }
+    }
+    if READS.contains(&name) {
+        root.insert("op".into(), json!(name));
+        root.insert("params".into(), Value::Object(params));
+        return ("xlsx_inspect", Value::Object(root));
+    }
+    let item = |op: Value, action: Option<Value>, params| {
+        let op = op.as_str().unwrap().replace('-', "_");
+        let mut item = json!({"op":op,"params":Value::Object(params)});
+        if let Some(action) = action {
+            item["action"] = action;
+        }
+        item
+    };
+    let ops: Vec<_> = if name == "edit" {
+        let edits = params.remove("edits").unwrap();
+        root.extend(params);
+        (edits.as_array().unwrap().iter())
+            .map(|edit| {
+                let mut params = edit.as_object().unwrap().clone();
+                let op = params.remove("op").unwrap();
+                let action = params.remove("action");
+                item(op, action, params)
+            })
+            .collect()
+    } else {
+        let action = params.remove("op");
+        vec![item(json!(name), action, params)]
+    };
+    root.insert("ops".into(), json!(ops));
+    ("xlsx_edit", Value::Object(root))
+}
+
+async fn mcp_op(handler: &XlsxMcp, read_only: bool, name: &str, args: Value) -> Value {
+    let (tool, args) = request_for(name, args);
+    mcp_call(handler, read_only, tool, args).await
+}
+async fn http_op(app: &Router, name: &str, args: Value) -> Value {
+    let (tool, args) = request_for(name, args);
+    http_rpc(app, tool, args).await
+}
+fn stdio_op(root: &Path, ro: bool, max: usize, name: &str, args: Value) -> Value {
+    let (tool, args) = request_for(name, args);
+    stdio(root, ro, max, tool, args)
 }
 
 fn tool_names(list: &Value) -> Vec<&str> {
@@ -366,78 +432,36 @@ fn path_scope_keeps_paths_inside_root() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_preserves_legacy_contract_and_hides_all_writes() {
+async fn mcp_exposes_seven_tools_and_hides_all_writes() {
     let handler = XlsxMcp::new(PathScope::default());
-    let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(
-        &names[..4],
-        ["xlsx_info", "xlsx_list_sheets", "xlsx_get", "xlsx_set"]
-    );
-    assert_eq!(names.len(), 43);
-    let path = json!({"type":"string","description":"Path to a .xlsx or .xlsm workbook"});
-    let address = json!({"type":"string","description":"Cell or range: \"/예산/A1:C11\", \"예산!B2\", \"'My Sheet'!A1\", or \"B11\" (first sheet)"});
-    let schema = |properties: Value, required: Value| {
-        json!({
-            "type":"object","properties":properties,"required":required,"additionalProperties":false
-        })
-    };
-    let path_only = schema(json!({"path":path}), json!(["path"]));
-    let legacy = [
-        path_only.clone(),
-        path_only,
-        schema(
-            json!({"path":path,"address":address,"mode":{"type":"string","enum":["values","formulas"],"default":"values"}}),
-            json!(["path", "address"]),
-        ),
-        schema(
-            json!({"path":path,"address":address,"value":{"type":["string","number","boolean"]},"formula":{"type":"boolean"},"output_path":{"type":"string","description":"Save the edited workbook here instead of overwriting path"},"defer":{"type":"boolean","description":"Skip recalculation: clear dependent results and recalculate on open"}}),
-            json!(["path", "address", "value"]),
-        ),
-    ];
-    for (tool, expected) in handler.tools().iter().zip(legacy) {
-        assert_eq!(tool.input_schema, expected);
-    }
-    for tool in handler.tools() {
-        validate_schema_additional_properties(&tool.input_schema).unwrap();
-    }
-
     let list = rpc(1, "tools/list", json!({}));
-    let rw: Value = serde_json::from_str(
-        &handle_json_line(&list, &mcp::config(false), &handler)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tool_names(&rw), names);
-
-    let ro: Value = serde_json::from_str(
-        &handle_json_line(&list, &mcp::config(true), &handler)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tool_names(&ro), READS);
+    for (read_only, expected) in [(false, &TOOLS[..]), (true, &TOOLS[..3])] {
+        let reply = handle_json_line(&list, &mcp::config(read_only), &handler).await;
+        let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+        assert_eq!(tool_names(&reply), expected);
+    }
+    let init = rpc(1, "initialize", json!({}));
+    let reply = handle_json_line(&init, &mcp::config(true), &handler).await;
+    assert!(reply.unwrap().contains("xlsx_help"));
 
     let (_dir, book) = workbook();
-    let blocked = mcp_call(
-        &handler,
-        true,
-        "xlsx_set",
-        json!({ "path": book, "address": "B2", "value": 1 }),
-    )
-    .await;
-    assert!(tool_failed(&blocked), "{blocked}");
     let new_path = book.with_file_name("blank.xlsx");
     for (tool, args) in [
-        ("xlsx_new", json!({"output_path":new_path})),
-        ("xlsx_edit", json!({"path":book,"edits":[number("B2",1)]})),
+        ("set", json!({"path":book,"address":"B2","value":1})),
+        ("new", json!({"output_path":new_path})),
+        ("edit", json!({"path":book,"edits":[number("B2",1)]})),
+        ("index", json!({"dir":book.parent()})),
     ] {
-        let reply = mcp_call(&handler, true, tool, args).await;
+        let reply = mcp_op(&handler, true, tool, args).await;
         assert!(
             tool_failed(&reply) && reply.to_string().contains("read-only"),
             "{reply}"
         );
     }
+    // An edit op cannot slip in through the read-only tool.
+    let slip = json!({"op":"set","path":book,"params":{"address":"B2","value":1}});
+    let reply = mcp_call(&handler, true, "xlsx_inspect", slip).await;
+    assert!(tool_failed(&reply) && reply.to_string().contains("call xlsx_edit"));
     assert!(!new_path.exists());
     assert_eq!(fs::read(&book).unwrap(), fs::read(FIXTURE).unwrap());
 }
@@ -447,14 +471,14 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
     let root = tempfile::tempdir().unwrap();
     let handler = XlsxMcp::new(PathScope::new(Some(root.path())).unwrap());
 
-    let escaped = mcp_call(&handler, false, "xlsx_info", json!({ "path": "../x.xlsx" })).await;
+    let escaped = mcp_op(&handler, false, "info", json!({ "path": "../x.xlsx" })).await;
     assert!(tool_failed(&escaped));
     assert!(escaped.to_string().contains("outside --root"), "{escaped}");
 
-    let escaped_output = mcp_call(
+    let escaped_output = mcp_op(
         &handler,
         false,
-        "xlsx_set",
+        "set",
         json!({ "path": "in.xlsx", "address": "B2", "value": 1, "output_path": "../out.xlsx" }),
     )
     .await;
@@ -469,10 +493,10 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
     .await;
     assert!(bad_mode.to_string().contains("mode must be"), "{bad_mode}");
 
-    let unknown_arg = mcp_call(
+    let unknown_arg = mcp_op(
         &handler,
         false,
-        "xlsx_info",
+        "info",
         json!({ "path": "in.xlsx", "dry_run": true }),
     )
     .await;
@@ -542,7 +566,7 @@ async fn http_routes_enforce_auth_root_and_read_only() {
     let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
     let (status, body) = send(&app, request("POST", "/mcp", t, Some(list.clone()))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(tool_names(&body), READS);
+    assert_eq!(tool_names(&body), TOOLS[..3]);
     let handler = XlsxMcp::new(PathScope::default());
     assert_eq!(
         body["result"]["tools"],
@@ -643,10 +667,10 @@ async fn budget_kr_mcp_get_and_set_in_place() {
     let (dir, _book) = workbook();
     let handler = XlsxMcp::new(PathScope::new(Some(dir.path())).unwrap());
 
-    let sheets = mcp_call(
+    let sheets = mcp_op(
         &handler,
         false,
-        "xlsx_list_sheets",
+        "list_sheets",
         json!({ "path": "budget.xlsx" }),
     )
     .await;
@@ -655,10 +679,10 @@ async fn budget_kr_mcp_get_and_set_in_place() {
         json!(["예산", "요약"])
     );
 
-    let set = mcp_call(
+    let set = mcp_op(
         &handler,
         false,
-        "xlsx_set",
+        "set",
         json!({ "path": "budget.xlsx", "address": "/예산/B3", "value": 3000 }),
     )
     .await;
@@ -1215,13 +1239,13 @@ async fn mcp_creates_and_edits_a_copy_and_rejects_unknown_fields() {
     let handler = XlsxMcp::new(PathScope::new(Some(dir.path())).unwrap());
     let create = json!({"output_path":"demo.xlsx"});
     let edit = json!({"path":"demo.xlsx","edits":batch(),"output_path":"edited.xlsx","strip_signatures":false,"force_unprotect":false});
-    for (tool, mut args) in [("xlsx_new", create), ("xlsx_edit", edit)] {
+    for (tool, mut args) in [("new", create), ("edit", edit)] {
         args["extra"] = json!(1);
         assert!(tool_failed(
-            &mcp_call(&handler, false, tool, args.clone()).await
+            &mcp_op(&handler, false, tool, args.clone()).await
         ));
         args.as_object_mut().unwrap().remove("extra");
-        let reply = mcp_call(&handler, false, tool, args).await;
+        let reply = mcp_op(&handler, false, tool, args).await;
         assert!(!tool_failed(&reply), "{reply}");
     }
     let get = mcp_call(
@@ -1326,12 +1350,13 @@ async fn start_batch(
     let edits: Vec<_> = (1..=1024).map(|i| number(&format!("C{i}"), i)).collect();
     let body = json!({"path":"budget.xlsx","output_path":"budget.xlsx","edits":edits});
     let req = if via_mcp {
+        let (name, body) = request_for("edit", body);
         request(
             "POST",
             "/mcp",
             Some(token),
             Some(json!({
-                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xlsx_edit","arguments":body}
+                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":body}
             })),
         )
     } else {
@@ -2766,58 +2791,119 @@ c3c43be19486cd926e56772961fa0e7e46f8f2e816db68c2a0959cd52f175ee8291eb0340ce73d7f
 000d000d0059030000701600000000";
 }
 
-const READS: [&str; 14] = [
-    "xlsx_info",
-    "xlsx_list_sheets",
+const TOOLS: [&str; 7] = [
+    "xlsx_help",
     "xlsx_get",
-    "xlsx_find",
     "xlsx_inspect",
-    "xlsx_list_names",
-    "xlsx_list_comments",
-    "xlsx_list_charts",
-    "xlsx_list_rules",
-    "xlsx_trace",
-    "xlsx_errors",
-    "xlsx_functions",
-    "xlsx_page_preview",
-    "xlsx_search",
+    "xlsx_new",
+    "xlsx_edit",
+    "xlsx_export",
+    "xlsx_print",
 ];
+const READS: [&str; 13] = [
+    "info",
+    "list_sheets",
+    "find",
+    "inspect",
+    "list_names",
+    "list_comments",
+    "list_charts",
+    "list_rules",
+    "trace",
+    "errors",
+    "functions",
+    "page_preview",
+    "search",
+];
+const WRITES: &str = "set clear format copy fill rows columns merge freeze sheet name sort filter \
+    replace conditional_format validation comment hyperlink chart sparkline page_setup protection \
+    recalc import_csv index";
 
 #[test]
 fn mcp_workbook_safety_contract() {
-    use std::collections::HashSet;
-    let mut destructive: HashSet<_> =
-        "xlsx_set xlsx_edit xlsx_clear xlsx_format xlsx_copy xlsx_fill xlsx_rows xlsx_columns
-         xlsx_merge xlsx_freeze xlsx_sheet xlsx_name xlsx_sort xlsx_filter xlsx_replace
-         xlsx_conditional_format xlsx_validation xlsx_comment xlsx_hyperlink xlsx_chart
-         xlsx_sparkline xlsx_page_setup xlsx_protection xlsx_recalc xlsx_import_csv xlsx_print"
-            .split_whitespace()
-            .collect();
-    let mut writes = HashSet::from(["xlsx_new", "xlsx_export", "xlsx_index"]);
-    let flags = "force_unprotect strip_signatures confirm output_path defer";
+    use bitefoundry_mcp::{assert_mcp_schema_portable, assert_tool_annotations_contract, OpMode};
     let handler = XlsxMcp::new(PathScope::default());
-    for tool in handler.tools() {
-        let name = tool.name.as_str();
-        assert_eq!(tool.is_read_only(), READS.contains(&name), "{name}");
-        let hint = tool.annotations.destructive_hint;
-        assert_eq!(hint, destructive.remove(name), "{name}");
-        if !tool.is_read_only() && !hint {
-            assert!(writes.remove(name), "{name}");
-        }
-        assert_eq!(tool.requires_confirm, name == "xlsx_print", "{name}");
-        let props = &tool.input_schema["properties"];
-        for key in flags.split_whitespace() {
-            if let Some(prop) = props.get(key) {
-                let desc = prop["description"].as_str().unwrap_or_default();
-                assert!(!desc.trim().is_empty(), "{name}.{key}");
-            }
-        }
-        if name == "xlsx_edit" {
-            let items = props["edits"]["items"].to_string();
-            assert!(!items.contains("\"description\""));
-        }
+    let tools = handler.tools();
+    assert_mcp_schema_portable(tools, mcp::catalog());
+    assert_tool_annotations_contract(
+        tools,
+        &[
+            ("xlsx_help", true, false, Some(true), false),
+            ("xlsx_get", true, false, Some(true), false),
+            ("xlsx_inspect", true, false, Some(true), false),
+            ("xlsx_new", false, false, Some(false), false),
+            ("xlsx_edit", false, true, Some(false), false),
+            ("xlsx_export", false, false, Some(false), false),
+            ("xlsx_print", false, true, Some(false), true),
+        ],
+    );
+    // Every former operation is one op of the matching mode, and nothing else is.
+    let ops = |modes: &[OpMode]| {
+        let specs = mcp::catalog().specs().iter();
+        let mut ops: Vec<_> = (specs.filter(|s| modes.contains(&s.mode)))
+            .map(|s| s.op.as_str())
+            .collect();
+        ops.sort_unstable();
+        ops.dedup();
+        ops
+    };
+    let sorted = |names: &mut Vec<&'static str>| {
+        names.sort_unstable();
+        names.clone()
+    };
+    assert_eq!(ops(&[OpMode::ReadOnly]), sorted(&mut READS.to_vec()));
+    assert_eq!(
+        ops(&[OpMode::BatchEdit, OpMode::StandaloneEdit]),
+        sorted(&mut WRITES.split_whitespace().collect())
+    );
+    assert_eq!(
+        ops(&[OpMode::StandaloneEdit]),
+        ["import_csv", "index", "recalc"]
+    );
+    let all = json!(tools.iter().map(|t| &t.input_schema).collect::<Vec<_>>()).to_string()
+        + &json!(mcp::catalog().specs()).to_string();
+    for absent in ["strip_macros", "inline_image", "\"grid\""] {
+        assert!(!all.contains(absent), "{absent}");
     }
-    assert!(destructive.is_empty() && writes.is_empty());
+}
+
+#[tokio::test]
+async fn help_lists_ops_and_explains_one() {
+    let handler = XlsxMcp::new(PathScope::default());
+    let help = |args| mcp_call(&handler, true, "xlsx_help", args);
+    let overview = help(json!({})).await;
+    assert!(!tool_failed(&overview));
+    assert_eq!(
+        overview["result"]["structuredContent"]["categories"]["files"][0]["mode"],
+        "standalone_edit"
+    );
+    let set = help(json!({"op":"set"})).await.to_string();
+    assert!(
+        set.contains("stored as text") && set.contains("Formula"),
+        "{set}"
+    );
+    let color = help(json!({"op":"sheet","action":"color"})).await;
+    let specs = color["result"]["structuredContent"]["specs"].as_array();
+    assert_eq!(specs.unwrap().len(), 1, "{color}");
+    for bad in [json!({"op":"nope"}), json!({"op":5}), json!({"tool":"set"})] {
+        assert!(tool_failed(&help(bad).await));
+    }
+    // Completion needs path, prefix search refuses it.
+    let functions = |args| mcp_call(&handler, true, "xlsx_inspect", args);
+    let complete = json!({"address":"A1","draft":"=SU","cursor":3});
+    for (path, params, ok) in [
+        (None, json!({"prefix":"SUM"}), true),
+        (Some(FIXTURE), complete.clone(), true),
+        (Some(FIXTURE), json!({"prefix":"SUM"}), false),
+        (None, complete, false),
+    ] {
+        let mut args = json!({"op":"functions","params":params});
+        if let Some(path) = path {
+            args["path"] = json!(path);
+        }
+        let reply = functions(args).await;
+        assert_eq!(!tool_failed(&reply), ok, "{reply}");
+    }
 }
 
 #[test]
@@ -2830,13 +2916,12 @@ fn xlsx_edit_rejects_fields_from_other_operations_atomically() {
     ] {
         item["kind"] = json!("contents");
         let args = json!({"path":"budget.xlsx","edits":[number("B2",1500),item]});
-        let reply = stdio(dir.path(), false, 32000, "xlsx_edit", args);
+        let reply = stdio_op(dir.path(), false, 32000, "edit", args);
         assert!(tool_failed(&reply), "{reply}");
-        let message = reply.to_string();
-        assert!(
-            message.contains("edit 2") && message.contains("kind"),
-            "{reply}"
-        );
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], "invalid_params", "{reply}");
+        assert_eq!(error["op_index"], 1, "{reply}");
+        assert!(error["message"].as_str().unwrap().contains("kind"));
         assert_eq!(fs::read(&book).unwrap(), original);
     }
 }
@@ -2845,9 +2930,7 @@ fn xlsx_edit_rejects_fields_from_other_operations_atomically() {
 fn s4_schema_budget() {
     use bitefoundry_mcp::tool_catalog;
     let handler = XlsxMcp::new(PathScope::default());
-    // Always enforce the compact size ceiling. Opt in to exact BPE measurement
-    // where tiktoken and o200k_base are installed, without a runtime dependency.
-    for (ro, count, max) in [(false, 43, 10_000), (true, 14, 3_500)] {
+    for (ro, count, max) in [(false, 7, 6_500), (true, 3, 3_000)] {
         let tools = tool_catalog(handler.tools(), ro);
         assert_eq!(tools.len(), count);
         let compact = json!({"tools":tools}).to_string();
@@ -2856,26 +2939,7 @@ fn s4_schema_budget() {
             compact.len(),
             compact.chars().count()
         );
-        assert!(compact.len() <= max * 4);
-        if let Ok(python) = std::env::var("XLSX_TEST_TIKTOKEN_PYTHON") {
-            use std::{io::Write, process::Stdio};
-            let mut child=Process::new(python).args(["-c","import sys,tiktoken; print(len(tiktoken.get_encoding('o200k_base').encode(sys.stdin.buffer.read().decode('utf8'))))"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(compact.as_bytes())
-                .unwrap();
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success());
-            let tokens = String::from_utf8(out.stdout)
-                .unwrap()
-                .trim()
-                .parse::<usize>()
-                .unwrap();
-            println!("catalog {count}: {tokens} o200k_base tokens");
-            assert!(tokens <= max);
-        }
+        assert!(compact.chars().count() <= max);
     }
 }
 
@@ -2923,18 +2987,18 @@ async fn s3_every_read_and_write_permission_across_transports() {
     let scope = PathScope::new(Some(dir.path())).unwrap();
     let app = serve::router(scope.clone(), true);
     let defs = XlsxMcp::new(scope);
-    let mut writes = 0;
-    for tool in defs.tools() {
-        let name = tool.name.as_str();
-        let path = format!("/api/{}", name[5..].replace('_', "-"));
-        if !READS.contains(&name) {
-            writes += 1;
-            assert!(!tool.is_read_only());
+    let writes = WRITES
+        .split_whitespace()
+        .chain(["new", "edit", "export", "print"]);
+    for name in READS.into_iter().chain(["get"]).chain(writes) {
+        let path = format!("/api/{}", name.replace('_', "-"));
+        if name != "get" && !READS.contains(&name) {
             let (status, body) = send(&app, request("POST", &path, None, Some(json!({})))).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {body}");
+            let args = json!({"edits":[]});
             for reply in [
-                http_rpc(&app, name, json!({})).await,
-                mcp_call(&defs, true, name, json!({})).await,
+                http_op(&app, name, args.clone()).await,
+                mcp_op(&defs, true, name, args).await,
             ] {
                 assert!(
                     tool_failed(&reply) && reply.to_string().contains("read-only"),
@@ -2945,20 +3009,17 @@ async fn s3_every_read_and_write_permission_across_transports() {
         }
         let mut args = json!({"path":"budget.xlsx"});
         match name {
-            "xlsx_get" | "xlsx_inspect" | "xlsx_list_rules" => args["address"] = json!("B2"),
-            "xlsx_find" => args["query"] = json!("금"),
-            "xlsx_functions" => args = json!({"prefix":"SUM"}),
-            "xlsx_trace" => {
+            "get" | "inspect" | "list_rules" => args["address"] = json!("B2"),
+            "find" => args["query"] = json!("금"),
+            "functions" => args = json!({"prefix":"SUM"}),
+            "trace" => {
                 args["address"] = json!("B11");
                 args["direction"] = json!("precedents")
             }
-            "xlsx_search" => args = json!({"query":"예산"}),
+            "search" => args = json!({"query":"예산"}),
             _ => {}
         }
-        let req = if matches!(
-            name,
-            "xlsx_find" | "xlsx_trace" | "xlsx_functions" | "xlsx_page_preview"
-        ) {
+        let req = if matches!(name, "find" | "trace" | "functions" | "page_preview") {
             request("POST", &path, None, Some(args.clone()))
         } else {
             let query = args
@@ -2973,14 +3034,13 @@ async fn s3_every_read_and_write_permission_across_transports() {
         let (status, body) = send(&app, req).await;
         assert_eq!(status, StatusCode::OK, "{name}: {body}");
         for reply in [
-            http_rpc(&app, name, args.clone()).await,
-            mcp_call(&defs, true, name, args).await,
+            http_op(&app, name, args.clone()).await,
+            mcp_op(&defs, true, name, args).await,
         ] {
             assert!(!tool_failed(&reply), "{name}: {reply}");
             assert_eq!(reply["result"]["structuredContent"], body, "{name}");
         }
     }
-    assert_eq!(writes, 29);
     assert_eq!(fs::read(book).unwrap(), fs::read(FIXTURE).unwrap());
 }
 
@@ -3029,16 +3089,21 @@ async fn s3_atomic_batch_and_auth() {
                 }
                 _ => {
                     let reply = if transport == 2 {
-                        stdio(dir.path(), false, 32000, "xlsx_edit", args)
+                        stdio_op(dir.path(), false, 32000, "edit", args)
                     } else {
-                        http_rpc(&app, "xlsx_edit", args).await
+                        http_op(&app, "edit", args).await
                     };
                     (!tool_failed(&reply), reply)
                 }
             };
             assert_eq!(ok, i == 0, "{transport} {i}: {body}");
             if i == 1 {
-                assert!(body.to_string().contains("edit 2"), "{body}")
+                let at = if transport < 2 {
+                    "edit 2"
+                } else {
+                    "\"op_index\":1"
+                };
+                assert!(body.to_string().contains(at), "{body}")
             }
             assert_eq!(fs::read(&book).unwrap(), fs::read(FIXTURE).unwrap());
             assert_eq!(dst.exists(), ok);
@@ -3198,7 +3263,7 @@ async fn s4_cursor_and_unicode_across_all_transports() {
         json!({"path":"budget.xlsx","address":"A1:C2"}),
     );
     assert!(
-        tool_failed(&tiny) && tiny.to_string().contains("min "),
+        tool_failed(&tiny) && tiny.to_string().contains("raise --max-output-chars"),
         "{tiny}"
     );
     assert!(!xlsx(&["set", path, "A1:C2@B1", "1"]).status.success());
@@ -3241,20 +3306,16 @@ async fn wave1_defer_flags_schemas_stale_copies_and_workbook_lock_defaults() {
     assert!(parse(&["recalc", path, "--defer"]).is_err());
     // Only edit tools take a boolean defer.
     let handler = XlsxMcp::new(PathScope::new(Some(dir.path())).unwrap());
-    let tools = handler.tools();
-    let schema = |name| &tools.iter().find(|t| t.name == name).unwrap().input_schema;
-    assert_eq!(
-        schema("xlsx_copy")["properties"]["defer"]["type"],
-        "boolean"
-    );
-    assert!(schema("xlsx_recalc")["properties"].get("defer").is_none());
-    let call = |name, args| mcp_call(&handler, false, name, args);
+    let root = |op| &mcp::catalog().find(op, None)[0].root_requirements["properties"];
+    assert_eq!(root("copy")["defer"]["type"], "boolean");
+    assert!(root("recalc").get("defer").is_none());
+    let call = |name, args| mcp_op(&handler, false, name, args);
     let bold = json!({"path":"budget.xlsx","address":"B2","patch":{"bold":true},"defer":"yes"});
-    assert!(tool_failed(&call("xlsx_format", bold).await));
+    assert!(tool_failed(&call("format", bold).await));
     // Copying values while results are deferred would freeze stale numbers.
     let copy = json!({"op":"copy","address":"B11","destination":"C11","mode":"values"});
     let edits = json!({"path":"budget.xlsx","defer":true,"edits":[number("B2", 1), copy]});
-    let reply = call("xlsx_edit", edits).await;
+    let reply = call("edit", edits).await;
     assert!(reply.to_string().contains("not calculated yet"), "{reply}");
     // A first workbook protection locks the structure; later permissions keep it.
     for (permissions, windows) in [(None, false), (Some(json!({"lock_windows":true})), true)] {
@@ -3262,7 +3323,7 @@ async fn wave1_defer_flags_schemas_stale_copies_and_workbook_lock_defaults() {
         if let Some(permissions) = permissions {
             args["permissions"] = permissions;
         }
-        let reply = call("xlsx_protection", args).await;
+        let reply = call("protection", args).await;
         let protection = &reply["result"]["structuredContent"]["protection"];
         assert_eq!(protection["lock_structure"], true, "{reply}");
         assert_eq!(protection["lock_windows"], windows, "{reply}");
@@ -3283,7 +3344,7 @@ async fn s4_confirm_and_parallel_reads() {
                 "/mcp",
                 Some(&token),
                 Some(
-                    json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":"xlsx_info","arguments":{"path":"budget.xlsx"}}}),
+                    json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":"xlsx_inspect","arguments":{"op":"info","path":"budget.xlsx"}}}),
                 ),
             )
         };
@@ -3324,13 +3385,12 @@ async fn s4_confirm_and_parallel_reads() {
         ),
     ] {
         let before = fs::read(&book).unwrap();
-        let tool = format!("xlsx_{name}");
         let uri = format!("/api/{name}");
         if lossy {
             let (s, b) = send(&app, request("POST", &uri, None, Some(args.clone()))).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
             assert!(b.to_string().contains("confirm"), "{b}");
-            let reply = http_rpc(&app, &tool, args.clone()).await;
+            let reply = http_op(&app, name, args.clone()).await;
             assert!(
                 tool_failed(&reply) && reply.to_string().contains("confirm"),
                 "{reply}"
@@ -3341,7 +3401,7 @@ async fn s4_confirm_and_parallel_reads() {
             }
             args["confirm"] = json!(true)
         }
-        let reply = http_rpc(&app, &tool, args).await;
+        let reply = http_op(&app, name, args).await;
         assert!(!tool_failed(&reply), "{reply}");
     }
 }
@@ -3478,15 +3538,18 @@ async fn explicit_set_formulas_across_transports() {
                 }
                 _ => {
                     let reply = if transport == "stdio" {
-                        stdio(dir.path(), false, 32000, "xlsx_set", args)
+                        stdio_op(dir.path(), false, 32000, "set", args)
                     } else {
-                        http_rpc(&app, "xlsx_set", args).await
+                        http_op(&app, "set", args).await
                     };
                     assert_eq!(tool_failed(&reply), value.is_number(), "{reply}");
                     if value.is_number() {
                         continue;
                     }
-                    reply["result"]["structuredContent"].clone()
+                    let mut result = reply["result"]["structuredContent"].clone();
+                    // A batch lists its edited cells.
+                    result["edited"] = result["edited"][0].take();
+                    result
                 }
             };
             let cells = read();
@@ -3547,11 +3610,11 @@ async fn s5_index_scoped_readonly() {
     assert_eq!(send(&ro, search("예")).await.1["total"], 0);
     let args = json!({"query":"예산"});
     assert_eq!(
-        http_rpc(&ro, "xlsx_search", args.clone()).await["result"]["structuredContent"]["total"],
+        http_op(&ro, "search", args.clone()).await["result"]["structuredContent"]["total"],
         0
     );
     assert_eq!(
-        stdio(&inside, true, 32000, "xlsx_search", args)["result"]["structuredContent"]["total"],
+        stdio_op(&inside, true, 32000, "search", args)["result"]["structuredContent"]["total"],
         0
     );
     assert!(xlsx(&["set", book.to_str().unwrap(), "E1", "예산%_"])
@@ -3573,8 +3636,8 @@ async fn s5_index_scoped_readonly() {
         1
     );
     for reply in [
-        stdio(&inside, false, 32000, "xlsx_index", index.clone()),
-        http_rpc(&rw, "xlsx_index", index).await,
+        stdio_op(&inside, false, 32000, "index", index.clone()),
+        http_op(&rw, "index", index).await,
     ] {
         assert_eq!(
             reply["result"]["structuredContent"]["unchanged"], 1,
@@ -3586,8 +3649,8 @@ async fn s5_index_scoped_readonly() {
         let responses = [
             stdout_json(&xlsx(&["search", q, inside.to_str().unwrap(), "--json"])),
             send(&ro, search(q)).await.1,
-            http_rpc(&ro, "xlsx_search", args.clone()).await["result"]["structuredContent"].clone(),
-            stdio(&inside, true, 32000, "xlsx_search", args)["result"]["structuredContent"].clone(),
+            http_op(&ro, "search", args.clone()).await["result"]["structuredContent"].clone(),
+            stdio_op(&inside, true, 32000, "search", args)["result"]["structuredContent"].clone(),
         ];
         for page in responses {
             assert!(page["total"].as_u64().unwrap_or(0) > 0, "{q}: {page}");
@@ -3698,7 +3761,7 @@ async fn s3_authoring_commands_and_readback() {
     ] {
         args["path"] = json!("budget.xlsx");
         args["output_path"] = json!("copy.xlsx");
-        let reply = mcp_call(&handler, false, &format!("xlsx_{name}"), args).await;
+        let reply = mcp_op(&handler, false, name, args).await;
         assert!(!tool_failed(&reply), "{name} {reply}");
         let result = &reply["result"]["structuredContent"];
         let copy = dir.path().join("copy.xlsx");
@@ -3713,10 +3776,10 @@ async fn s3_authoring_commands_and_readback() {
             "copy" => assert_eq!(read("E2")[0].display, "금액"),
             "import_csv" => assert_eq!(read("E1")[0].display, "예산"),
             "comment" => {
-                let notes = mcp_call(
+                let notes = mcp_op(
                     &handler,
                     true,
-                    "xlsx_list_comments",
+                    "list_comments",
                     json!({"path":"copy.xlsx","address":"E5"}),
                 )
                 .await;
@@ -3726,10 +3789,10 @@ async fn s3_authoring_commands_and_readback() {
             }
             "filter" => {
                 for op in ["enable", "reapply", "clear", "remove", "remove"] {
-                    let response = mcp_call(
+                    let response = mcp_op(
                         &handler,
                         false,
-                        "xlsx_filter",
+                        "filter",
                         json!({"path":"copy.xlsx","address":"A1:B10","op":op}),
                     )
                     .await;
@@ -3739,10 +3802,10 @@ async fn s3_authoring_commands_and_readback() {
             "page_setup" => assert_eq!(result["setup"]["orientation"], "Landscape"),
             "protection" => assert_eq!(result["protection"]["protected"], true),
             "conditional_format" | "validation" => {
-                let rules = mcp_call(
+                let rules = mcp_op(
                     &handler,
                     true,
-                    "xlsx_list_rules",
+                    "list_rules",
                     json!({"path":"copy.xlsx","address":"A1:B2"}),
                 )
                 .await;
@@ -3772,12 +3835,7 @@ async fn s4_lists_preserve_cursors_and_confirmation_is_conditional() {
     let app = serve::router_with_budget(PathScope::new(Some(dir.path())).unwrap(), false, 300);
     let mut offset = 0;
     loop {
-        let reply = http_rpc(
-            &app,
-            "xlsx_functions",
-            json!({"prefix":"SUM","offset":offset}),
-        )
-        .await;
+        let reply = http_op(&app, "functions", json!({"prefix":"SUM","offset":offset})).await;
         let page = &reply["result"]["structuredContent"];
         assert!(page.to_string().chars().count() <= 300);
         let count = page["functions"].as_array().unwrap().len() as u64;
@@ -3796,20 +3854,20 @@ async fn s4_lists_preserve_cursors_and_confirmation_is_conditional() {
     ] {
         let mut args =
             json!({"path":"budget.xlsx","edits":[operation],"output_path":"confirmed.xlsx"});
-        let reply = http_rpc(&app, "xlsx_edit", args.clone()).await;
+        let reply = http_op(&app, "edit", args.clone()).await;
         assert!(
             tool_failed(&reply) && reply.to_string().contains("confirm"),
             "{reply}"
         );
         assert!(!dir.path().join("confirmed.xlsx").exists());
         args["confirm"] = json!(true);
-        let reply = http_rpc(&app, "xlsx_edit", args).await;
+        let reply = http_op(&app, "edit", args).await;
         assert!(!tool_failed(&reply), "{reply}");
         fs::remove_file(dir.path().join("confirmed.xlsx")).unwrap();
     }
     assert_eq!(original, fs::read(&book).unwrap());
     let tiny = serve::router_with_budget(PathScope::new(Some(dir.path())).unwrap(), true, 100);
-    let reply = http_rpc(&tiny, "xlsx_info", json!({"path":"budget.xlsx"})).await;
+    let reply = http_op(&tiny, "info", json!({"path":"budget.xlsx"})).await;
     let info = &reply["result"]["structuredContent"];
     assert_eq!(info["total"], 2);
     assert_eq!(info["truncated"], true);
@@ -3833,18 +3891,13 @@ async fn s4_hidden_formula_and_direct_trace() {
     fs::write(&path, bytes).unwrap();
     let sheet = &ops::list_sheets(&path).unwrap()[1];
     let app = serve::router(PathScope::new(Some(dir.path())).unwrap(), true);
-    let reply = http_rpc(
-        &app,
-        "xlsx_errors",
-        json!({"path":"private.xlsx","sheet":sheet}),
-    )
-    .await;
+    let reply = http_op(&app, "errors", json!({"path":"private.xlsx","sheet":sheet})).await;
     let error = &reply["result"]["structuredContent"]["errors"][0];
     assert_eq!(error["address"], "A1", "{reply}");
     assert!(error["formula"].is_null());
-    let refs = http_rpc(
+    let refs = http_op(
         &app,
-        "xlsx_trace",
+        "trace",
         json!({"path":"private.xlsx","address":format!("{sheet}!A1"),"direction":"precedents"}),
     )
     .await;
@@ -3853,9 +3906,9 @@ async fn s4_hidden_formula_and_direct_trace() {
         json!([]),
         "{refs}"
     );
-    let refs = http_rpc(
+    let refs = http_op(
         &app,
-        "xlsx_trace",
+        "trace",
         json!({"path":"budget.xlsx","address":"예산!B2","direction":"dependents"}),
     )
     .await;
@@ -3872,7 +3925,7 @@ async fn s3a1_types_alerts_owner_and_page_setup() {
     let handler = XlsxMcp::new(PathScope::new(Some(dir.path())).unwrap());
     let call = |name: &'static str, mut args: Value| {
         args["path"] = json!("budget.xlsx");
-        mcp_call(&handler, false, name, args)
+        mcp_op(&handler, false, name, args)
     };
     let ok = |reply: Value| {
         assert!(!tool_failed(&reply), "{reply}");
@@ -3880,8 +3933,8 @@ async fn s3a1_types_alerts_owner_and_page_setup() {
     };
     // A warning rule lets the value in and says why.
     let rule = json!({"address":"D1","op":"upsert","kind":"whole","operator":"lessThan","formula1":"5","error_style":"warning","show_error_message":true,"error":"too big"});
-    ok(call("xlsx_validation", rule).await);
-    let set = ok(call("xlsx_set", json!({"address":"D1","value":7})).await);
+    ok(call("validation", rule).await);
+    let set = ok(call("set", json!({"address":"D1","value":7})).await);
     assert_eq!(
         set["validation_alerts"].as_array().map(Vec::len),
         Some(1),
@@ -3893,54 +3946,49 @@ async fn s3a1_types_alerts_owner_and_page_setup() {
         if let Some(c) = c {
             a["color"] = c;
         }
-        call("xlsx_sheet", a)
+        call("sheet", a)
     };
     assert!(tool_failed(&color(Some(json!(5))).await));
     assert!(tool_failed(&color(None).await));
     ok(color(Some(json!("00ff00"))).await);
     ok(color(Some(Value::Null)).await);
     let bad = json!({"address":"C1","patch":{"fill_color":5}});
-    assert!(tool_failed(&call("xlsx_format", bad).await));
+    assert!(tool_failed(&call("format", bad).await));
     ok(call(
-        "xlsx_format",
+        "format",
         json!({"address":"C1","patch":{"fill_color":"00ff00"}}),
     )
     .await);
     // Sizes outside the address are left out and flagged.
-    ok(call(
-        "xlsx_columns",
-        json!({"address":"F1","op":"size","width":30}),
-    )
-    .await);
-    let seen = ok(call("xlsx_inspect", json!({"address":"C1"})).await);
+    ok(call("columns", json!({"address":"F1","op":"size","width":30})).await);
+    let seen = ok(call("inspect", json!({"address":"C1"})).await);
     assert_eq!(seen["truncated"], true, "{seen}");
     assert!(seen["col_widths"].get("6").is_none());
     assert!(seen["style"].to_string().contains("FF00FF00"), "{seen}");
     // The owner is checked against the range's actual owner.
     let sort = json!({"address":"A1:B5","keys":[{"column":2,"order":"asc"}],"owner":"table"});
-    assert!(tool_failed(&call("xlsx_sort", sort).await));
+    assert!(tool_failed(&call("sort", sort).await));
     // Page setup keeps what is omitted; null turns fitting and headers off.
     let setup = json!({"sheet":"예산","area":"A1:B2,D1:E2","fit":{"width":1,"height":2},"header":"&LLeft","page_order":"over_then_down"});
-    let s = ok(call("xlsx_page_setup", setup).await)["setup"].clone();
+    let s = ok(call("page_setup", setup).await)["setup"].clone();
     assert_eq!(s["print_area"].as_array().map(Vec::len), Some(2), "{s}");
     assert_eq!(
         (&s["fit_to_page"], &s["page_order"]),
         (&json!(true), &json!("OverThenDown"))
     );
     let off = json!({"sheet":"예산","fit":null,"header":null});
-    let s = ok(call("xlsx_page_setup", off).await)["setup"].clone();
+    let s = ok(call("page_setup", off).await)["setup"].clone();
     assert_eq!(s["fit_to_page"], false, "{s}");
     assert_eq!(s["print_area"].as_array().map(Vec::len), Some(2));
     assert!(s["header_footer"]["odd_header"].is_null());
     let wrong = json!({"sheet":"예산","header":5});
-    assert!(tool_failed(&call("xlsx_page_setup", wrong).await));
-    let s =
-        ok(call("xlsx_page_setup", json!({"sheet":"예산","clear":true})).await)["setup"].clone();
+    assert!(tool_failed(&call("page_setup", wrong).await));
+    let s = ok(call("page_setup", json!({"sheet":"예산","clear":true})).await)["setup"].clone();
     assert_eq!(s["print_area"], json!([]), "{s}");
     // Semicolons and year-first dates import.
     fs::write(dir.path().join("semi.csv"), "a;2024/1/5\nb;2024-1-6").unwrap();
     let csv = json!({"source_path":"semi.csv","destination":"H1","delimiter":";","columns":["text","date"]});
-    ok(call("xlsx_import_csv", csv).await);
+    ok(call("import_csv", csv).await);
     let cells = ops::get(&book, "I1:I2", ops::Mode::Values).unwrap().cells;
     assert_eq!(cells[1].display, "2024-01-06");
 }
