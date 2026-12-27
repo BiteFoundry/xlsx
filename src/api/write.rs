@@ -18,7 +18,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bitefoundry_media::GridCols;
 use bitefoundry_xlsx::{XlsxEdit as E, *};
 use serde_json::{json, Value};
-use std::{collections::HashMap, fs, path::Path};
+use std::{borrow::Cow, collections::HashMap, fs, path::Path};
 
 pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
     if name == "index" {
@@ -1154,6 +1154,7 @@ fn transfer(
                 .map_err(bad)?
                 .edits;
             let vertical = d.range.start.col == range.start.col && d.range.end.col == range.end.col;
+            let grid = readable(book, tab)?;
             for edit in &mut edits {
                 if let E::Set {
                     coord: c, value, ..
@@ -1177,7 +1178,7 @@ fn transfer(
                                 c.col as i64 - coord.col as i64,
                             )
                         };
-                        calculated(book, tab, CellRange::single(seed))?;
+                        calculated(book, tab, &grid, CellRange::single(seed))?;
                         let CellValue::Number(x) = book.workbook().get_cell(&tab.name, seed)?.value
                         else {
                             return Err(bad("step requires numeric seed"));
@@ -1205,7 +1206,7 @@ fn transfer(
                 return Err(bad("transpose requires mode all"));
             }
             if mode == "values" {
-                calculated(book, tab, range)?;
+                calculated(book, tab, &*readable(book, tab)?, range)?;
             }
             let mode = match mode {
                 "values" => Values,
@@ -1231,18 +1232,28 @@ fn transfer(
 const NOT_CALCULATED: &str =
     "formula results are not calculated yet; recalculate before copying values";
 
+/// The cells of a sheet with the formulas its protection hides, which only planning may see.
+fn readable<'a>(book: &'a WorkbookSession, tab: &SheetViewMeta) -> Result<Cow<'a, SheetGridData>> {
+    let grid = match book.active_grid(tab.sheet_id) {
+        Some(grid) => Cow::Borrowed(grid),
+        None => Cow::Owned(book.workbook().read_sheet(&tab.name)?),
+    };
+    if !grid.cells.values().any(|c| c.formula_hidden) {
+        return Ok(grid);
+    }
+    let open = session::unprotected(book.workbook())?;
+    Ok(Cow::Owned(open.read_sheet(&tab.name)?))
+}
+
 /// Formula results that are not computed yet, all of them in a deferred workbook and else those
 /// left empty, are refused as values. So are cells such a formula can still spill into.
-fn calculated(book: &WorkbookSession, tab: &SheetViewMeta, range: CellRange) -> Result<()> {
-    let owned;
-    let grid = match book.active_grid(tab.sheet_id) {
-        Some(grid) => grid,
-        None => {
-            owned = book.workbook().read_sheet(&tab.name)?;
-            &owned
-        }
-    };
-    let is_formula = |c: &CellData| c.formula.is_some() || c.formula_hidden;
+fn calculated(
+    book: &WorkbookSession,
+    tab: &SheetViewMeta,
+    grid: &SheetGridData,
+    range: CellRange,
+) -> Result<()> {
+    let is_formula = |c: &CellData| c.formula.is_some();
     let unknown =
         |c: &CellData| is_formula(c) && (book.deferred_recalc() || c.value == CellValue::Empty);
     let any = |r: CellRange, test: &dyn Fn(&CellData) -> bool| {

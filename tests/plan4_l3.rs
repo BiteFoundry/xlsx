@@ -813,6 +813,118 @@ fn a_spill_is_not_copied_blank_after_a_sort_by_a_formula() {
     assert_eq!(book.shown("A2 A3 D1 E2 G5"), "6|9|15|11|42");
 }
 
+/// Protects Sheet1, but for sorting, with A1:G6 unlocked and the formulas of `hidden` hidden.
+fn hide(book: &Book, hidden: &str) {
+    let format = |a: &str, patch: Value| op("format", json!({"address":a,"patch":patch}));
+    let set = json!({"scope":"Sheet1","permissions":{"sort":false}});
+    book.edit(
+        json!([
+            format("A1:G6", json!({"locked":false})),
+            format(hidden, json!({"hidden":true})),
+            act("protection", "set", set)
+        ]),
+        false,
+    );
+}
+
+/// A2:B3 sorted by the formulas in B, after A2 changes and between formulas that need a table
+/// and the op that adds it. `from` is copied to G5 after the sort.
+fn sorted_by_result(first: Value, from: &str) -> Value {
+    let mut by_result = sort("A2:B3", "asc");
+    by_result["params"]["keys"][0]["column"] = json!(2);
+    let add = act("table", "add", json!({"name":"Sales","range":"A1:A3"}));
+    json!([first, set("A2", 9), by_result, copy(from, "G5"), add])
+}
+
+#[test]
+fn a_blank_cell_formatted_hidden_holds_no_formula() {
+    // It does not stop a spill that is still to be calculated.
+    for f in ["=SEQUENCE(1,3,10)", "={10,11,12}"] {
+        let book = Book::with(json!([set("G5", 99)]));
+        hide(&book, "E1");
+        let ops = json!([formulas("D1", json!([[f]])), copy("F1", "G5")]);
+        let message = book.fails(ops, true, 1);
+        assert!(message.contains("not calculated yet"), "{message}");
+    }
+    // Nor does it wait for a result, unlike a hidden formula without one.
+    for first in [set("F5", 42), formula("F5", "2*21")] {
+        let base = || {
+            let prices = range("A1", json!([["Price"], [4], [6]]));
+            let old = range("G5", json!([[99], [98]]));
+            let book = Book::with(json!([prices, first, old]));
+            hide(&book, "F5:F6");
+            book
+        };
+        let book = base();
+        book.edit(json!([copy("F5:F6", "G5")]), false);
+        assert_eq!(book.shown("F5 G5 G6"), "42|42|");
+        let total = formulas("F6", json!([["=SUM(Sales[Price])"]]));
+        let add = act("table", "add", json!({"name":"Sales","range":"A1:A3"}));
+        let message = base().fails(json!([total, copy("F5:F6", "G5"), add]), false, 0);
+        assert!(message.contains("Sheet1!F6"), "{message}");
+    }
+}
+
+#[test]
+fn a_hidden_spill_is_not_copied_blank_after_a_sort_by_a_formula() {
+    for f in ["=SEQUENCE(1,2,10)", "={10,11}"] {
+        let base = || {
+            let book = Book::with(json!([
+                range("A1", json!([["Price"], [4], [6]])),
+                formula("B2", "A2*2"),
+                formula("B3", "A3*2"),
+                range("F5", json!([[42, 99]]))
+            ]));
+            hide(&book, "D2");
+            book
+        };
+        let first = formulas("D1", json!([["=SUM(Sales[Price])"], [f]]));
+        let message = base().fails(sorted_by_result(first.clone(), "E2"), false, 0);
+        assert!(message.contains("Sheet1!D1"), "{message}");
+        let book = base();
+        book.edit(sorted_by_result(first, "F5"), false);
+        assert_eq!(book.shown("A2 A3 D1 E2 G5"), "6|9|15|11|42");
+        let d2 = book.open().get_cell("Sheet1", at("D2")).unwrap();
+        assert!(d2.formula_hidden && d2.formula.is_none());
+    }
+}
+
+#[test]
+fn a_sort_by_a_formula_leaves_only_what_the_edits_reach_unknown() {
+    let base = |protected: bool| {
+        let book = Book::with(json!([
+            range("A1", json!([["Price"], [4], [6]])),
+            formula("B2", "A2*2"),
+            formula("B3", "A3*2"),
+            formula("F5", "2*21"),
+            set("G5", 99),
+            formula("H1", "A2*10"),
+            formula("H2", "A3*10"),
+            formula("H3", "H1+1"),
+            formula("H4", "INDIRECT(\"A\"&2)"),
+            formula("H5", "SUM(A2:A3)"),
+            formula("H6", "SEQUENCE(1,2,A3)")
+        ]));
+        if protected {
+            hide(&book, "F5:H6");
+        }
+        book
+    };
+    let total = formulas("D1", json!([["=SUM(Sales[Price])"]]));
+    for protected in [false, true] {
+        let book = base(protected);
+        book.edit(sorted_by_result(total.clone(), "F5"), false);
+        assert_eq!(book.shown("A2 A3 D1 G5 H1"), "6|9|15|42|60");
+        assert!(!book.open().full_calc_on_load());
+        // Reached by the edit of A2, by the sort alone or through another formula.
+        for from in ["H1", "H2", "H3", "H4", "H5", "I6", "B2", "D1"] {
+            let ops = sorted_by_result(total.clone(), from);
+            let message = base(protected).fails(ops, false, 0);
+            assert!(message.contains("Sheet1!D1"), "{from}: {message}");
+        }
+    }
+}
+
 #[test]
 fn extension_rules_wait_for_the_sort_too() {
     let rule = "<extLst><ext uri=\"{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}\" \
