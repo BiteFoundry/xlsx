@@ -7,7 +7,12 @@ use bitefoundry_xlsx::{
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use xlsx_cli::{
@@ -233,6 +238,61 @@ fn raw_reads_parts_in_pages_and_never_a_hidden_formula() {
         assert!(!e.to_string().contains("40+2"), "{e}");
     }
     assert!(book.raw(SHEET1, "//x:c[@r='B1']").contains("1+1"));
+}
+
+#[test]
+fn an_empty_raw_page_has_no_next_page() {
+    let book = Book::new();
+    let params = json!({"part_path":"xl/workbook.xml","offset":5,"limit":0});
+    let page = book.inspect("raw", params.clone()).unwrap();
+    assert!(page["xml"] == "" && page["next_offset"].is_null(), "{page}");
+    assert!(page["total_chars"].as_u64().unwrap() > 5);
+    // The smallest budget that holds the page is enough, and a smaller one is named.
+    let fit = page.to_string().chars().count();
+    let args = json!({"op":"raw","path":"b.xlsx","params":params});
+    assert_eq!(book.sized(fit, "xlsx_inspect", args.clone()).unwrap(), page);
+    let e = book.sized(fit - 1, "xlsx_inspect", args).unwrap_err();
+    assert!(e.to_string().contains(&format!("min {fit} chars")), "{e}");
+}
+
+#[test]
+fn stdout_of_the_stdio_server_is_only_json_rpc() {
+    let book = Book::new();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_xlsx"))
+        .args(["mcp", "--root"])
+        .arg(book.dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let write = |rows: Value, defer: bool| {
+        let params = json!({"start":"A1","rows":rows,"parse_formulas":true});
+        json!({"path":"b.xlsx","defer":defer,"ops":[op("set_range", params)]})
+    };
+    let calls = [
+        ("xlsx_edit", write(json!([[2, "=A1*3"]]), true)),
+        ("xlsx_edit", write(json!([[7]]), false)),
+        ("xlsx_get", json!({"path":"b.xlsx","address":"B1"})),
+    ];
+    let mut stdin = server.stdin.take().unwrap();
+    for (id, (tool, args)) in calls.iter().enumerate() {
+        let params = json!({"name":tool,"arguments":args});
+        let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params});
+        writeln!(stdin, "{call}").unwrap();
+    }
+    drop(stdin);
+    let out = server.wait_with_output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), calls.len(), "{text}");
+    for (id, line) in lines.iter().enumerate() {
+        let reply: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        assert!(reply["jsonrpc"] == "2.0" && reply["id"] == id, "{line}");
+        assert!(reply["result"]["isError"] != true, "{line}");
+    }
+    assert_eq!(book.shown("A1 B1"), "7|21");
+    assert_eq!(book.formula("B1"), "A1*3");
 }
 
 #[test]
@@ -547,6 +607,181 @@ fn a_sort_moves_inputs_to_where_they_are_validated() {
             let ops = [vec![write], middle, vec![sort("A1:A3", "asc"), last]].concat();
             book.edit(json!(ops), defer);
             assert_eq!(book.shown("A1 A2 A3"), "-1|1|2");
+        }
+    }
+}
+
+fn copy(from: &str, to: &str) -> Value {
+    op(
+        "copy",
+        json!({"address":from,"destination":to,"mode":"values"}),
+    )
+}
+/// `set_range` of formulas.
+fn formulas(start: &str, rows: Value) -> Value {
+    op(
+        "set_range",
+        json!({"start":start,"rows":rows,"parse_formulas":true}),
+    )
+}
+
+#[test]
+fn ops_that_read_results_do_not_validate_inputs_before_a_sort() {
+    let readers = [
+        (copy("F5", "G5"), "42|42"),
+        (
+            op(
+                "replace",
+                json!({"query":"42","replacement":"43","all":true}),
+            ),
+            "43|",
+        ),
+        (
+            act("columns", "autofit", json!({"address":"Sheet1!F1"})),
+            "42|",
+        ),
+        (
+            op(
+                "fill",
+                json!({"address":"F5","destination":"F5:G5","mode":"copy"}),
+            ),
+            "42|42",
+        ),
+    ];
+    for defer in [false, true] {
+        for (reader, cells) in &readers {
+            let book = Book::with(json!([positive("A2:A3"), set("F5", 42)]));
+            let write = range("A1", json!([[1], [-1], [2]]));
+            book.edit(json!([write, reader, sort("A1:A3", "asc")]), defer);
+            assert_eq!(book.shown("A1 A2 A3"), "-1|1|2", "{defer} {reader}");
+            assert_eq!(book.shown("F5 G5"), *cells, "{defer} {reader}");
+            // The rule still holds where the sort leaves the inputs.
+            let message = book.fails(
+                json!([set("C1", 1), write, reader, sort("A1:A3", "desc")]),
+                defer,
+                1,
+            );
+            assert!(message.contains("Sheet1!A3"), "{message}");
+            book.fails(json!([set("C1", 1), write, reader]), defer, 1);
+        }
+    }
+    // The results it reads are those of the batch so far.
+    let book = Book::with(json!([
+        positive("A2:A3"),
+        set("F5", 42),
+        formula("F6", "F5*2")
+    ]));
+    let write = range("A1", json!([[1], [-1], [2]]));
+    let ops = json!([set("F5", 50), write, copy("F6", "G6"), sort("A1:A3", "asc")]);
+    let message = book.fails(ops.clone(), true, 2);
+    assert!(message.contains("not calculated yet"), "{message}");
+    book.edit(ops, false);
+    assert_eq!(book.shown("A1 A2 A3 F6 G6"), "-1|1|2|100|100");
+    assert_eq!(book.formula("G6"), "");
+}
+
+#[test]
+fn a_formula_may_name_a_table_a_later_op_adds() {
+    let base = || {
+        Book::with(json!([
+            range("A1", json!([["Item", "Price"], ["a", 4], ["b", 6]])),
+            set("F5", 42)
+        ]))
+    };
+    let total = formulas("D1", json!([["=SUM(Sales[Price])"]]));
+    let add = act("table", "add", json!({"name":"Sales","range":"A1:B3"}));
+    for middle in [vec![], vec![copy("F5", "G5")]] {
+        let book = base();
+        let ops = [vec![total.clone()], middle, vec![add.clone()]].concat();
+        book.edit(json!(ops), false);
+        assert_eq!(book.shown("D1"), "10");
+        assert!(!book.open().full_calc_on_load());
+    }
+    // Without the table, or when read before it, the formula is what fails.
+    let book = base();
+    let size = act("rows", "size", json!({"address":"A9","pt":20}));
+    book.fails(json!([set("F1", 1), total, size]), false, 1);
+    book.fails(
+        json!([set("F1", 1), total, copy("D1", "E1"), add]),
+        false,
+        1,
+    );
+}
+
+#[test]
+fn a_raw_edit_is_named_for_the_formulas_it_writes() {
+    let first = formulas("A1", json!([["=7+3"]]));
+    let raw =
+        |xpath: &str, xml: &str| raw_set(SHEET1, xpath, "replace", json!({"xml_fragment":xml}));
+    let f = "<f>SHEETS(B1)</f>";
+    let cell = format!("<c r=\"A1\">{f}</c>");
+    let row = format!("<row r=\"1\">{cell}</row>");
+    let data = format!("<sheetData>{row}</sheetData>");
+    for (xpath, xml) in [
+        ("//x:c[@r='A1']/x:f", f),
+        ("//x:c[@r='A1']", &cell),
+        ("//x:row[@r='1']", &row),
+        ("//x:sheetData", &data),
+    ] {
+        let book = Book::new();
+        let message = book.fails(json!([first, raw(xpath, xml)]), false, 1);
+        assert!(message.contains("Sheet1!A1"), "{message}");
+        // A later op owns the cell it writes, and a sort takes the raw formula along.
+        let bad = formulas("A1", json!([["=SHEETS(C1)"]]));
+        book.fails(json!([first, raw(xpath, xml), bad]), false, 2);
+        let shift = op("shift_cells", json!({"address":"A1","direction":"down"}));
+        let message = book.fails(json!([first, raw(xpath, xml), shift]), false, 1);
+        assert!(message.contains("Sheet1!A2"), "{message}");
+        // A formula the raw edit leaves as it was keeps its writer.
+        let same = formulas("A1", json!([["=SHEETS(B1)"]]));
+        book.fails(json!([set("C5", 1), same, raw(xpath, xml)]), false, 1);
+    }
+    // One it moves out of the way is no longer the writer's.
+    let book = Book::new();
+    let both = "<row r=\"1\"><c r=\"B1\"><f>SHEETS(C1)</f></c></row>";
+    let ops = json!([first, raw("//x:row[@r='1']", both)]);
+    assert!(book.fails(ops, false, 1).contains("Sheet1!B1"));
+
+    // Lifting the protection of a sheet does not make its hidden formulas the raw edit's.
+    let book = secret();
+    let ops = json!([
+        formulas("C1", json!([["=SHEETS(B1)"]])),
+        raw("//x:c[@r='B1']/x:f", "<f>2+2</f>")
+    ]);
+    let args = json!({"path":"b.xlsx","force_unprotect":true,"ops":ops});
+    let e = book.call("xlsx_edit", args).unwrap_err();
+    assert_eq!(e["op_index"], 0, "{e}");
+}
+
+#[test]
+fn a_table_sort_follows_the_header_of_the_table() {
+    let owned = |address: &str, header: Option<bool>| {
+        let mut sort = sort(address, "asc");
+        sort["params"]["owner"] = json!("table");
+        if let Some(header) = header {
+            sort["params"]["header"] = json!(header);
+        }
+        sort
+    };
+    for defer in [false, true] {
+        for (has_header, top, address, header, sorted) in [
+            (false, json!(3), "A2", None, "1|2|3"),
+            (false, json!(3), "A1", None, "1|2|3"),
+            (false, json!(3), "A2", Some(false), "1|2|3"),
+            (false, json!(3), "A2", Some(true), "3|1|2"),
+            (true, json!("N"), "A1", None, "N|1|2"),
+            (true, json!("N"), "A2", None, "N|1|2"),
+            (true, json!("N"), "A2", Some(false), "N|1|2"),
+        ] {
+            let add = json!({"name":"T","range":"A1:A3","has_header":has_header});
+            let ops = json!([
+                range("A1", json!([[top], [2], [1]])),
+                act("table", "add", add)
+            ]);
+            let book = Book::with(ops);
+            book.edit(json!([owned(address, header)]), defer);
+            let label = format!("{defer} {has_header} {address} {header:?}");
+            assert_eq!(book.shown("A1 A2 A3"), sorted, "{label}");
         }
     }
 }
