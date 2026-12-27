@@ -9,6 +9,9 @@ use xlsx_cli::{mcp::XlsxMcp, ops::PathScope};
 const WHOLE: &str = r#"type="whole" operator="greaterThan""#;
 const CUSTOM: &str = r#"type="custom""#;
 
+/// `data.csv`, next to every workbook.
+const CSV: &str = "1\n";
+
 /// A stored (uncompressed) ZIP.
 fn zip(parts: &[(&str, String)]) -> Vec<u8> {
     let crc = |data: &[u8]| {
@@ -123,6 +126,7 @@ fn request(file: &[u8], names: (&str, Option<&str>), ops: &[Value], root: Value)
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(names.0);
     fs::write(&path, file).unwrap();
+    fs::write(dir.path().join("data.csv"), CSV).unwrap();
     let mut args = json!({"path":names.0,"ops":ops});
     let output = names.1.map(|name| {
         args["output_path"] = json!(name);
@@ -138,7 +142,7 @@ fn request(file: &[u8], names: (&str, Option<&str>), ops: &[Value], root: Value)
         .unwrap();
     if reply.is_error {
         assert_eq!(fs::read(&path).unwrap(), file, "a failed batch wrote");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
         return Err(reply.structured_content.unwrap()["error"].clone());
     }
     Ok(fs::read(output.unwrap_or(path)).unwrap())
@@ -203,6 +207,12 @@ fn center(confirm: bool) -> Value {
         "center",
         json!({"address":"A1:B1","confirm":confirm}),
     )
+}
+fn import(destination: &str) -> Value {
+    json!({"op":"import_csv","params":{"source_path":"data.csv","destination":destination}})
+}
+fn recalc() -> Value {
+    json!({"op":"recalc"})
 }
 fn duplicate() -> Value {
     op(
@@ -287,7 +297,18 @@ fn lossy_merges_and_sheet_deletes_need_confirm() {
             defer,
             Some(2),
         );
-        saves(&blank, &[set("A1", 1), add, delete(true)], defer);
+        saves(&blank, &[set("A1", 1), add.clone(), delete(true)], defer);
+
+        // Consent for the whole request does not exist, so it cannot override an op.
+        let root = json!({"defer":defer,"confirm":true});
+        for ops in [
+            vec![set("B1", 1), center(false)],
+            vec![set("A1", 1), add, delete(false)],
+        ] {
+            let e = request(&blank, ("book.xlsx", None), &ops, root.clone()).unwrap_err();
+            assert_eq!(e["code"], "invalid_params", "{e}");
+            assert!(e["message"].as_str().unwrap().contains("confirm"), "{e}");
+        }
     }
 }
 
@@ -396,9 +417,11 @@ fn formulas_that_moved() {
         set("D1", 7),
     ];
     for at in [2, 3] {
-        let message = fails(&blank, &ops, false, Some(at));
-        assert!(message.contains("Sheet1!B2"), "{message}");
-        saves(&blank, &ops, true);
+        for ops in tails(&ops, bold("G1")) {
+            let message = fails(&blank, &ops, false, Some(at));
+            assert!(message.contains("Sheet1!B2"), "{message}");
+            saves(&blank, &ops, true);
+        }
         ops.swap(2, 3);
     }
 
@@ -428,9 +451,11 @@ fn formulas_that_moved() {
     let source = formula("A1", "IF(B1=7,SHEETS(B2),1)");
     for (sheet, at) in [("Copy", 1), ("Sheet1", 0)] {
         let ops = [source.clone(), duplicate(), set(&format!("{sheet}!B1"), 7)];
-        let message = fails(&blank, &ops, false, Some(at));
-        assert!(message.contains(&format!("{sheet}!A1")), "{message}");
-        saves(&blank, &ops, true);
+        for ops in tails(&ops, bold("G1")) {
+            let message = fails(&blank, &ops, false, Some(at));
+            assert!(message.contains(&format!("{sheet}!A1")), "{message}");
+            saves(&blank, &ops, true);
+        }
     }
 }
 
@@ -481,7 +506,9 @@ fn rules_written_by_the_batch() {
             (op("columns", "delete", json!({"address":"A1"})), "B3"),
         ] {
             let ops = [&rules[..], &[gone, set(target, 1)]].concat();
-            fails(&blank, &ops, defer, Some(1));
+            for ops in tails(&ops, bold("G1")) {
+                fails(&blank, &ops, defer, Some(1));
+            }
         }
     }
 }
@@ -531,11 +558,84 @@ fn rules_already_in_the_file() {
         let mut replace = above("A1", "-1");
         replace["params"]["id"] = json!("dv:1");
         for first in [above("A1", "-1"), replace] {
-            fails(&extended, &[first, input.clone()], defer, None);
+            for ops in tails(&[first, input.clone()], bold("G1")) {
+                fails(&extended, &ops, defer, None);
+            }
         }
         let ops = [duplicate(), above("Copy!A1", "-1"), set("Copy!C3", 1)];
-        fails(&extended, &ops, defer, Some(0));
+        for ops in tails(&ops, bold("G1")) {
+            fails(&extended, &ops, defer, Some(0));
+        }
     }
+
+    // Editing a rule of the file does not hide which op wrote a failing formula.
+    let mut replace = above("A1", "5");
+    replace["params"]["id"] = json!("dv:1");
+    let delete = op("validation", "delete", json!({"address":"A1","id":"dv:1"}));
+    for rule in [replace, delete] {
+        for ops in tails(&[rule, formula("D1", "SHEETS(B2)")], bold("G1")) {
+            let message = fails(&two, &ops, false, Some(1));
+            assert!(message.contains("Sheet1!D1"), "{message}");
+            saves(&two, &ops, true);
+        }
+    }
+}
+
+#[test]
+fn standalone_ops_blame_themselves_only_for_their_own_faults() {
+    let rule = |f| {
+        let rows = r#"<row r="3"><c r="C3" s="1"/></row>"#;
+        let rules = dvs(&[dv("C3", CUSTOM, f)]);
+        book(rows, &format!(r#"<sheetProtection sheet="1"/>{rules}"#))
+    };
+    let hidden = |f: &str| {
+        let row = format!(r#"<row r="1"><c r="A1" s="1"><f>{f}</f><v>1</v></c></row>"#);
+        parts(&row, r#"<sheetProtection sheet="1"/>"#)
+    };
+    // The stale result makes recalc save something. Its cells are locked, so CSV data goes to a new tab.
+    let mut signed = hidden("1+1");
+    signed.push(("_xmlsignatures/sig1.xml", "<Signature/>".into()));
+    let signed = zip(&signed);
+    let whole = |file: &[u8], item: Value, defer| {
+        let message = fails(file, slice::from_ref(&item), defer, None);
+        let e = run(file, slice::from_ref(&item), defer).unwrap_err();
+        assert_eq!(e["op"], item["op"], "{e}");
+        message
+    };
+    for defer in [false, true] {
+        let message = whole(&rule("C3>"), import("C3"), defer);
+        assert!(!message.contains("C3>"), "{message}");
+        whole(&signed, import("new:Data"), defer);
+
+        // The rule works and the CSV value breaks it.
+        fails(&rule("C3<0"), &[import("C3")], defer, Some(0));
+        fails(&book("", ""), &[import("Nope!A1")], defer, Some(0));
+        let saved = run(&rule("C3>0"), &[import("C3")], defer).unwrap();
+        assert_eq!(cell(saved, "C3"), CellValue::Number(1.));
+    }
+    // The input makes a formula of the file fail.
+    let unlocked = book(
+        r#"<row r="1"><c r="A1" s="1"><f>IF(C3=1,SHEETS(B2),1)</f><v>1</v></c></row>"#,
+        "",
+    );
+    let message = whole(&unlocked, import("C3"), false);
+    assert!(!message.contains("SHEETS"), "{message}");
+
+    let recalculate = |file: &[u8]| {
+        let e = request(file, ("book.xlsx", None), &[recalc()], json!({})).unwrap_err();
+        assert_eq!(
+            (&e["code"], &e["op"]),
+            (&json!("op_failed"), &json!("recalc"))
+        );
+        assert_eq!(e.get("op_index"), None, "{e}");
+        e["message"].as_str().unwrap().to_owned()
+    };
+    let message = recalculate(&zip(&hidden("SHEETS(B2)")));
+    assert!(
+        message.contains("Sheet1!A1") && !message.contains("SHEETS"),
+        "{message}"
+    );
+    recalculate(&signed);
 }
 
 #[test]
@@ -571,6 +671,21 @@ fn values_keep_their_type() {
             assert_eq!(cell(file, "B2"), CellValue::Number(10.));
         }
     }
+    for value in [
+        json!({"type":"Text"}),
+        json!({"type":"Text","value":1}),
+        json!({"type":"Formula","value":1}),
+        json!({"type":"Number","value":"1"}),
+        json!({"type":"Bool","value":"TRUE"}),
+        json!({"type":"Empty","value":1}),
+    ] {
+        let e = run(&book("", ""), &[set("B1", 1), set("A1", value)], false).unwrap_err();
+        assert_eq!(
+            (&e["code"], &e["op_index"]),
+            (&json!("invalid_params"), &json!(1)),
+            "{e}"
+        );
+    }
     let mut number = formula("A1", "");
     number["params"]["value"] = json!(5);
     let e = run(&book("", ""), &[set("B1", 1), number], false).unwrap_err();
@@ -603,7 +718,7 @@ fn signatures_and_macros_need_consent() {
         "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
     );
     let macros = zip(&macros);
-    let recalc = [json!({"op":"recalc"})];
+    let recalc = [recalc()];
     for ops in [&ops[..], &recalc] {
         let to = |output, root| request(&macros, ("book.xlsm", Some(output)), ops, root);
         let e = to("out.xlsx", json!({})).unwrap_err();
@@ -619,7 +734,7 @@ fn signatures_and_macros_need_consent() {
 
 #[test]
 fn standalone_ops_do_not_mix() {
-    let ops = [set("A1", 1), json!({"op":"recalc"})];
+    let ops = [set("A1", 1), recalc()];
     let e = run(&book("", ""), &ops, false).unwrap_err();
     assert_eq!(e["code"], "invalid_params", "{e}");
 }

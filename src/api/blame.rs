@@ -130,7 +130,9 @@ impl Blame {
         // duplicated sheet.
         let mut rules = BTreeMap::<u32, Vec<Option<usize>>>::new();
         let mut extended = BTreeMap::<u32, usize>::new();
-        if matches!(key, FailureKey::Validation { .. }) {
+        // A cell failure needs no rules, whose replay starts from those already in the file.
+        let track_rules = matches!(key, FailureKey::Validation { .. });
+        if track_rules {
             for s in &wb.info().sheets {
                 rules.insert(s.sheet_id, vec![None; normal_rules(wb, s.sheet_id).ok()?]);
             }
@@ -139,14 +141,14 @@ impl Blame {
         for (i, (edit, &op)) in edits.iter().zip(&self.origins).enumerate() {
             replay_cells(&mut cells, edit, op);
             match edit {
-                XlsxEdit::Validation(ValidationEdit::Upsert { sheet_id, rule }) => {
+                XlsxEdit::Validation(ValidationEdit::Upsert { sheet_id, rule }) if track_rules => {
                     let slots = rules.entry(*sheet_id).or_default();
                     match slot(&rule.id) {
                         Some(n) => *slots.get_mut(n)? = Some(op),
                         None => slots.push(Some(op)),
                     }
                 }
-                XlsxEdit::Validation(ValidationEdit::Delete { sheet_id, id }) => {
+                XlsxEdit::Validation(ValidationEdit::Delete { sheet_id, id }) if track_rules => {
                     let slots = rules.entry(*sheet_id).or_default();
                     slots.remove(slot(id).filter(|&n| n < slots.len())?);
                 }

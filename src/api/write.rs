@@ -1,7 +1,7 @@
 use super::{
     blame::Blame,
     read::{intersects, locate, query, sheet},
-    session, BatchEditItem, OpsError, PathScope, WorkbookSession,
+    session, BatchEditItem, OpsError, PathScope, SessionError, WorkbookSession,
 };
 use crate::{
     api::{bad, decode, flag, string, validate, Result},
@@ -77,11 +77,7 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
     }
     let (output, outcome, warnings) = scope.update(path, output, |wb| {
         if name == "recalc" {
-            // An explicit recalculation also clears fullCalcOnLoad.
-            let mut copy = wb.duplicate()?;
-            let diff = calc::CalcSession::open(&copy)?.recalculate_all(&copy)?;
-            let outcome = copy.apply_in_memory_recalc(&diff, opts)?.outcome;
-            return Ok((copy.serialize_working_copy(opts)?, outcome));
+            return Ok(recalculate(wb, opts)?);
         }
         let edits = plan_edits(scope, wb, path, name, a, &mut result, None)?;
         let (bytes, outcome) = if defer {
@@ -95,10 +91,23 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
     Ok(finish(result, output, outcome, warnings))
 }
 
-/// An MCP batch: one atomic save of `a["edits"]`. A failure comes with the 0-based position of
-/// the item that caused it, or none when the request or the save as a whole failed.
+/// An explicit recalculation, which also clears fullCalcOnLoad.
+fn recalculate(
+    wb: &XlsxWorkbook,
+    opts: EditOptions,
+) -> std::result::Result<(Vec<u8>, EditOutcome), XlsxError> {
+    let mut copy = wb.duplicate()?;
+    let diff = calc::CalcSession::open(&copy)?.recalculate_all(&copy)?;
+    let outcome = copy.apply_in_memory_recalc(&diff, opts)?.outcome;
+    Ok((copy.serialize_working_copy(opts)?, outcome))
+}
+
+/// One atomic MCP save: `a["edits"]` for `edit`, or `import-csv` or `recalc` on its own. A
+/// failure comes with the 0-based position of the op that caused it, or none when the request or
+/// the save as a whole failed. Messages never quote a formula of the file.
 pub(crate) fn run_ops(
     scope: &PathScope,
+    name: &str,
     a: &Value,
 ) -> std::result::Result<Value, (Option<usize>, OpsError)> {
     let mut blame = Blame::default();
@@ -106,7 +115,11 @@ pub(crate) fn run_ops(
     let saved = string(a, "path").and_then(|path| {
         let (path, opts) = (Path::new(path), options(a));
         scope.update(path, a["output_path"].as_str().map(Path::new), |wb| {
-            let edits = plan_edits(scope, wb, path, "edit", a, &mut result, Some(&mut blame))?;
+            if name == "recalc" {
+                // It writes no formula, so a failure is always about the file.
+                return recalculate(wb, opts).map_err(|e| SessionError::from(e).into());
+            }
+            let edits = plan_edits(scope, wb, path, name, a, &mut result, Some(&mut blame))?;
             let mut copy = wb.duplicate()?;
             let mut trace = EditTrace::default();
             let applied =
@@ -114,7 +127,7 @@ pub(crate) fn run_ops(
             blame.restart();
             let outcome = blame.settle(wb, &edits, 0, trace, applied)?;
             let bytes = copy.serialize_working_copy(opts)?;
-            if let [item] = a["edits"].as_array().unwrap().as_slice() {
+            if let Some([item]) = a["edits"].as_array().map(Vec::as_slice) {
                 let (op, body) = operation(item)?;
                 describe(op, &bytes, &body, &mut result)?;
             }
@@ -258,7 +271,8 @@ pub(super) fn plan_edits(
                     item.clone()
                 };
                 let book = session.as_mut().unwrap();
-                let confirmed = flag(a, "confirm") || flag(&body, "confirm");
+                // MCP takes consent from the op itself only.
+                let confirmed = flag(&body, "confirm") || blame.is_none() && flag(a, "confirm");
                 let mut planned = plan(scope, book, op, &body, confirmed, result)?;
                 if let Some(blame) = &mut blame {
                     blame.record_copies(book.workbook(), edits.len(), &mut planned)?;
