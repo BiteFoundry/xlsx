@@ -81,6 +81,7 @@ use bitefoundry_pixel_ui::{
     THEME_PICKER_SCRIM,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
+use bitefoundry_serve::studio_bridge::GotoRequest;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
 use bitefoundry_tui_chrome::{
     is_safe_terminal_area, refresh_cell_px_paused, write_chrome, Editor, EventReader, FramePacer,
@@ -141,6 +142,10 @@ enum StudioEvent {
     Files(u64, Result<FileResults>),
     /// A background index update failed.
     IndexWarning(String),
+    /// The open file may have changed on disk.
+    ExternalChange,
+    /// An agent asks to show a range.
+    Goto(GotoRequest),
 }
 
 type IndexJob = Box<dyn FnOnce() + Send>;
@@ -192,6 +197,7 @@ pub struct StudioApp {
     pub clipboard: Box<dyn clipboard::ClipboardIo>,
     pub osc52: Box<dyn Write>,
     input: input::Input,
+    live: input::live::Live,
     styles: SemanticStyles,
     palette: StudioPalette,
     area: Rect,
@@ -239,6 +245,7 @@ impl StudioApp {
             clipboard: Box::<clipboard::OsClipboard>::default(),
             osc52: Box::new(io::stdout()),
             input: input::Input::default(),
+            live: input::live::Live::new(flags.no_bridge),
             palette: studio_palette(&styles),
             styles,
             area: Rect::ZERO,
@@ -296,6 +303,7 @@ impl StudioApp {
         styles: &'a SemanticStyles,
         toasts: &'a ToastQueue,
         input: &input::Input,
+        live: &input::live::Live,
         overlay: &'a geom::SheetOverlay,
     ) -> StudioFrameView<'a> {
         let mut v =
@@ -309,7 +317,7 @@ impl StudioApp {
         v.phase = input.phase;
         v.ghost = input.ghost;
         v.filter_index = input.filter_index;
-        v.toast = toasts.current().map(|t| (t.message.as_str(), t.level));
+        v.toast = live.message(toasts);
         v
     }
 
@@ -324,6 +332,7 @@ impl StudioApp {
             &self.styles,
             &self.toasts,
             &self.input,
+            &self.live,
             &self.overlay,
         );
         if !view.view.col_widths.is_empty() || !view.view.row_heights.is_empty() {
@@ -379,6 +388,7 @@ impl StudioApp {
             &self.styles,
             &self.toasts,
             &self.input,
+            &self.live,
             &self.overlay,
         );
         let fonts = self.fonts.get_or_insert_with(StudioFonts::default);
@@ -774,6 +784,7 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
     // Timestamp at receipt so a slow image encode cannot merge separate keystrokes.
     let (tx, reader) = std::sync::mpsc::channel();
     app.events = Some(tx.clone());
+    app.attach_live();
     app.remember(false);
     let events = EventReader::spawn(move |event| {
         tx.send((Instant::now(), StudioEvent::Terminal(event)))
@@ -813,7 +824,8 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
             } else {
                 None
             };
-            if dirty && frame.is_none() {
+            let paint = dirty && frame.is_none();
+            if paint {
                 let sync = SyncGuard::begin()?;
                 display.paint(&mut app, area, &mut out)?;
                 out.flush()?;
@@ -823,6 +835,21 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
                 force_draw = false;
             }
             was_text = app.text_ui;
+            if paint && app.confirm_goto() {
+                (dirty, force_draw) = (true, true);
+                continue;
+            }
+            app.publish_selection();
+            // A changed file or a goto waits until the input that arrived before it is handled.
+            if pending.is_none() && app.live_due() {
+                pending = reader.try_recv().ok();
+                if pending.is_none() {
+                    if app.run_live() {
+                        (dirty, force_draw) = (true, true);
+                    }
+                    continue;
+                }
+            }
             let first = match pending.take() {
                 Some(queued) => queued,
                 None => match next_loop_deadline(&app, frame) {
@@ -852,6 +879,16 @@ pub fn run_studio(launch: InteractiveLaunch) -> Result<()> {
                 StudioEvent::IndexWarning(warning) => {
                     app.toasts.warn(warning);
                     dirty = true;
+                    continue;
+                }
+                StudioEvent::ExternalChange => {
+                    received = Some(at);
+                    app.live.check = true;
+                    continue;
+                }
+                StudioEvent::Goto(request) => {
+                    received = Some(at);
+                    app.live.gotos.push_back(request);
                     continue;
                 }
             };
@@ -1841,7 +1878,7 @@ mod tests {
             ui: UiFlags {
                 protocol: ProtocolArg::Halfblock,
                 ko: true,
-                text_ui: false,
+                ..Default::default()
             },
         })
         .unwrap();
@@ -1932,7 +1969,7 @@ mod tests {
         // Event n arrives at n ms; Files shows as None.
         let shown = |(at, e): (Instant, StudioEvent)| match e {
             StudioEvent::Terminal(e) => ((at - t0).as_millis(), Some(e)),
-            StudioEvent::Files(..) | StudioEvent::IndexWarning(_) => ((at - t0).as_millis(), None),
+            _ => ((at - t0).as_millis(), None),
         };
         let queue = |events: Vec<StudioEvent>| (0..).map(ms).zip(events).collect::<VecDeque<_>>();
         // Deliver the way run_studio does: the pending slot first, then the queue.

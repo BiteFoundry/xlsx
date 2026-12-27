@@ -1027,6 +1027,15 @@ impl WorkbookSession {
         };
         self.external_status
     }
+    /// The bytes last read from or written to the file.
+    pub(crate) fn disk_bytes(&self) -> &[u8] {
+        &self.disk_source_bytes
+    }
+    /// Accepts the file's new stamp after its content was found unchanged.
+    pub(crate) fn restamp(&mut self) {
+        self.disk_stamp = self.path().and_then(FileStamp::capture);
+        self.external_status = ExternalChangeStatus::Clean;
+    }
     pub fn reload(&mut self) -> Result<()> {
         *self = Self::open(self.path().ok_or(SessionError::NeedsPath)?)?;
         Ok(())

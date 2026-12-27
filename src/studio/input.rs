@@ -44,6 +44,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) mod live;
+
 // Kept across Save As and overwrite prompts. Only a successful save or explicit
 // discard resumes the requested transition.
 enum Leave {
@@ -302,6 +304,7 @@ impl StudioApp {
             }
             Event::FocusGained => {
                 self.session.check_external_change();
+                self.focus_live();
                 if self.ui.drawer.is_some_and(|d| d.kind == DrawerKind::Files) {
                     if let Err(e) = self.refresh_files(None) {
                         self.error(e);
@@ -361,6 +364,12 @@ impl StudioApp {
     fn flush_burst(&mut self) -> bool {
         if self.input.burst_due.take().is_none() {
             return false;
+        }
+        let keys = self.input.burst.keys();
+        let lone = (keys.len() == 1).then(|| keys[0]);
+        if lone.is_some_and(|key| self.conflict_key(key)) {
+            self.input.burst = Default::default();
+            return true;
         }
         let keys = self.input.burst.keys();
         let breaks = keys.iter().filter(|k| matches!(k.code, Enter | Char('\t')));
@@ -649,11 +658,7 @@ impl StudioApp {
                 }
             }
         }
-        if self.ui.selected_chart.is_some()
-            && self.ui.focus == FocusArea::Grid
-            && !self.is_editing()
-            && key.modifiers.is_empty()
-        {
+        if self.chart_has_keys() && key.modifiers.is_empty() {
             match key.code {
                 Esc => {
                     self.ui.selected_chart = None;
@@ -938,7 +943,7 @@ impl StudioApp {
     }
 
     fn jump(&mut self, text: &str) -> Result<()> {
-        let (id, mut ranges) = if let Some(n) = find_names::resolve_name_target(
+        let (id, ranges) = if let Some(n) = find_names::resolve_name_target(
             &self.session,
             self.session.position.active_sheet_id,
             text,
@@ -955,6 +960,11 @@ impl StudioApp {
             (tab.sheet_id, vec![t.range])
         };
         anyhow::ensure!(self.session.active_grid(id).is_some(), "Hidden sheet");
+        self.jump_to(id, ranges);
+        Ok(())
+    }
+    /// Selects `ranges` of a visible sheet and scrolls to the first.
+    fn jump_to(&mut self, id: u32, mut ranges: Vec<CellRange>) {
         self.cancel();
         self.switch(id);
         let range = ranges.remove(0);
@@ -969,7 +979,6 @@ impl StudioApp {
             ..CellSelection::single(range.start)
         };
         self.reveal();
-        Ok(())
     }
     fn apply(&mut self, edits: Vec<XlsxEdit>, after: SessionPosition) -> Result<bool> {
         let result = rules::precheck_edits(&self.session, &edits)?;
@@ -1063,6 +1072,8 @@ impl StudioApp {
         let fresh = StudioUiState::from_session(&self.session);
         if previous != self.session.position.active_sheet_id {
             self.input.sheets.insert(previous, self.ui.view.clone());
+            // Chart ids repeat across sheets.
+            self.ui.selected_chart = None;
         }
         self.ui.visible_sheets = fresh.visible_sheets;
         self.ui.tab_colors = fresh.tab_colors;
@@ -1380,11 +1391,7 @@ impl StudioApp {
                     row: range.start.row,
                     col: range.end.col + 1,
                 };
-                let formula = format!(
-                    "'{}'!{}",
-                    self.sheet_name().replace('\'', "''"),
-                    ops::range_a1(range)
-                );
+                let formula = self.sheet_range(range);
                 let group = SparklineGroupInfo {
                     id: String::new(),
                     kind: SparklineKind::Line,
@@ -1461,6 +1468,11 @@ impl StudioApp {
                 };
                 if changed {
                     self.restore_position(previous, &[]);
+                    let sheet_id = self.session.position.active_sheet_id;
+                    let charts = self.session.charts(sheet_id).unwrap_or_default();
+                    self.ui
+                        .selected_chart
+                        .take_if(|id| !charts.iter().any(|c| c.id == *id));
                 }
                 if id == FormulaRecalc {
                     self.toasts.info("Recalculated");
@@ -1950,6 +1962,7 @@ impl StudioApp {
             Some(Leave::Reload) => {
                 self.session.reload()?;
                 self.reset_view();
+                self.rebase_live();
                 return Ok(());
             }
             Some(Leave::Quit) => {
@@ -1969,6 +1982,7 @@ impl StudioApp {
                 self.goto(tab.sheet_id, coord)
             }
         }
+        self.attach_live();
         self.remember(false);
         Ok(())
     }
@@ -2003,6 +2017,7 @@ impl StudioApp {
         match result {
             Ok(_) => {
                 self.toasts.success("Saved");
+                self.saved_live();
                 self.remember(true);
                 // The save stands: a failed transition after it is reported, not retried.
                 if let Err(e) = self.proceed() {

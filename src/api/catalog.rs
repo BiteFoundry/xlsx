@@ -15,6 +15,8 @@ pub(crate) static CATALOG: LazyLock<OpCatalog> =
 
 pub(crate) const INSTRUCTIONS: &str = "Work with .xlsx/.xlsm workbooks. Read cells with xlsx_get, \
 look up anything else with xlsx_inspect, and change a workbook with one atomic xlsx_edit batch. \
+Inspect op selection reads what the user has selected in an open Studio, and edit op goto shows \
+them a range there. \
 Call xlsx_help for the list of ops and xlsx_help {op, action} for a schema and a callable example. \
 A failed edit leaves the file unchanged and reports the 0-based op_index at fault.";
 
@@ -27,6 +29,7 @@ list_sheets | | Tab names in order | {}
 list_names | sheet? offset? | Defined names; a sheet keeps global names and its own | {}
 list_charts | sheet? offset? | Charts and sparkline groups with their ids | {}
 page_preview | scope? page? pages? dpi? inline_image? grid? | Page count, size, header, footer and layout warnings before export or print; inline_image or grid shows the pages as PNG without writing a file | {"scope":"Budget","page":1,"inline_image":true}
+selection | | What the user has selected in an open Studio, with its displayed values; coordinates are of the screen while dirty | {}
 search | query offset? | Full-text search across the workbooks that the index op indexed | {"query":"revenue"}
 @read cells
 find | query scope? mode? case_sensitive? whole_cell? offset? | Find literal text in values or formulas | {"query":"Total","scope":"Budget"}
@@ -91,6 +94,7 @@ sparkline delete | address | $ the sparkline of a cell | {"address":"E2"}
 import_csv | source_path destination? delimiter? columns? | Import delimited text at a cell, or into a new tab with new:Name | {"source_path":"data.csv","destination":"new:Import"}
 recalc | | Recalculate every formula and clear the pending flag | {}
 index | | Index the workbooks of dir for search | {}
+goto | address | Show a range in the user's open Studio; the file is not touched | {"address":"'Q1 Sales'!B2:C3"}
 "##;
 
 const SAVE: &str = "path output_path? strip_signatures? force_unprotect? allow_macro_loss?";
@@ -189,6 +193,7 @@ fn root(op: &str, mode: OpMode) -> Value {
         ("search", _) => "dir?".into(),
         ("index", _) => "dir".into(),
         (_, OpMode::ReadOnly) => "path".into(),
+        ("goto", _) => "path".into(),
         ("recalc", _) => SAVE.into(),
         _ => format!("{SAVE} defer?"),
     };
@@ -280,6 +285,9 @@ fn described(name: &str, k: &str) -> Value {
         ("name", "scope") => "workbook (default) or a tab name",
         ("find" | "replace" | "page-preview", "scope") => {
             "A tab name or a range; the whole workbook when omitted for find and replace"
+        }
+        ("goto", "address") => {
+            "Cell or range such as 'My Sheet'!A1; the tab on screen without a name"
         }
         ("sparkline", "address") | (_, "address") => {
             "Cell or range such as Budget!A1:C11 or 'My Sheet'!A1; the first tab without a name"
@@ -395,7 +403,7 @@ fn tools() -> Vec<McpToolDef> {
         .with_annotations(write()),
         McpToolDef::destructive(
             "xlsx_edit",
-            "Change one workbook, in place or to output_path. All ops are saved together or not at all, e.g. {\"path\":\"budget.xlsx\",\"ops\":[{\"op\":\"set\",\"params\":{\"address\":\"B2\",\"value\":\"A1*2\",\"formula\":true}},{\"op\":\"rows\",\"action\":\"insert\",\"params\":{\"address\":\"A3\"}}]}. import_csv, recalc and index (with dir, no path) must be the only op. Get actions and params from xlsx_help.",
+            "Change one workbook, in place or to output_path. All ops are saved together or not at all, e.g. {\"path\":\"budget.xlsx\",\"ops\":[{\"op\":\"set\",\"params\":{\"address\":\"B2\",\"value\":\"A1*2\",\"formula\":true}},{\"op\":\"rows\",\"action\":\"insert\",\"params\":{\"address\":\"A3\"}}]}. import_csv, recalc, goto and index (with dir, no path) must be the only op. Get actions and params from xlsx_help.",
             edit,
         )
         .with_requires_confirm(false),
