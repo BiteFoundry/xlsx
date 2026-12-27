@@ -13,7 +13,8 @@ use crate::{
 use anyhow::Result;
 use bitefoundry_mcp::{
     invalid_op_params_error, op_failed_error, run_stdio, BoxFuture, McpError, McpHandler,
-    McpServerConfig, McpToolDef, OpCatalog, OpMode, ToolCallOutput, DEFAULT_MAX_OUTPUT_CHARS,
+    McpServerConfig, McpToolDef, OpCatalog, OpMode, OpSpec, ToolCallOutput,
+    DEFAULT_MAX_OUTPUT_CHARS,
 };
 use serde_json::{json, Value};
 
@@ -137,10 +138,13 @@ fn edit(scope: &PathScope, mut args: Value, max: usize) -> Reply {
     if specs[0].mode == OpMode::StandaloneEdit {
         let op = &specs[0].op;
         root.extend(ops[0]["params"].as_object().cloned().unwrap_or_default());
-        return api::execute(scope, &legacy_name(op), &args, max).map_err(|e| {
-            let index = matches!(e, OpsError::BadRequest(_)).then_some(0);
-            failed(index, op, None, &e)
-        });
+        if op == "index" {
+            return api::execute(scope, op, &args, max).map_err(|e| {
+                let index = matches!(e, OpsError::BadRequest(_)).then_some(0);
+                failed(index, op, None, &e)
+            });
+        }
+        return save(scope, &legacy_name(op), op, &specs, &args, max);
     }
     let mut edits = vec![];
     for (i, (spec, op)) in specs.iter().zip(ops).enumerate() {
@@ -160,17 +164,24 @@ fn edit(scope: &PathScope, mut args: Value, max: usize) -> Reply {
         edits.push(Value::Object(item));
     }
     root.insert("edits".into(), Value::Array(edits));
-    ops::write::run_ops(scope, &args)
-        .map_err(|(index, e)| {
-            // Without an index the request as a whole failed, which no single op describes.
-            let spec = index.map(|i| specs[i]);
-            let op = spec.map_or("edit", |s| &s.op);
-            failed(index, op, spec.and_then(|s| s.action.as_deref()), &e)
-        })
-        .and_then(|result| {
-            api::render(Method::Write, "edit", result, max)
-                .map_err(|e| failed(None, "edit", None, &e))
-        })
+    save(scope, "edit", "edit", &specs, &args, max)
+}
+
+/// Runs a traced write. `whole` names a failure that no single op caused.
+fn save(
+    scope: &PathScope,
+    name: &str,
+    whole: &str,
+    specs: &[&OpSpec],
+    args: &Value,
+    max: usize,
+) -> Reply {
+    let result = ops::write::run_ops(scope, name, args).map_err(|(index, e)| {
+        let spec = index.map(|i| specs[i]);
+        let op = spec.map_or(whole, |s| &s.op);
+        failed(index, op, spec.and_then(|s| s.action.as_deref()), &e)
+    })?;
+    api::render(Method::Write, name, result, max).map_err(|e| failed(None, whole, None, &e))
 }
 
 /// The tagged form of a `set` value. Strings are text unless `formula` is set.

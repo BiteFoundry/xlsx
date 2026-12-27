@@ -88,9 +88,8 @@ fn request_for(name: &str, args: Value) -> (&'static str, Value) {
         panic!("{args}")
     };
     let mut root = serde_json::Map::new();
-    for key in
-        "path dir output_path defer confirm strip_signatures force_unprotect allow_macro_loss"
-            .split_whitespace()
+    for key in "path dir output_path defer strip_signatures force_unprotect allow_macro_loss"
+        .split_whitespace()
     {
         if let Some(value) = params.remove(key) {
             root.insert(key.into(), value);
@@ -111,12 +110,17 @@ fn request_for(name: &str, args: Value) -> (&'static str, Value) {
     };
     let ops: Vec<_> = if name == "edit" {
         let edits = params.remove("edits").unwrap();
+        // MCP takes consent per op.
+        let confirm = params.remove("confirm");
         root.extend(params);
         (edits.as_array().unwrap().iter())
             .map(|edit| {
                 let mut params = edit.as_object().unwrap().clone();
                 let op = params.remove("op").unwrap();
                 let action = params.remove("action");
+                if let Some(confirm) = &confirm {
+                    params.insert("confirm".into(), confirm.clone());
+                }
                 item(op, action, params)
             })
             .collect()
@@ -3861,8 +3865,13 @@ async fn s4_lists_preserve_cursors_and_confirmation_is_conditional() {
         );
         assert!(!dir.path().join("confirmed.xlsx").exists());
         args["confirm"] = json!(true);
-        let reply = http_op(&app, "edit", args).await;
+        let reply = http_op(&app, "edit", args.clone()).await;
         assert!(!tool_failed(&reply), "{reply}");
+        fs::remove_file(dir.path().join("confirmed.xlsx")).unwrap();
+        // The HTTP API keeps its batch-wide confirm.
+        args["edits"][0]["confirm"] = json!(false);
+        let (status, body) = send(&app, request("POST", "/api/edit", None, Some(args))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         fs::remove_file(dir.path().join("confirmed.xlsx")).unwrap();
     }
     assert_eq!(original, fs::read(&book).unwrap());

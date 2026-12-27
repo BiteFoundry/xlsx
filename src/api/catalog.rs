@@ -189,8 +189,7 @@ fn root(op: &str, mode: OpMode) -> Value {
         ("index", _) => "dir".into(),
         (_, OpMode::ReadOnly) => "path".into(),
         ("recalc", _) => SAVE.into(),
-        ("import_csv", _) => format!("{SAVE} defer?"),
-        _ => format!("{SAVE} defer? confirm?"),
+        _ => format!("{SAVE} defer?"),
     };
     object("edit", &fields)
 }
@@ -212,6 +211,18 @@ fn object(name: &str, fields: &str) -> Value {
     schema(Value::Object(props), &required)
 }
 
+/// The object form of a `set` value for `types`, whose `value` has this type, or is absent.
+fn tagged(types: &[&str], value: Option<&str>) -> Value {
+    let mut props = Map::new();
+    props.insert("type".into(), json!({ "enum": types }));
+    let mut required = vec!["type"];
+    if let Some(value) = value {
+        props.insert("value".into(), json!({ "type": value }));
+        required.push("value");
+    }
+    schema(Value::Object(props), &required)
+}
+
 /// The CLI schema of a field in portable form, with the notes an agent needs.
 fn described(name: &str, k: &str) -> Value {
     let mut prop = match (name, k) {
@@ -219,15 +230,10 @@ fn described(name: &str, k: &str) -> Value {
             { "type": "string" },
             { "type": "number" },
             { "type": "boolean" },
-            {
-                "type": "object",
-                "properties": {
-                    "type": { "enum": ["Text", "Number", "Bool", "Formula", "Empty"] },
-                    "value": {}
-                },
-                "required": ["type"],
-                "additionalProperties": false
-            }
+            tagged(&["Text", "Formula"], Some("string")),
+            tagged(&["Number"], Some("number")),
+            tagged(&["Bool"], Some("boolean")),
+            tagged(&["Empty"], None)
         ] }),
         ("set", "formula") | (_, "allow_macro_loss") => json!({ "type": "boolean" }),
         _ => property(name, k),
@@ -333,7 +339,7 @@ fn tools() -> Vec<McpToolDef> {
     inspect["required"] = json!(["op"]);
     let mut edit = object(
         "edit",
-        &format!("dir? {} defer? confirm?", SAVE.replacen("path", "path?", 1)),
+        &format!("dir? {} defer?", SAVE.replacen("path", "path?", 1)),
     );
     edit["properties"]["ops"] = json!({ "type": "array", "items": schema(
         json!({
