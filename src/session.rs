@@ -8,9 +8,10 @@ use bitefoundry_xlsx::{
     sort_filter::{infer_hidden_reasons, HiddenRowReasons},
     AxisEdit, BatchReplay, CalcDiff, ChartInfo, ConditionalFormatRule, DataValidationRule,
     DefinedNameInfo, EditOutcome, EditTrace, FindMatch, FindQuery, HyperlinkInfo, LegacyComment,
-    NormalFontSpec, PageSetupInfo, PersonEntry, RefreshScope, ReplacePlan, ResolvedStyle,
-    SheetEdit, SheetGridData, SheetProtection, SheetVisibility, SparklineGroupInfo,
-    ThreadedComment, ValidationAlert, ValidationResult, WorkbookProtection, WorkbookViewMeta,
+    NormalFontSpec, PageSetupInfo, PersonEntry, ProtectionEdit, RawAction, RawSet, RefreshScope,
+    ReplacePlan, ResolvedStyle, SheetEdit, SheetGridData, SheetProtection, SheetVisibility,
+    SparklineGroupInfo, ThreadedComment, ValidationAlert, ValidationResult, WorkbookProtection,
+    WorkbookViewMeta,
 };
 use same_file::Handle;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -162,6 +163,33 @@ fn needs_calc(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> bool {
     };
     !edits.iter().all(format_only)
         && (wb.info().sheets.iter().any(|s| s.formula_count != 0) || edits.iter().any(formula))
+}
+
+/// Edits that take the validation rules out of `wb`. That needs `force_unprotect`, which also
+/// drops protection, so they protect the sheets again to keep hidden formulas hidden.
+fn without_rules(wb: &XlsxWorkbook) -> Result<Vec<XlsxEdit>> {
+    let (mut edits, mut protect) = (vec![], vec![]);
+    for s in &wb.info().sheets {
+        let rules = wb.data_validations(s.sheet_id)?;
+        for (id, xpath) in [
+            ("dv:", "/x:worksheet/x:dataValidations"),
+            ("dvx:", "//x14:dataValidations"),
+        ] {
+            if rules.iter().any(|r| r.id.starts_with(id)) {
+                let remove = RawSet::new(&s.part_path, xpath, RawAction::Remove);
+                edits.push(XlsxEdit::RawSet(remove));
+            }
+        }
+        let protection = wb.sheet_protection(&s.name)?;
+        if protection.protected {
+            protect.push(XlsxEdit::Protection(ProtectionEdit::SetSheet {
+                sheet_id: s.sheet_id,
+                protection,
+            }));
+        }
+    }
+    edits.append(&mut protect);
+    Ok(edits)
 }
 
 /// Whether the engine stages the batch and evaluates it itself, once on the final grid. A batch it
@@ -344,17 +372,50 @@ impl WorkbookSession {
         let stamp = FileStamp::capture(&path);
         Self::load(super::open(&path)?, Some(path), stamp)
     }
-    /// A staged view with its results, for planning edits that read them. When they cannot be
-    /// calculated, or the batch defers them, the session counts as not calculated.
-    pub(super) fn load_calculated(
+    /// Applies `edits`, which lead to `view`, for planning edits that read results. Values are not
+    /// validated where they are now. When a formula cannot be calculated yet, it and every result
+    /// the edits reach are left empty, and the others stay known.
+    pub(super) fn apply_for_results(
+        &mut self,
         view: XlsxWorkbook,
+        edits: &[XlsxEdit],
         defer: bool,
         opts: EditOptions,
-    ) -> Result<Self> {
-        let mut session = Self::load(view, None, None)?;
-        let failed = session.recalculate_all(opts).is_err();
-        session.deferred_recalc |= defer || failed;
-        Ok(session)
+    ) -> Result<()> {
+        // The rules go in the same batch, which is only validated as a whole.
+        let edits = [edits, &without_rules(&view)?].concat();
+        let opts = EditOptions {
+            force_unprotect: true,
+            ..opts
+        };
+        let at = self.position.clone();
+        let known = !defer && !self.deferred_recalc;
+        if !defer && self.apply_edits(&edits, opts, at.clone()).is_ok() {
+            return Ok(());
+        }
+        if self.apply_edits_deferred(&edits, opts, at).is_ok() {
+            self.deferred_recalc = !known;
+        } else {
+            // A sort by a formula needs its result, which only the view has. Entering the formulas
+            // without one again marks those that can spill.
+            let mut again = vec![];
+            for s in &view.info().sheets {
+                let cells = view.read_sheet(&s.name)?.cells.into_values();
+                let cells = cells.filter(|c| c.value == CellValue::Empty);
+                again.extend(cells.filter_map(|c| {
+                    Some(XlsxEdit::Set {
+                        sheet_id: s.sheet_id,
+                        coord: c.coord,
+                        value: EditValue::Formula(c.formula?),
+                    })
+                }));
+            }
+            again.extend(without_rules(&view)?);
+            *self = Self::load(view, None, None)?;
+            self.apply_edits_deferred(&again, opts, self.position.clone())?;
+            self.deferred_recalc = true;
+        }
+        Ok(())
     }
 
     pub(super) fn load(
