@@ -2856,11 +2856,22 @@ fn mcp_workbook_safety_contract() {
         names.clone()
     };
     // `audit` has a CLI command but no `/api` route; the studio ops are only here.
-    let mut reads = [&READS[..], &["audit", "selection"]].concat();
+    // Like them, the package, table and query ops are MCP only.
+    let mut reads = [
+        &READS[..],
+        &["audit", "selection", "raw", "validate", "table", "query"],
+    ]
+    .concat();
     assert_eq!(ops(&[OpMode::ReadOnly]), sorted(&mut reads));
     assert_eq!(
         ops(&[OpMode::BatchEdit, OpMode::StandaloneEdit]),
-        sorted(&mut WRITES.split_whitespace().chain(["goto"]).collect())
+        sorted(
+            &mut WRITES
+                .split_whitespace()
+                .chain(["goto"])
+                .chain(["add_part", "raw_set", "set_range", "shift_cells", "table"])
+                .collect()
+        )
     );
     assert_eq!(
         ops(&[OpMode::StandaloneEdit]),

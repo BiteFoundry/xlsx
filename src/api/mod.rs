@@ -179,6 +179,7 @@ pub(crate) fn render(
             "recalculated",
             "validation_alerts",
             "objects",
+            "added_parts",
             "skipped_coords",
         ] {
             if let Some(list) = v[key].as_array() {

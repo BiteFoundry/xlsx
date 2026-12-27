@@ -154,6 +154,9 @@ fn needs_calc(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> bool {
             XlsxEdit::Set {
                 value: EditValue::Formula(_),
                 ..
+            } | XlsxEdit::SetRange {
+                parse_formulas: true,
+                ..
             }
         )
     };
@@ -161,10 +164,10 @@ fn needs_calc(wb: &XlsxWorkbook, edits: &[XlsxEdit]) -> bool {
         && (wb.info().sheets.iter().any(|s| s.formula_count != 0) || edits.iter().any(formula))
 }
 
-fn cells_only(edits: &[XlsxEdit]) -> bool {
-    edits
-        .iter()
-        .all(|e| matches!(e, XlsxEdit::Set { .. } | XlsxEdit::Clear { .. }))
+/// Whether the engine stages the batch and evaluates it itself, once on the final grid. A batch it
+/// refuses here fails the same way when applied, where the error can be traced.
+fn sequential(wb: &XlsxWorkbook, edits: &[XlsxEdit], opts: EditOptions) -> bool {
+    wb.requires_sequential_stage(edits, opts).unwrap_or(true)
 }
 
 /// Applies a whole batch to `wb` as [`WorkbookSession::apply_edits`] would, without history.
@@ -179,8 +182,7 @@ pub(super) fn apply_traced(
         let applied = wb.apply_in_memory_deferred_traced(edits, opts, trace);
         return Ok(applied.map_err(evaluation_error)?.0.outcome);
     }
-    // The engine evaluates other batches itself, once on the final grid.
-    let diff = if cells_only(edits) && needs_calc(wb, edits) {
+    let diff = if !sequential(wb, edits, opts) && needs_calc(wb, edits) {
         CalcSession::open(wb)
             .and_then(|mut c| c.apply_edits_and_evaluate_traced(wb, edits, opts, trace))
             .map_err(evaluation_error)?
@@ -344,7 +346,7 @@ impl WorkbookSession {
         let stamp = FileStamp::capture(&path);
         Self::load(super::open(&path)?, Some(path), stamp)
     }
-    fn load(
+    pub(super) fn load(
         wb: XlsxWorkbook,
         path: Option<PathBuf>,
         disk_stamp: Option<FileStamp>,
@@ -633,8 +635,7 @@ impl WorkbookSession {
             return Ok(());
         }
         let mut calc = self.calc.take();
-        // Non-cell batches are staged and evaluated once on the final grid by the engine.
-        if !cells_only(edits) {
+        if sequential(&self.wb, edits, opts) {
             self.commit(edits, Calc::Diff(CalcDiff::default()), opts, after)?;
             if edits.iter().all(preserves_calc) {
                 self.calc = calc;
@@ -777,6 +778,8 @@ impl WorkbookSession {
                 matches!(
                     e,
                     XlsxEdit::Rows(_)
+                        | XlsxEdit::RawSet(_)
+                        | XlsxEdit::Table(_)
                         | XlsxEdit::Filter(_)
                         | XlsxEdit::Sort(_)
                         | XlsxEdit::Sheet(
@@ -1241,7 +1244,9 @@ fn touched_sheets(edits: &[XlsxEdit], diff: &CalcDiff) -> BTreeSet<u32> {
     let mut ids: BTreeSet<_> = edits
         .iter()
         .filter_map(|e| match e {
-            XlsxEdit::Set { sheet_id, .. } | XlsxEdit::Clear { sheet_id, .. } => Some(*sheet_id),
+            XlsxEdit::Set { sheet_id, .. }
+            | XlsxEdit::SetRange { sheet_id, .. }
+            | XlsxEdit::Clear { sheet_id, .. } => Some(*sheet_id),
             _ => None,
         })
         .collect();

@@ -6,8 +6,9 @@
 
 use super::{OpsError, SessionError};
 use bitefoundry_xlsx::{
-    AxisEdit, CellCoord, CellRange, ClearKind, EditTrace, EditValue, FailureKey, MergeEdit,
-    SheetEdit, TraceEvent, ValidationEdit, XlsxEdit, XlsxError, XlsxWorkbook,
+    AxisEdit, CellCoord, CellRange, ClearKind, EditTrace, EditValue, FailureKey, InputValue,
+    MergeEdit, SheetEdit, ShiftDirection, TraceEvent, ValidationEdit, XlsxEdit, XlsxError,
+    XlsxWorkbook,
 };
 use std::collections::BTreeMap;
 
@@ -255,6 +256,67 @@ fn replay_cells(cells: &mut Cells, edit: &XlsxEdit, op: usize) {
             } else {
                 cells.remove(&(*sheet_id, *coord));
             }
+        }
+        XlsxEdit::SetRange {
+            sheet_id,
+            start,
+            rows,
+            parse_formulas,
+            ..
+        } => {
+            for (row, values) in (start.row..).zip(rows) {
+                for (col, value) in (start.col..).zip(values) {
+                    let key = (*sheet_id, CellCoord { row, col });
+                    match value {
+                        InputValue::Text(s)
+                            if *parse_formulas && s.len() > 1 && s.starts_with('=') =>
+                        {
+                            cells.insert(key, op)
+                        }
+                        _ => cells.remove(&key),
+                    };
+                }
+            }
+        }
+        XlsxEdit::ShiftCells {
+            sheet_id,
+            address: r,
+            direction,
+        } => {
+            let rows = matches!(direction, ShiftDirection::Up | ShiftDirection::Down);
+            let (at, end) = if rows {
+                (r.start.row, r.end.row)
+            } else {
+                (r.start.col, r.end.col)
+            };
+            let (sheet_id, count) = (*sheet_id, end - at + 1);
+            let axis = match direction {
+                ShiftDirection::Right | ShiftDirection::Down => AxisEdit::Insert {
+                    sheet_id,
+                    at,
+                    count,
+                },
+                _ => AxisEdit::Delete {
+                    sheet_id,
+                    at,
+                    count,
+                },
+            };
+            relocate(cells, sheet_id, |c| {
+                Some(if rows && (r.start.col..=r.end.col).contains(&c.col) {
+                    CellCoord {
+                        row: shift(c.row, &axis)?,
+                        ..c
+                    }
+                } else if !rows && (r.start.row..=r.end.row).contains(&c.row) {
+                    CellCoord {
+                        col: shift(c.col, &axis)?,
+                        ..c
+                    }
+                } else {
+                    c
+                })
+            })
         }
         XlsxEdit::Clear {
             sheet_id,

@@ -21,7 +21,8 @@ Call xlsx_help for the list of ops and xlsx_help {op, action} for a schema and a
 A failed edit leaves the file unchanged and reports the 0-based op_index at fault.";
 
 // `@mode category` starts a section. Each row is: op, actions | params (? is optional) |
-// summary ($ is the action) | example params. Actions listed together share the row.
+// summary ($ is the action) | example params, or a whole ops list. Actions listed together share
+// the row.
 const OPS: &str = r##"
 @read workbook
 info | | Sheet dimensions, cell and formula counts, date system and signature | {}
@@ -30,9 +31,13 @@ list_names | sheet? offset? | Defined names; a sheet keeps global names and its 
 list_charts | sheet? offset? | Charts and sparkline groups with their ids | {}
 page_preview | scope? page? pages? dpi? inline_image? grid? | Page count, size, header, footer and layout warnings before export or print; inline_image or grid shows the pages as PNG without writing a file | {"scope":"Budget","page":1,"inline_image":true}
 selection | | What the user has selected in an open Studio, with its displayed values; coordinates are of the screen while dirty | {}
+table list | offset? | $ tables with their ranges, columns and settings | {}
+validate | | Check ZIP, XML, content types, relationships, sheets and merges, also of a file that does not open | {}
+raw | part_path xpath? offset? limit? | XML of a package part, or of the elements an XPath selects | {"part_path":"xl/workbook.xml","xpath":"/x:workbook/x:sheets/x:sheet[1]"}
 search | query offset? | Full-text search across the workbooks that the index op indexed | {"query":"revenue"}
 @read cells
 find | query scope? mode? case_sensitive? whole_cell? offset? | Find literal text in values or formulas | {"query":"Total","scope":"Budget"}
+query | query sheet? header_row? limit? offset? | Rows or cells that meet a condition, by tab, row and column | {"query":"Budget!row[Amount > 1000 and Dept = \"Eng\"]"}
 inspect | address | Top-left style, merges, sizes, links, panes, filters and protection of a range | {"address":"Budget!A1:C10"}
 list_comments | address? offset? | Notes and threads with their ids | {}
 list_rules | address offset? | Conditional formats and validation rules on a range, with their ids | {"address":"B2:B10"}
@@ -42,6 +47,7 @@ audit | offset? | Errors, numbers shown as # or rounded, cut-off wrapped text, l
 functions | prefix? address? draft? cursor? offset? | Function signatures by prefix without path, or completion of a formula draft with path | {"prefix":"SUM"}
 @batch cells
 set | address value formula? | Write one cell | {"address":"Budget!B2","value":1500}
+set_range | start rows parse_formulas? style_patch? | Write rows of values from a cell; strings stay text unless parse_formulas | {"start":"Budget!A1","rows":[["Region","Revenue","Margin"],["KR",1200,"=(B2-450)/B2"]],"parse_formulas":true,"style_patch":{"wrap_text":true}}
 clear | address kind | Clear contents, formats or both; cells stay in place | {"address":"B2:B10","kind":"contents"}
 replace | query replacement scope? mode? case_sensitive? whole_cell? all? | Replace the first literal match, or every match with all | {"query":"2025","replacement":"2026","all":true}
 copy | address destination mode? transpose? move? | Copy or move a range, also across sheets | {"address":"A1:B2","destination":"Summary!A1","mode":"values"}
@@ -71,6 +77,11 @@ conditional_format delete | address id | $ a rule | {"address":"B2","id":"cf:1"}
 conditional_format reorder | address ids | $ all rules of the sheet | {"address":"B2","ids":["cf:2","cf:1"]}
 page_setup | sheet area? titles? paper? margins? orientation? fit? breaks? scale? page_order? horizontal_centered? vertical_centered? grid_lines? headings? header? footer? clear? | Print area, scaling, margins, headers and breaks | {"sheet":"Budget","orientation":"landscape","fit":{"width":1,"height":0}}
 @batch structure
+table add | name range sheet? columns? has_header? auto_filter? totals_row? totals_functions? style? | $ a table over a range | {"name":"Sales","range":"Budget!A1:B11","totals_row":true,"totals_functions":{"Revenue":"sum"},"style":"TableStyleMedium2"}
+table update | name sheet? new_name? columns? has_header? auto_filter? totals_row? totals_functions? style? | $ a table; omitted fields stay | {"name":"Sales","new_name":"Sales2026","auto_filter":false}
+table resize | name range sheet? | $ a table | {"name":"Sales","range":"A1:B20"}
+table delete | name sheet? | $ a table; its cells stay and references to it become ranges | {"name":"Sales"}
+shift_cells | address direction sheet? | Insert blank cells (right, down) or delete cells (left, up) and move the ones after them | {"address":"Budget!B2:B4","direction":"down"}
 sheet add | name index? | $ a tab | {"name":"Q2"}
 sheet rename | sheet? name | $ a tab | {"sheet":"Sheet1","name":"Budget"}
 sheet duplicate | sheet? name index? | $ a tab | {"sheet":"Budget","name":"Copy"}
@@ -90,6 +101,9 @@ chart move | sheet? id anchor | $ a chart | {"id":"CHART-ID","anchor":{"from_col
 chart delete | sheet? id | $ a chart | {"id":"CHART-ID"}
 sparkline upsert | address source type? options? | $ in-cell charts | {"address":"E2","source":"B2:D2"}
 sparkline delete | address | $ the sparkline of a cell | {"address":"E2"}
+@batch package
+add_part | parent_part part_path content_type rel_type bytes_base64 | Add a part and the relationship to it, whose rel_id is returned in added_parts | {"parent_part":"xl/worksheets/sheet1.xml","part_path":"xl/media/background1.png","content_type":"image/png","rel_type":"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image","bytes_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
+raw_set | part_path xpath action xml_fragment? attr_name? attr_value? attr_value_from_op? | Change the one element an XPath selects; the example gives a sheet a background image | [{"op":"add_part","params":{"parent_part":"xl/worksheets/sheet1.xml","part_path":"xl/media/background1.png","content_type":"image/png","rel_type":"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image","bytes_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}},{"op":"raw_set","params":{"part_path":"xl/worksheets/sheet1.xml","xpath":"/x:worksheet","action":"append","xml_fragment":"<picture/>"}},{"op":"raw_set","params":{"part_path":"xl/worksheets/sheet1.xml","xpath":"/x:worksheet/x:picture","action":"set_attr","attr_name":"r:id","attr_value_from_op":0}}]
 @standalone files
 import_csv | source_path destination? delimiter? columns? | Import delimited text at a cell, or into a new tab with new:Name | {"source_path":"data.csv","destination":"new:Import"}
 recalc | | Recalculate every formula and clear the pending flag | {}
@@ -145,6 +159,9 @@ fn specs() -> impl Iterator<Item = OpSpec> {
 }
 
 fn request(op: &str, action: &str, mode: OpMode, params: &Value) -> Value {
+    if params.is_array() {
+        return json!({ "path": "budget.xlsx", "ops": params });
+    }
     let mut item = json!({ "op": op });
     if !action.is_empty() {
         item["action"] = json!(action);
@@ -252,9 +269,56 @@ fn described(name: &str, k: &str) -> Value {
             { "type": "string", "enum": ["auto"] },
             { "type": "integer", "minimum": 1 }
         ] }),
+        ("raw" | "query", "offset" | "limit") | ("raw-set", "attr_value_from_op") => {
+            json!({ "type": "integer", "minimum": 0 })
+        }
+        ("query", "header_row") => json!({ "type": "integer", "minimum": 1 }),
+        ("raw-set", "action") => json!({ "enum": [
+            "append", "prepend", "insert_before", "insert_after", "replace", "remove", "set_attr"
+        ] }),
+        ("shift-cells", "direction") => json!({ "enum": ["left", "up", "right", "down"] }),
+        ("set-range", "rows") => json!({ "type": "array", "items": {
+            "type": "array",
+            "items": { "anyOf": [
+                { "type": "string" },
+                { "type": "number" },
+                { "type": "boolean" },
+                { "type": "null" }
+            ] }
+        } }),
+        ("set-range", "style_patch") => property("format", "patch"),
+        ("table", "columns") => json!({ "type": "array", "items": { "type": "string" } }),
+        ("table", "totals_functions") => json!({ "type": "object" }),
+        ("set-range", "parse_formulas")
+        | ("table", "has_header" | "auto_filter" | "totals_row") => json!({ "type": "boolean" }),
         _ => property(name, k),
     };
     let note = match (name, k) {
+        ("raw" | "raw-set", "xpath") => {
+            "A path such as /x:worksheet/x:sheetData/x:row[2] or //x:c[@r='B2']; x is the \
+             spreadsheet namespace. raw_set needs exactly one match"
+        }
+        ("raw", "offset" | "limit") => "In characters; continue from next_offset",
+        ("raw-set", "attr_value_from_op") => {
+            "Instead of attr_value: the 0-based index in ops of an earlier add_part, whose rel_id \
+             is written"
+        }
+        ("raw-set", "xml_fragment") => "Needed by all actions but remove and set_attr",
+        ("add-part", "parent_part") => "The part that gets the relationship",
+        ("add-part", "part_path") => "Name in the package, not relative to parent_part",
+        ("query", "query") => {
+            "row[...] by column names or cell[...] by value, type, has, formula or bold, after an \
+             optional Sheet1!. Operators: = != > >= < <= ~= (contains), and, or, parentheses"
+        }
+        ("query", "header_row") => "Row with the column names, found by itself when omitted",
+        ("set-range", "start") => "Top-left cell such as Budget!A1",
+        ("set-range", "rows") => "null empties a cell",
+        ("set-range", "parse_formulas") => "Write strings that start with = as formulas",
+        ("table", "range") => "With the header and totals rows",
+        ("table", "columns") => "Names, taken from the header cells when omitted",
+        ("table", "totals_functions") => "Column name to sum, average, count, min or max",
+        ("table", "sheet") => "Tab of the table or of a range without a name",
+        ("shift-cells", "sheet") => "Tab of an address without a name",
         ("set", "value") => {
             "A number, a boolean, or a string that is stored as text: \"42\" and \"=A1\" stay \
              text. An object states the type, such as {\"type\":\"Formula\",\"value\":\"A1*2\"}; \
