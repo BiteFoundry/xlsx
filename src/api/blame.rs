@@ -6,9 +6,9 @@
 
 use super::{OpsError, SessionError};
 use bitefoundry_xlsx::{
-    AxisEdit, CellCoord, CellRange, ClearKind, EditTrace, EditValue, FailureKey, InputValue,
-    MergeEdit, SheetEdit, ShiftDirection, TraceEvent, ValidationEdit, XlsxEdit, XlsxError,
-    XlsxWorkbook,
+    AxisEdit, CellCoord, CellRange, ClearKind, EditOptions, EditTrace, EditValue, FailureKey,
+    InputValue, MergeEdit, ProtectionEdit, RawSet, SheetEdit, ShiftDirection, TraceEvent,
+    ValidationEdit, XlsxEdit, XlsxError, XlsxWorkbook,
 };
 use std::collections::BTreeMap;
 
@@ -69,25 +69,20 @@ impl Blame {
         error
     }
 
-    /// Forgets the staged chunks before the whole batch is applied to the original.
-    pub fn restart(&mut self) {
-        self.events.clear();
-    }
-
-    /// Takes in one traced engine call on `edits[base..]`. `wb` is the original workbook.
+    /// Takes in one traced engine call that applied `edits` to the original workbook `wb`.
     pub fn settle<T>(
         &mut self,
         wb: &XlsxWorkbook,
         edits: &[XlsxEdit],
-        base: usize,
         trace: EditTrace,
         outcome: Result<T, SessionError>,
     ) -> Result<T, OpsError> {
-        self.events.extend(trace.events.into_iter().map(|e| {
+        let events = trace.events.into_iter().map(|e| {
             let (TraceEvent::Sorted { index, .. } | TraceEvent::ValidationsRemoved { index, .. }) =
                 &e;
-            ((base + index).saturating_sub(1), e)
-        }));
+            (index.saturating_sub(1), e)
+        });
+        self.events = events.collect();
         let error = match outcome {
             Ok(value) => return Ok(value),
             Err(error) => error,
@@ -96,9 +91,7 @@ impl Blame {
         self.op = match &error {
             SessionError::Engine(XlsxError::BatchError { index, .. })
             | SessionError::ValidationFailed { index, .. }
-            | SessionError::MergeDataLoss { index, .. } => {
-                self.origins.get(base + index - 1).copied()
-            }
+            | SessionError::MergeDataLoss { index, .. } => self.origins.get(index - 1).copied(),
             _ => (trace.failure.as_ref()).and_then(|key| self.writer(wb, edits, key)),
         };
         // The engine's own edit number counts expanded edits, so it is left out.
@@ -142,6 +135,15 @@ impl Blame {
         for (i, (edit, &op)) in edits.iter().zip(&self.origins).enumerate() {
             replay_cells(&mut cells, edit, op);
             match edit {
+                XlsxEdit::RawSet(raw) if !track_rules => {
+                    for (key, formula) in rewritten(wb, &edits[..=i], raw).unwrap_or_default() {
+                        if formula {
+                            cells.insert(key, op);
+                        } else {
+                            cells.remove(&key);
+                        }
+                    }
+                }
                 XlsxEdit::Validation(ValidationEdit::Upsert { sheet_id, rule }) if track_rules => {
                     let slots = rules.entry(*sheet_id).or_default();
                     match slot(&rule.id) {
@@ -204,6 +206,41 @@ impl Blame {
             },
         }
     }
+}
+
+/// The cells whose formula `raw`, the last of `edits`, adds, changes or removes, and whether they
+/// have one now. `None` when it does not edit a sheet.
+fn rewritten(
+    wb: &XlsxWorkbook,
+    edits: &[XlsxEdit],
+    raw: &RawSet,
+) -> Option<Vec<((u32, CellCoord), bool)>> {
+    let part = raw.part_path.trim_start_matches('/');
+    // Nothing is saved from here, so protection is lifted to compare hidden formulas too.
+    let opts = EditOptions {
+        strip_signatures: true,
+        force_unprotect: true,
+    };
+    let formulas = |edits: &[XlsxEdit]| {
+        let view = wb.staged_view(edits, false, opts).ok()?;
+        let mut sheets = view.info().sheets.iter();
+        let sheet = sheets.find(|s| s.part_path.eq_ignore_ascii_case(part))?;
+        let sheet_id = sheet.sheet_id;
+        let open = XlsxEdit::Protection(ProtectionEdit::ClearSheet { sheet_id });
+        let open = view.staged_view(&[open], false, opts).ok()?;
+        let cells = open.read_sheet(&sheet.name).ok()?.cells.into_values();
+        let formulas = cells.filter_map(|c| Some(((sheet_id, c.coord), c.formula?)));
+        Some(formulas.collect::<BTreeMap<_, _>>())
+    };
+    let old = formulas(&edits[..edits.len() - 1])?;
+    let new = formulas(edits)?;
+    let gone = old.keys().filter(|k| !new.contains_key(k));
+    let written = new.iter().filter(|(k, f)| old.get(k) != Some(f));
+    Some(
+        (gone.map(|k| (*k, false)))
+            .chain(written.map(|(k, _)| (*k, true)))
+            .collect(),
+    )
 }
 
 fn normal_rules(wb: &XlsxWorkbook, sheet_id: u32) -> Result<usize, OpsError> {

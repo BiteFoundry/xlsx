@@ -127,8 +127,7 @@ pub(crate) fn run_ops(
             let mut trace = EditTrace::default();
             let applied =
                 session::apply_traced(&mut copy, &edits, opts, flag(a, "defer"), &mut trace);
-            blame.restart();
-            let outcome = blame.settle(wb, &edits, 0, trace, applied)?;
+            let outcome = blame.settle(wb, &edits, trace, applied)?;
             let bytes = copy.serialize_working_copy(opts)?;
             if let Some([item]) = a["edits"].as_array().map(Vec::as_slice) {
                 let (op, body) = operation(item)?;
@@ -215,21 +214,31 @@ fn staged(
     defer: bool,
     opts: EditOptions,
     blame: Option<&mut Blame>,
-) -> Result<WorkbookSession> {
+) -> Result<XlsxWorkbook> {
     let error = match wb.staged_view(edits, defer, opts) {
-        Ok(view) => return Ok(WorkbookSession::load(view, None, None)?),
+        Ok(view) => return Ok(view),
         Err(e) => SessionError::from(e),
     };
-    // Applying the batch fails at the same edit, with the trace that names its op.
+    // Applying the batch fails at the same edit.
+    check(wb, edits, defer, opts, blame)?;
+    Err(error.into())
+}
+
+/// Applies `edits` to a copy for the error of the op that makes them fail.
+fn check(
+    wb: &XlsxWorkbook,
+    edits: &[XlsxEdit],
+    defer: bool,
+    opts: EditOptions,
+    blame: Option<&mut Blame>,
+) -> Result<()> {
     let mut trace = EditTrace::default();
     let done = session::apply_traced(&mut wb.duplicate()?, edits, opts, defer, &mut trace);
-    if let Some(blame) = blame {
-        blame.restart();
-        blame.settle(wb, edits, 0, trace, done)?;
-    } else {
-        done?;
-    }
-    Err(error.into())
+    match blame {
+        Some(blame) => blame.settle(wb, edits, trace, done)?,
+        None => done?,
+    };
+    Ok(())
 }
 
 // Keep consecutive set/clear items on the fast path. Advance a private session only
@@ -245,7 +254,7 @@ pub(super) fn plan_edits(
     let opts = options(a);
     let defer = flag(a, "defer");
     let mut session: Option<WorkbookSession> = None;
-    // Whether `session` is a staged view, without the results of the edits it has.
+    // Whether `session` is a staged view, which later edits cannot be applied to.
     let mut viewing = false;
     let mut applied = 0;
     let mut edits = vec![];
@@ -272,33 +281,34 @@ pub(super) fn plan_edits(
                 // Raw edits name an added part by its position in the whole batch.
                 let whole = edits.iter().any(|e| matches!(e, E::AddPart(_)));
                 if session.is_none() || viewing && !view || whole && applied < edits.len() {
-                    let mut s = WorkbookSession::load(wb.duplicate()?, None, None)?;
-                    s.trace = blame.as_ref().map(|_| EditTrace::default());
-                    if let Some(blame) = &mut blame {
-                        blame.restart();
-                    }
-                    session = Some(s);
+                    session = Some(WorkbookSession::load(wb.duplicate()?, None, None)?);
                     viewing = false;
                     applied = 0;
                 }
                 if view && applied < edits.len() {
-                    session = Some(staged(wb, &edits, defer, opts, blame.as_deref_mut())?);
+                    let view = staged(wb, &edits, defer, opts, blame.as_deref_mut())?;
+                    session = Some(WorkbookSession::load(view, None, None)?);
                     viewing = true;
                     applied = edits.len();
                 }
-                let book = session.as_mut().unwrap();
                 if applied < edits.len() {
+                    let book = session.as_mut().unwrap();
                     let at = book.position.clone();
                     let done = if defer {
                         book.apply_edits_deferred(&edits[applied..], opts, at)
                     } else {
                         book.apply_edits(&edits[applied..], opts, at)
                     };
-                    match (&mut blame, &mut book.trace) {
-                        (Some(blame), Some(trace)) => {
-                            blame.settle(wb, &edits, applied, std::mem::take(trace), done)?
-                        }
-                        _ => done?,
+                    if done.is_err() {
+                        // A later op can still move an input to where it is valid, or add the
+                        // table a formula names. Only the whole batch is held to that.
+                        let view = staged(wb, &edits, defer, opts, blame.as_deref_mut())?;
+                        session = Some(if reads_results {
+                            WorkbookSession::load_calculated(view, defer, opts)?
+                        } else {
+                            WorkbookSession::load(view, None, None)?
+                        });
+                        viewing = true;
                     }
                     applied = edits.len()
                 }
@@ -324,7 +334,16 @@ pub(super) fn plan_edits(
                 let book = session.as_mut().unwrap();
                 // MCP takes consent from the op itself only.
                 let confirmed = flag(&body, "confirm") || blame.is_none() && flag(a, "confirm");
-                let mut planned = plan(scope, book, op, &body, confirmed, result)?;
+                let planned = plan(scope, book, op, &body, confirmed, result);
+                if viewing && !defer {
+                    if let Err(OpsError::BadRequest(e)) = &planned {
+                        if e == NOT_CALCULATED {
+                            // Name the formula that cannot be calculated, not its reader.
+                            check(wb, &edits, defer, opts, blame.as_deref_mut())?;
+                        }
+                    }
+                }
+                let mut planned = planned?;
                 for edit in &mut planned {
                     if let E::RawSet(RawSet {
                         attr_value_from_op: Some(from),
@@ -1209,6 +1228,9 @@ fn transfer(
     Ok(vec![edit])
 }
 
+const NOT_CALCULATED: &str =
+    "formula results are not calculated yet; recalculate before copying values";
+
 /// Deferred formula results are not computed yet; refuse to copy them as values.
 fn calculated(book: &WorkbookSession, tab: &SheetViewMeta, range: CellRange) -> Result<()> {
     if !book.deferred_recalc() {
@@ -1229,9 +1251,7 @@ fn calculated(book: &WorkbookSession, tab: &SheetViewMeta, range: CellRange) -> 
         .any(|(&(_, col), c)| cols.contains(&col) && (c.formula.is_some() || c.formula_hidden));
     let array = (book.array_ranges(tab.sheet_id).iter()).any(|&(_, r, _)| intersects(r, range));
     if formula || array {
-        return Err(bad(
-            "formula results are not calculated yet; recalculate before copying values",
-        ));
+        return Err(bad(NOT_CALCULATED));
     }
     Ok(())
 }
@@ -1350,16 +1370,18 @@ fn data(
     };
     let edit = match name {
         "sort" => {
-            let (owner, table) = owned()?;
-            // A table sorts its whole rows.
-            let (range, has_header) = if owner == FilterOwner::Worksheet {
-                (range, flag(a, "header"))
-            } else {
-                (
-                    table,
-                    flag(a, "header") || range.start.row > table.start.row,
-                )
+            let (owner, base) = owned()?;
+            // A table sorts its whole rows, and knows whether it has a header.
+            let (range, has_header) = match &owner {
+                FilterOwner::Worksheet => (range, false),
+                FilterOwner::Table { rel_id } => {
+                    let tables = wb.tables();
+                    let mut own = tables.iter().filter(|t| t.sheet_id == sheet_id);
+                    let table = own.find(|t| t.rel_id == *rel_id);
+                    (base, table.is_some_and(|t| t.header_rows > 0))
+                }
             };
+            let has_header = a["header"].as_bool().unwrap_or(has_header);
             let mut keys = vec![];
             for k in a["keys"].as_array().unwrap() {
                 keys.push(SortKey {

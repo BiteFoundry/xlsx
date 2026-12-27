@@ -316,8 +316,6 @@ pub struct WorkbookSession {
     pub(crate) calc_calls: (usize, usize),
     // Clipboard selects the trusted HTML/internal/TSV plan before calling apply_edits.
     pub(crate) paste_plan: Option<Vec<XlsxEdit>>,
-    /// When set, edits run through the engine's traced calls and leave the last trace here.
-    pub(super) trace: Option<EditTrace>,
     wb: XlsxWorkbook,
     calc: Option<CalcSession>,
     path: Option<PathBuf>,
@@ -346,6 +344,19 @@ impl WorkbookSession {
         let stamp = FileStamp::capture(&path);
         Self::load(super::open(&path)?, Some(path), stamp)
     }
+    /// A staged view with its results, for planning edits that read them. When they cannot be
+    /// calculated, or the batch defers them, the session counts as not calculated.
+    pub(super) fn load_calculated(
+        view: XlsxWorkbook,
+        defer: bool,
+        opts: EditOptions,
+    ) -> Result<Self> {
+        let mut session = Self::load(view, None, None)?;
+        let failed = session.recalculate_all(opts).is_err();
+        session.deferred_recalc |= defer || failed;
+        Ok(session)
+    }
+
     pub(super) fn load(
         wb: XlsxWorkbook,
         path: Option<PathBuf>,
@@ -381,7 +392,6 @@ impl WorkbookSession {
             #[cfg(test)]
             calc_calls: (0, 0),
             paste_plan: None,
-            trace: None,
             disk_source_bytes: wb.source_bytes().to_owned(),
             wb,
             calc: None,
@@ -658,11 +668,8 @@ impl WorkbookSession {
                 calc = Some(CalcSession::open(&self.wb).map_err(evaluation_error)?);
             }
             let calc = calc.as_mut().unwrap();
-            match &mut self.trace {
-                Some(t) => calc.apply_edits_and_evaluate_traced(&self.wb, edits, opts, t),
-                None => calc.apply_edits_and_evaluate_with_options(&self.wb, edits, opts),
-            }
-            .map_err(evaluation_error)?
+            calc.apply_edits_and_evaluate_with_options(&self.wb, edits, opts)
+                .map_err(evaluation_error)?
         };
         self.commit(edits, Calc::Diff(diff), opts, after)?;
         self.calc = calc;
@@ -857,15 +864,10 @@ impl WorkbookSession {
             .position(|s| s.sheet_id == position.active_sheet_id)
             .unwrap_or_default();
         // Refresh and replay use the diff the engine applied, including cleared caches.
-        let (batch, diff) = match (calc, &mut self.trace) {
-            (Calc::Diff(d), None) => self.wb.apply_in_memory(edits, &d, opts).map(|b| (b, d)),
-            (Calc::Diff(d), Some(t)) => self
-                .wb
-                .apply_in_memory_traced(edits, &d, opts, t)
-                .map(|b| (b, d)),
-            (Calc::Deferred, None) => self.wb.apply_in_memory_deferred(edits, opts),
-            (Calc::Deferred, Some(t)) => self.wb.apply_in_memory_deferred_traced(edits, opts, t),
-            (Calc::Recalc(d), _) => self.wb.apply_in_memory_recalc(&d, opts).map(|b| (b, d)),
+        let (batch, diff) = match calc {
+            Calc::Diff(d) => self.wb.apply_in_memory(edits, &d, opts).map(|b| (b, d)),
+            Calc::Deferred => self.wb.apply_in_memory_deferred(edits, opts),
+            Calc::Recalc(d) => self.wb.apply_in_memory_recalc(&d, opts).map(|b| (b, d)),
         }
         .map_err(evaluation_error)?;
         let hidden = self.hidden.clone();
