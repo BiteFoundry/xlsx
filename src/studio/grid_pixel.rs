@@ -18,6 +18,9 @@ use ratatui::layout::Rect;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
+/// Text size of an 11 pt cell at 100% zoom.
+const FONT_PX: f32 = 14.;
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_grid(
     ctx: &mut DrawCtx<'_>,
@@ -89,7 +92,7 @@ pub fn render_grid_cached(
     let active = state.selection.active;
     let size = (width, height, state.show_grid_lines);
     let canvas = draw_grid(ctx, labels, geom, size, density as f32, active);
-    let font = (14. * scale) as f32;
+    let font = (f64::from(FONT_PX) * scale) as f32;
     let editing = view.point.is_none_or(|p| p.active_ref.is_none())
         && view.focus == FocusArea::Grid
         && matches!(view.mode, EditMode::Enter { .. } | EditMode::Edit { .. });
@@ -953,6 +956,45 @@ fn overflow_end(
     end as f32
 }
 
+/// Font size and attributes of a cell, from the size the grid draws 11 pt at.
+fn cell_font(font: f32, f: &bitefoundry_xlsx::FontStyle) -> (f32, Attrs<'_>) {
+    use cosmic_text::{Style, Weight};
+    let size = if f.size_pt > 0. {
+        font * f.size_pt as f32 / 11.
+    } else {
+        font
+    };
+    let attrs = Attrs::new()
+        .family(Family::Name(&f.name))
+        .weight(if f.bold { Weight::BOLD } else { Weight::NORMAL })
+        .style(if f.italic {
+            Style::Italic
+        } else {
+            Style::Normal
+        });
+    (size, attrs)
+}
+
+fn number_width(cell_width: f32) -> f32 {
+    (cell_width - 6.).max(1.)
+}
+
+/// What the grid shows for a number at 100% zoom in a cell `width` pixels wide.
+pub(crate) fn shown_number(
+    ctx: &mut DrawCtx<'_>,
+    s: &ResolvedStyle,
+    c: &CellData,
+    n: f64,
+    width: f32,
+) -> String {
+    let (font, attrs) = cell_font(FONT_PX, &s.font);
+    fit_number(c, n, number_width(width), |t| {
+        ctx.measure_text(t, font, attrs.clone())
+    })
+    .0
+    .into_owned()
+}
+
 /// The number's text that fits `width`, and its measured width.
 fn fit_number<'a>(
     cell: &'a CellData,
@@ -1015,7 +1057,6 @@ fn draw_cells(
     canvas: Rgba,
     editing: Option<CellCoord>,
 ) {
-    use cosmic_text::{Style, Weight};
     let p = ctx.palette;
     let mut styles = StyleCache::default();
     let protected = view.is_protected.then_some(p.btn_hover);
@@ -1044,11 +1085,7 @@ fn draw_cells(
         let (s, text, fg, bg, align, bar) =
             styled(view, &mut styles, c, (w / (font * 0.55)) as usize);
         let f = &s.font;
-        let font = if f.size_pt > 0. {
-            font * f.size_pt as f32 / 11.
-        } else {
-            font
-        };
+        let (font, attrs) = cell_font(font, f);
         let formula = c.formula_hidden || c.formula.is_some();
         let ink = fg.unwrap_or(if matches!(c.value, CellValue::Error(_)) {
             [220, 60, 60, 255]
@@ -1072,15 +1109,7 @@ fn draw_cells(
         if formula {
             ctx.surf.fill_rect([x + 1., y + 1., 4., 2.], p.ctx_accent);
         }
-        let attrs = Attrs::new()
-            .family(Family::Name(&f.name))
-            .weight(if f.bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if f.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            });
-        let mut width = (w - 6.).max(1.);
+        let mut width = number_width(w);
         let mut text = text;
         let wrap = s.alignment.wrap_text;
         let measure = |ctx: &mut DrawCtx<'_>, texts: &mut TextShapeCache, t: &str| {

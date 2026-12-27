@@ -144,17 +144,19 @@ pub(crate) fn render(
     mut v: Value,
     max: usize,
 ) -> Result<ToolCallOutput> {
-    let warnings = v
-        .as_object_mut()
-        .and_then(|o| o.remove("warnings"))
-        .map(|v| decode::<Vec<String>>(&v))
-        .transpose()?
-        .unwrap_or_default();
-    let mut out = ToolCallOutput::json_structured(&v)
-        .map_err(bad)?
-        .with_warnings(&warnings);
-    if out.text.chars().count() <= max {
-        return Ok(out);
+    let warnings = v.as_object_mut().and_then(|o| o.remove("warnings"));
+    // Warnings are texts or structured objects, and stay as the write reported them.
+    let output = |v: &Value, warned: bool| {
+        let mut v = v.clone();
+        if let Some(warnings) = warnings.as_ref().filter(|_| warned) {
+            v["warnings"] = warnings.clone();
+        }
+        ToolCallOutput::json_structured(&v).map_err(bad)
+    };
+    let fits = |out: &ToolCallOutput| out.text.chars().count() <= max;
+    let full = output(&v, true)?;
+    if fits(&full) {
+        return Ok(full);
     }
     if method == Method::Write {
         let mut summary = json!({"saved":true,"truncated":true});
@@ -183,18 +185,27 @@ pub(crate) fn render(
                 summary[key] = json!(list.len())
             }
         }
-        v = summary;
+        // The warnings outlast the summary, and nothing here may fail a finished write.
+        let marker = json!({"saved":true,"truncated":true});
+        for (v, warned) in [(&summary, true), (&marker, true), (&summary, false)] {
+            let out = output(v, warned)?;
+            if fits(&out) {
+                return Ok(out);
+            }
+        }
+        return output(&summary, true);
+    }
+    if v["pages"].is_array() {
+        v = json!({"page_count":v["page_count"],"truncated":true});
     } else if let Some(sheets) = v["sheets"].as_array() {
         v = json!({"total":sheets.len(),"truncated":true});
     }
-    out = ToolCallOutput::json_structured(&v)
-        .map_err(bad)?
-        .with_warnings(&warnings);
+    let mut out = output(&v, true)?;
     if v.get("total").is_some() && matches!(name, "info" | "list-sheets") {
         out = out.with_warning("Raise --max-output-chars")
     }
     let n = out.text.chars().count();
-    if n > max && method != Method::Write {
+    if n > max {
         return Err(minimum(n));
     }
     Ok(out)

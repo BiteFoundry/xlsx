@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     cli::ProtocolArg,
+    export::pdf_png::with_glyph_warning,
     index::{fuzzy_filter_paths, XlsxIndex},
     ops::{self, OverwritePolicy, SessionError, SessionPosition, WorkbookSession},
 };
@@ -1854,6 +1855,7 @@ impl StudioApp {
     fn resize(&mut self, row: bool, start: u32, px: Option<f64>) -> Result<()> {
         let sheet_id = self.session.position.active_sheet_id;
         let fonts = &mut self.fonts.get_or_insert_with(Default::default).fonts;
+        crate::fonts::ensure_usable(fonts)?;
         let size = match (row, px) {
             (true, None) => {
                 pop::autofit_row_height(&self.session, fonts, sheet_id, start, &Default::default())
@@ -2582,7 +2584,12 @@ impl StudioApp {
                                 p.navigate(&plan, if k.code == PageUp { -1 } else { step })?;
                             }
                             Char('p' | 'a') if k.modifiers.is_empty() => {
-                                self.print_temps.push(p.print(&plan, k.code == Char('a'))?);
+                                let (file, missing) =
+                                    with_glyph_warning(|| p.print(&plan, k.code == Char('a')))?;
+                                self.print_temps.push(file);
+                                if let Some(w) = missing {
+                                    self.toasts.warn(format!("Printed. {}", w.notice()));
+                                }
                                 return Ok(Replace(None));
                             }
                             Char('e') | Enter => {
@@ -2606,14 +2613,19 @@ impl StudioApp {
                         F(3) => d.text.escape_formulas ^= true,
                         F(4) => d.overwrite ^= true,
                         Enter => {
-                            d.submit(
-                                &Default::default(),
-                                &self.session,
-                                range,
-                                &Default::default(),
-                                Some(&super::chart_builder(&self.session)),
-                            )?;
-                            self.toasts.success("Exported");
+                            let ((), missing) = with_glyph_warning(|| {
+                                d.submit(
+                                    &Default::default(),
+                                    &self.session,
+                                    range,
+                                    &Default::default(),
+                                    Some(&super::chart_builder(&self.session)),
+                                )
+                            })?;
+                            match missing {
+                                Some(w) => self.toasts.warn(format!("Exported. {}", w.notice())),
+                                None => self.toasts.success("Exported"),
+                            }
                             return Ok(Replace(None));
                         }
                         _ => self.edit_ime(&mut d.path, k),

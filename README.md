@@ -49,6 +49,15 @@ $ xlsx set budget.xlsx 예산!B2 1500 -o out.xlsx
   요약!B2  4400 → 4950
 ```
 
+`xlsx audit budget.xlsx` lists cell errors, numbers shown as `#` or rounded, wrapped text cut off by its
+row, leftover placeholders (`{{…}}`, `<TODO>`, `lorem ipsum`), unnamed chart series, and characters no
+font covers. It reads the saved values and never recalculates or saves.
+
+On a machine without suitable fonts, install them or pass a directory of font files with
+`--font-dir DIR` after the command, such as `xlsx mcp --font-dir ~/fonts`, or set
+`BITEFOUNDRY_FONT_DIR`. Pages with characters that no font covers are still rendered, with one
+`missing_glyphs` entry in `warnings`.
+
 Every failure exits `1`. With `--json`, errors are printed to stdout as
 `{"ok": false, "error": {"code": ..., "message": ...}}`.
 
@@ -94,7 +103,7 @@ Seven tools, with every other operation one `xlsx_help` call away:
 | :--- | :--- |
 | `xlsx_help` | List all ops, or get the schema and a callable example of one (`{"op":"sheet","action":"rename"}`) |
 | `xlsx_get` | Read a cell or range (`mode`: `"values"` \| `"formulas"`, `@Coord` resume pagination) |
-| `xlsx_inspect` | `info`, `list_sheets`, `list_names`, `list_comments`, `list_charts`, `list_rules`, `find`, `inspect`, `trace`, `errors`, `functions`, `page_preview`, `search` |
+| `xlsx_inspect` | `info`, `list_sheets`, `list_names`, `list_comments`, `list_charts`, `list_rules`, `find`, `inspect`, `trace`, `errors`, `audit`, `functions`, `page_preview`, `search` |
 | `xlsx_new` | Create a blank workbook |
 | `xlsx_edit` | One atomic batch of `set`, `clear`, `format`, `copy`, `fill`, `rows`, `columns`, `merge`, `freeze`, `sheet`, `name`, `sort`, `filter`, `replace`, `conditional_format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `protection`, `page_setup`; or `import_csv`, `recalc` or `index` on its own |
 | `xlsx_export` | `pdf`, `png`, `csv`, `tsv` or `md` to a new file |
@@ -113,6 +122,10 @@ Seven tools, with every other operation one `xlsx_help` call away:
 
 String values are stored as text unless `formula` is `true`. If an op fails, nothing is saved and the
 error's `op_index` (counted from 0) names it. Saving `.xlsm` as `.xlsx` requires `allow_macro_loss: true`.
+
+`page_preview` returns page metadata. Add `"inline_image": true` for PNG images of `page` or `pages`, or
+`"grid": "auto"` (or a column count) for one contact sheet; `dpi` defaults to 150 and nothing is written
+to disk. `xlsx_export` with `"format": "png"` and `grid` saves the contact sheet as one new file.
 
 With `--read-only`, only `xlsx_help`, `xlsx_get` and `xlsx_inspect` are listed and callable. With `--root`, every `path` / `output_path` / `source_path` / `dir` is resolved inside that directory; symlinks, reparse points, and escaping paths are refused. Destructive merges, non-empty sheet deletions, and `xlsx_print` require explicit `confirm: true`.
 

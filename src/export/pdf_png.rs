@@ -5,9 +5,14 @@ use super::{
     scene::{check_rgba_cap, ChartDrawOp::*, ChartTextAlign},
     target, PathScope,
 };
+use crate::fonts::{self, GlyphWarning, MissingGlyphs};
 use crate::ops::session::fill_color;
 use crate::studio::{popovers::measure_mdw, print_preview::color};
 use anyhow::{ensure, Context, Result};
+use bitefoundry_media::{
+    encode_banded_png_rgba, encode_contact_sheet_streaming, ContactSheetLayout,
+    ContactSheetOptions, GridCols, DEFAULT_BAND_BUDGET_BYTES,
+};
 use bitefoundry_pixel_ui::MAX_SURFACE_RGBA_BYTES;
 use bitefoundry_xlsx::{
     col_to_letters, BorderLineStyle, HorizontalAlign, NormalFontSpec, ResolvedStyle, VerticalAlign,
@@ -55,7 +60,7 @@ fn embeddable(data: &[u8], index: u32) -> bool {
 // Filter the database before *any* shaping, including MDW and implicit fallback.
 // Rebuild FontSystem so no fallback/cache entry points to an excluded face.
 fn print_fonts() -> FontSystem {
-    let (locale, mut db) = FontSystem::new().into_locale_and_db();
+    let (locale, mut db) = fonts::system().into_locale_and_db();
     let excluded: Vec<_> = db
         .faces()
         .filter(|f| db.with_face_data(f.id, embeddable) != Some(true))
@@ -68,15 +73,77 @@ fn print_fonts() -> FontSystem {
 }
 thread_local! {
     static FONTS: RefCell<(FontSystem,SwashCache)> = RefCell::new((print_fonts(),SwashCache::new()));
+    static MISSING: RefCell<MissingGlyphs> = RefCell::default();
+}
+/// Runs one export, preview or print and reports the characters it had no glyph for.
+pub fn with_glyph_warning<T>(
+    render: impl FnOnce() -> Result<T>,
+) -> Result<(T, Option<GlyphWarning>)> {
+    MISSING.take();
+    let out = render()?;
+    Ok((out, MISSING.take().warning()))
+}
+/// Fails without a single usable print font, before anything is drawn.
+pub(crate) fn require_fonts() -> Result<()> {
+    FONTS.with_borrow(|(fonts, _)| fonts::ensure_usable(fonts))
 }
 pub(super) fn measure_digit(spec: NormalFontSpec) -> f64 {
     FONTS.with_borrow_mut(|(fonts, _)| measure_mdw(fonts, &spec).max(1.))
+}
+
+/// The laid out text and its height, wrapped to `width` when the cell style says so.
+fn shape(
+    fonts: &mut FontSystem,
+    text: &str,
+    style: Option<&ResolvedStyle>,
+    width: f32,
+    size: f32,
+) -> (Buffer, f32) {
+    let mut attrs = Attrs::new();
+    let mut buf = Buffer::new_empty(Metrics::new(size, size * 1.15));
+    buf.set_wrap(Wrap::None);
+    if let Some(s) = style {
+        if !s.font.name.is_empty() {
+            attrs = attrs.family(Family::Name(&s.font.name))
+        }
+        if s.font.bold {
+            attrs = attrs.weight(Weight::BOLD)
+        }
+        if s.font.italic {
+            attrs = attrs.style(Style::Italic)
+        }
+        if s.alignment.wrap_text {
+            buf.set_size(Some((width - size * 0.3).max(1.)), None);
+            buf.set_wrap(Wrap::WordOrGlyph)
+        }
+    }
+    buf.set_text(text, &attrs, Shaping::Advanced, None);
+    buf.shape_until_scroll(fonts, false);
+    let height = buf.layout_runs().map(|l| l.line_height).sum();
+    (buf, height)
+}
+pub(crate) fn font_size(s: &ResolvedStyle) -> f32 {
+    if s.font.size_pt > 0. {
+        s.font.size_pt as f32
+    } else {
+        11.
+    }
+}
+/// Height in points of a cell's text, laid out as a printed page would.
+pub(crate) fn text_height(text: &str, s: &ResolvedStyle, width: f32) -> f32 {
+    FONTS.with_borrow_mut(|(fonts, _)| shape(fonts, text, Some(s), width, font_size(s)).1)
+}
+/// Shapes the text of a page, so that `with_glyph_warning` sees what it is missing.
+pub(crate) fn shape_page(page: &PageScene) -> Result<()> {
+    Sink::Shape.page(page)
 }
 
 type Cache = HashMap<(fontdb::ID, u16), Font>;
 enum Sink<'a, 'b> {
     Pdf(&'a mut Surface<'b>, &'a mut Cache),
     Raster(&'a mut Pixmap, Transform, Option<sk::Mask>),
+    /// Shapes every text to find missing glyphs and draws nothing.
+    Shape,
 }
 
 fn pdf_path(path: &sk::Path) -> kg::Path {
@@ -103,6 +170,7 @@ fn fill([r, g, b, a]: Rgba) -> Fill {
 impl Sink<'_, '_> {
     fn path(&mut self, p: &sk::Path, ink: Rgba, width: Option<f32>, dash: &[f32]) {
         match self {
+            Self::Shape => {}
             Self::Pdf(s, _) => {
                 let f = fill(ink);
                 if let Some(width) = width {
@@ -156,6 +224,7 @@ impl Sink<'_, '_> {
         swash: &mut SwashCache,
     ) -> Result<()> {
         match self {
+            Self::Shape => {}
             Self::Pdf(s, cache) => {
                 s.push_clip_path(
                     &pdf_path(&PathBuilder::from_rect(clip)),
@@ -261,33 +330,26 @@ impl Sink<'_, '_> {
         if text.is_empty() || size <= 0. || !size.is_finite() {
             return Ok(());
         }
+        require_fonts()?;
+        // Every band draws the whole page, so only its first one counts missing glyphs.
+        let first_band = match self {
+            Self::Pdf(..) | Self::Shape => true,
+            Self::Raster(_, t, _) => t.ty == 0.,
+        };
         FONTS.with_borrow_mut(|(fonts, swash)| {
-            ensure!(
-                fonts.db().faces().next().is_some(),
-                "no embeddable system fonts available"
-            );
-            let mut attrs = Attrs::new();
-            let mut buf = Buffer::new_empty(Metrics::new(size, size * 1.15));
-            buf.set_wrap(Wrap::None);
-            if let Layout::Cell(s, _) = layout {
-                if !s.font.name.is_empty() {
-                    attrs = attrs.family(Family::Name(&s.font.name))
-                }
-                if s.font.bold {
-                    attrs = attrs.weight(Weight::BOLD)
-                }
-                if s.font.italic {
-                    attrs = attrs.style(Style::Italic)
-                }
-                if s.alignment.wrap_text {
-                    buf.set_size(Some((rect.width() - size * 0.3).max(1.)), None);
-                    buf.set_wrap(Wrap::WordOrGlyph)
-                }
-            }
-            buf.set_text(text, &attrs, Shaping::Advanced, None);
-            buf.shape_until_scroll(fonts, false);
-            let height = buf.layout_runs().map(|l| l.line_height).sum::<f32>();
+            let style = match layout {
+                Layout::Cell(s, _) => Some(s),
+                Layout::Label(..) => None,
+            };
+            let (buf, height) = shape(fonts, text, style, rect.width(), size);
             for run in buf.layout_runs() {
+                if first_band {
+                    let font = match layout {
+                        Layout::Cell(s, _) => s.font.name.as_str(),
+                        Layout::Label(..) => "",
+                    };
+                    MISSING.with_borrow_mut(|m| m.add(&run, font));
+                }
                 let w = run.line_w;
                 let (x, y) = match layout {
                     Layout::Label(x, y, a) => (
@@ -382,6 +444,7 @@ impl Sink<'_, '_> {
                 m.fill_path(&clip, sk::FillRule::Winding, false, *t);
                 *mask = Some(m)
             }
+            Self::Shape => {}
         }
         let (x, y) = (c.rect_pt.x(), c.rect_pt.y());
         for op in &c.scene.ops {
@@ -505,6 +568,7 @@ impl Sink<'_, '_> {
         match self {
             Self::Pdf(s, _) => s.pop(),
             Self::Raster(_, _, m) => *m = None,
+            Self::Shape => {}
         }
         Ok(())
     }
@@ -620,12 +684,7 @@ impl Sink<'_, '_> {
                 .or(s.font.color.as_ref())
                 .and_then(color)
                 .unwrap_or(BLACK);
-            let size = if s.font.size_pt > 0. {
-                s.font.size_pt as f32
-            } else {
-                11.
-            };
-            let size = size * scale;
+            let size = font_size(s) * scale;
             let turn = match s.alignment.text_rotation {
                 n @ 1..=90 => -(n as f32),
                 n @ 91..=180 => (n - 90) as f32,
@@ -774,6 +833,75 @@ pub fn write_png(page: &PageScene, dpi: f64, mut out: impl Write) -> Result<()> 
         stream.finish()?;
         writer.finish()?;
     }
+    Ok(())
+}
+
+/// One page as a PNG in memory.
+pub fn page_png(page: &PageScene, dpi: f64) -> Result<Vec<u8>> {
+    let (w, h) = dimensions(page, dpi)?;
+    encode_banded_png_rgba(w, h, DEFAULT_BAND_BUDGET_BYTES, |y, rows, rgba| {
+        rgba.copy_from_slice(band(page, dpi, w, y, rows)?.data());
+        Ok(())
+    })
+}
+
+/// `pages`, in that order, on one contact sheet PNG in memory.
+pub fn grid_png(plan: &PagePlan<'_>, pages: &[usize], dpi: f64, cols: GridCols) -> Result<Vec<u8>> {
+    let mut sizes = Vec::new();
+    for &i in pages {
+        sizes.push(dimensions(&plan.page(i)?, dpi)?);
+    }
+    let cell_w = sizes.iter().map(|s| s.0).max().unwrap_or(0);
+    let cell_h = sizes.iter().map(|s| s.1).max().unwrap_or(0);
+    let options = ContactSheetOptions::default();
+    let layout = ContactSheetLayout::new(pages.len(), cell_w, cell_h, cols, &options)?;
+    let labels: Vec<_> = pages.iter().map(|i| format!("Page {}", i + 1)).collect();
+    // A page stays laid out only while the bands cross it.
+    let mut scenes: Vec<Option<PageScene>> = pages.iter().map(|_| None).collect();
+    encode_contact_sheet_streaming(
+        &layout,
+        &labels,
+        DEFAULT_BAND_BUDGET_BYTES,
+        |tile, y, rows, rgba| {
+            let (w, h) = sizes[tile];
+            let (left, top) = ((cell_w - w) / 2, (cell_h - h) / 2);
+            let (from, to) = (y.max(top), (y + rows).min(top + h));
+            if from < to {
+                let scene = match &mut scenes[tile] {
+                    Some(scene) => scene,
+                    empty => empty.insert(plan.page(pages[tile])?),
+                };
+                let pix = band(scene, dpi, w, from - top, to - from)?;
+                let (cell, row, left) = (cell_w as usize * 4, w as usize * 4, left as usize * 4);
+                let cells = rgba.chunks_exact_mut(cell).skip((from - y) as usize);
+                for (dst, src) in cells.zip(pix.data().chunks_exact(row)) {
+                    dst[left..left + row].copy_from_slice(src);
+                }
+            }
+            if y + rows >= top + h {
+                scenes[tile] = None;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Save `bytes` as a new file; an existing one is never replaced.
+pub fn save_new(plan: &PagePlan<'_>, scope: &PathScope, path: &str, bytes: &[u8]) -> Result<()> {
+    let dst = target(scope, plan.book, path, false)?;
+    let lock = dst.write_lock();
+    let _guard = lock
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("export in progress"))?;
+    let dir = dst.raw_path.parent().context("missing output directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    ensure!(
+        target(scope, plan.book, path, false)?.canonical == dst.canonical,
+        "output changed during export"
+    );
+    tmp.persist_noclobber(&dst.raw_path)?;
     Ok(())
 }
 

@@ -3754,6 +3754,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "axum",
+ "base64",
  "bitefoundry-html",
  "bitefoundry-mcp",
  "bitefoundry-media",

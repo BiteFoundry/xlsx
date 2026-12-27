@@ -8,12 +8,14 @@ use crate::{
         catalog::{legacy_name, CATALOG, INSTRUCTIONS, MCP_TOOLS},
         schemas::Method,
     },
+    audit,
     ops::{self, OpsError, PathScope},
 };
 use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bitefoundry_mcp::{
     invalid_op_params_error, op_failed_error, run_stdio, BoxFuture, McpError, McpHandler,
-    McpServerConfig, McpToolDef, OpCatalog, OpMode, OpSpec, ToolCallOutput,
+    McpServerConfig, McpToolDef, OpCatalog, OpMode, OpSpec, ToolCallOutput, ToolCallResponse,
     DEFAULT_MAX_OUTPUT_CHARS,
 };
 use serde_json::{json, Value};
@@ -51,22 +53,31 @@ impl McpHandler for XlsxMcp {
         name: &'a str,
         raw: Value,
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
+        Box::pin(async move { Ok(self.call_tool_response(name, raw).await?.into_output()) })
+    }
+
+    fn call_tool_response<'a>(
+        &'a self,
+        name: &'a str,
+        raw: Value,
+    ) -> BoxFuture<'a, Result<ToolCallResponse, McpError>> {
         Box::pin(async move {
             let scope = self.scope.clone();
             let max = self.max_output_chars;
             let name = name.to_owned();
             tokio::task::spawn_blocking(move || {
                 // Failures are finished tool outputs on both sides.
-                let (Ok(output) | Err(output)) = match name.as_str() {
-                    "xlsx_help" => help(&raw),
+                let reply = match name.as_str() {
+                    "xlsx_help" => help(&raw).map(Into::into),
                     "xlsx_inspect" => inspect(&scope, &raw, max),
-                    "xlsx_edit" => edit(&scope, raw, max),
-                    "xlsx_get" | "xlsx_new" | "xlsx_export" | "xlsx_print" => {
-                        single(&scope, &name["xlsx_".len()..], &raw, max)
+                    "xlsx_edit" => edit(&scope, raw, max).map(Into::into),
+                    "xlsx_export" => export(&scope, &raw, max),
+                    "xlsx_get" | "xlsx_new" | "xlsx_print" => {
+                        single(&scope, &name["xlsx_".len()..], &raw, max).map(Into::into)
                     }
                     _ => return Err(McpError::unknown_tool(&name)),
                 };
-                Ok(output)
+                Ok(reply.unwrap_or_else(Into::into))
             })
             .await
             .map_err(|_| McpError::internal("workbook task failed"))?
@@ -74,7 +85,7 @@ impl McpHandler for XlsxMcp {
     }
 }
 
-type Reply = std::result::Result<ToolCallOutput, ToolCallOutput>;
+type Reply<T = ToolCallOutput> = std::result::Result<T, ToolCallOutput>;
 
 fn help(args: &Value) -> Reply {
     let field = |k: &str| match &args[k] {
@@ -95,14 +106,54 @@ fn help(args: &Value) -> Reply {
 }
 
 fn single(scope: &PathScope, op: &str, args: &Value, max: usize) -> Reply {
-    api::validate(op, args, false).map_err(|e| {
-        let hint = format!("Match the input schema of xlsx_{op}.");
-        invalid_op_params_error(None, op, None, e.to_string(), hint, None)
-    })?;
+    check(op, args)?;
     api::execute(scope, op, args, max).map_err(|e| failed(None, op, None, &e))
 }
 
-fn inspect(scope: &PathScope, args: &Value, max: usize) -> Reply {
+fn check(op: &str, args: &Value) -> Reply<()> {
+    let hint = format!("Match the input schema of xlsx_{op}.");
+    api::validate(op, args, false)
+        .map(|_| ())
+        .map_err(|e| invalid_op_params_error(None, op, None, e.to_string(), hint, None))
+}
+
+/// `grid` and `inline_image` belong to MCP; the other fields are those of the CLI and HTTP.
+fn export(scope: &PathScope, args: &Value, max: usize) -> Reply<ToolCallResponse> {
+    let mut shared = args.clone();
+    let inline = shared.as_object_mut().and_then(|map| {
+        map.remove("grid");
+        map.remove("inline_image")
+    });
+    if inline.is_some_and(|v| !v.is_boolean()) {
+        let hint = "Match the input schema of xlsx_export.";
+        let message = "inline_image must be a boolean";
+        return Err(invalid_op_params_error(
+            None, "export", None, message, hint, None,
+        ));
+    }
+    check("export", &shared)?;
+    paged(scope, Method::Write, "export", args, max)
+}
+
+/// Runs a page op and attaches its images.
+fn paged(
+    scope: &PathScope,
+    method: Method,
+    name: &str,
+    args: &Value,
+    max: usize,
+) -> Reply<ToolCallResponse> {
+    let path = args["path"].as_str().unwrap_or_default();
+    let (output, images) = (scope.resolve(path))
+        .and_then(|path| ops::write::pages(scope, name, args, &path))
+        .and_then(|(v, images)| Ok((api::render(method, name, v, max)?, images)))
+        .map_err(|e| failed(None, &name.replace('-', "_"), None, &e))?;
+    Ok(images.iter().fold(output.into(), |out, png| {
+        ToolCallResponse::with_image(out, "image/png", STANDARD.encode(png))
+    }))
+}
+
+fn inspect(scope: &PathScope, args: &Value, max: usize) -> Reply<ToolCallResponse> {
     let op = &CATALOG.validate_inspect_request(args)?.op;
     let mut body = args["params"].as_object().cloned().unwrap_or_default();
     for key in ["path", "dir"] {
@@ -110,8 +161,15 @@ fn inspect(scope: &PathScope, args: &Value, max: usize) -> Reply {
             body.insert(key.into(), value.clone());
         }
     }
-    api::execute(scope, &legacy_name(op), &Value::Object(body), max)
-        .map_err(|e| failed(None, op, None, &e))
+    let (name, body) = (legacy_name(op), Value::Object(body));
+    match op.as_str() {
+        "page_preview" => return paged(scope, Method::Read, &name, &body, max),
+        "audit" => (audit::report(scope, &body, max))
+            .and_then(|v| api::render(Method::Read, &name, v, max)),
+        _ => api::execute(scope, &name, &body, max),
+    }
+    .map(Into::into)
+    .map_err(|e| failed(None, op, None, &e))
 }
 
 fn edit(scope: &PathScope, mut args: Value, max: usize) -> Reply {
