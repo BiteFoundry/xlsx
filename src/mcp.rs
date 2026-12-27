@@ -184,6 +184,8 @@ fn inspect(scope: &PathScope, args: &Value, max: usize) -> Reply<ToolCallRespons
         }
         "audit" => (audit::report(scope, &body, max))
             .and_then(|v| api::render(Method::Read, &name, v, max)),
+        "raw" | "validate" | "table" | "query" => (ops::read::package(scope, op, &body, max))
+            .and_then(|v| api::render(Method::Read, &name, v, max)),
         _ => api::execute(scope, &name, &body, max),
     }
     .map(Into::into)

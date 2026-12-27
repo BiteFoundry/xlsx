@@ -14,6 +14,7 @@ use crate::{
         rules_ui::ValidationEditor,
     },
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bitefoundry_media::GridCols;
 use bitefoundry_xlsx::{XlsxEdit as E, *};
 use serde_json::{json, Value};
@@ -81,7 +82,7 @@ pub(crate) fn run(scope: &PathScope, name: &str, a: &Value) -> Result<Value> {
         if name == "recalc" {
             return Ok(recalculate(wb, opts)?);
         }
-        let edits = plan_edits(scope, wb, path, name, a, &mut result, None)?;
+        let edits = plan_edits(scope, wb, name, a, &mut result, None)?;
         let (bytes, outcome) = if defer {
             wb.apply_edits_deferred_bytes(&edits, opts)?
         } else {
@@ -121,7 +122,7 @@ pub(crate) fn run_ops(
                 // It writes no formula, so a failure is always about the file.
                 return recalculate(wb, opts).map_err(|e| SessionError::from(e).into());
             }
-            let edits = plan_edits(scope, wb, path, name, a, &mut result, Some(&mut blame))?;
+            let edits = plan_edits(scope, wb, name, a, &mut result, Some(&mut blame))?;
             let mut copy = wb.duplicate()?;
             let mut trace = EditTrace::default();
             let applied =
@@ -204,21 +205,52 @@ fn operation(item: &Value) -> Result<(&str, Value)> {
     Ok((string(item, "op")?, body))
 }
 
+/// Ops only the MCP catalog has, which also validates them.
+const MCP_OPS: [&str; 5] = ["raw-set", "add-part", "set-range", "table", "shift-cells"];
+
+/// The workbook after `edits` for planning alone: values are not validated where they are now.
+fn staged(
+    wb: &XlsxWorkbook,
+    edits: &[XlsxEdit],
+    defer: bool,
+    opts: EditOptions,
+    blame: Option<&mut Blame>,
+) -> Result<WorkbookSession> {
+    let error = match wb.staged_view(edits, defer, opts) {
+        Ok(view) => return Ok(WorkbookSession::load(view, None, None)?),
+        Err(e) => SessionError::from(e),
+    };
+    // Applying the batch fails at the same edit, with the trace that names its op.
+    let mut trace = EditTrace::default();
+    let done = session::apply_traced(&mut wb.duplicate()?, edits, opts, defer, &mut trace);
+    if let Some(blame) = blame {
+        blame.restart();
+        blame.settle(wb, edits, 0, trace, done)?;
+    } else {
+        done?;
+    }
+    Err(error.into())
+}
+
 // Keep consecutive set/clear items on the fast path. Advance a private session only
 // at structural or snapshot-dependent boundaries. The original is saved once.
 pub(super) fn plan_edits(
     scope: &PathScope,
     wb: &XlsxWorkbook,
-    path: &Path,
     name: &str,
     a: &Value,
     result: &mut Value,
     mut blame: Option<&mut Blame>,
 ) -> Result<Vec<XlsxEdit>> {
     let opts = options(a);
-    let mut session = None;
+    let defer = flag(a, "defer");
+    let mut session: Option<WorkbookSession> = None;
+    // Whether `session` is a staged view, without the results of the edits it has.
+    let mut viewing = false;
     let mut applied = 0;
     let mut edits = vec![];
+    // The position of the first edit of each op.
+    let mut starts = vec![];
     let mut structural = false;
     let batch = name == "edit";
     let items = if batch {
@@ -227,22 +259,37 @@ pub(super) fn plan_edits(
         std::slice::from_ref(a)
     };
     for (i, item) in items.iter().enumerate() {
+        starts.push(edits.len());
         let mut step = || -> Result<()> {
             let op = if batch { string(item, "op")? } else { name };
             let simple = batch && matches!(op, "set" | "clear");
             if !simple || structural {
-                if session.is_none() {
-                    let mut s = WorkbookSession::open(&scope.resolve_path(path)?)?;
+                // A later sort can still move the inputs, so plan up to it without validating
+                // them. Only these ops read results, which a view does not have.
+                let reads_results =
+                    matches!(op, "copy" | "fill" | "replace") || item["action"] == "autofit";
+                let view = !reads_results && items[i..].iter().any(|v| v["op"] == "sort");
+                // Raw edits name an added part by its position in the whole batch.
+                let whole = edits.iter().any(|e| matches!(e, E::AddPart(_)));
+                if session.is_none() || viewing && !view || whole && applied < edits.len() {
+                    let mut s = WorkbookSession::load(wb.duplicate()?, None, None)?;
                     s.trace = blame.as_ref().map(|_| EditTrace::default());
-                    if s.workbook().source_bytes() != wb.source_bytes() {
-                        return Err(super::changed());
+                    if let Some(blame) = &mut blame {
+                        blame.restart();
                     }
                     session = Some(s);
+                    viewing = false;
+                    applied = 0;
+                }
+                if view && applied < edits.len() {
+                    session = Some(staged(wb, &edits, defer, opts, blame.as_deref_mut())?);
+                    viewing = true;
+                    applied = edits.len();
                 }
                 let book = session.as_mut().unwrap();
                 if applied < edits.len() {
                     let at = book.position.clone();
-                    let done = if flag(a, "defer") {
+                    let done = if defer {
                         book.apply_edits_deferred(&edits[applied..], opts, at)
                     } else {
                         book.apply_edits(&edits[applied..], opts, at)
@@ -267,7 +314,9 @@ pub(super) fn plan_edits(
             } else {
                 let body = if batch {
                     let body = operation(item)?.1;
-                    validate(op, &body, true)?;
+                    if blame.is_none() || !MCP_OPS.contains(&op) {
+                        validate(op, &body, true)?;
+                    }
                     body
                 } else {
                     item.clone()
@@ -276,6 +325,18 @@ pub(super) fn plan_edits(
                 // MCP takes consent from the op itself only.
                 let confirmed = flag(&body, "confirm") || blame.is_none() && flag(a, "confirm");
                 let mut planned = plan(scope, book, op, &body, confirmed, result)?;
+                for edit in &mut planned {
+                    if let E::RawSet(RawSet {
+                        attr_value_from_op: Some(from),
+                        ..
+                    }) = edit
+                    {
+                        if *from >= i || items[*from]["op"] != "add-part" {
+                            return Err(bad("attr_value_from_op must name an earlier add_part op"));
+                        }
+                        *from = starts[*from];
+                    }
+                }
                 if let Some(blame) = &mut blame {
                     blame.record_copies(book.workbook(), edits.len(), &mut planned)?;
                 }
@@ -295,6 +356,62 @@ pub(super) fn plan_edits(
         }
     }
     Ok(edits)
+}
+
+/// A style patch in the engine's form: null clears a field and a plain value sets it.
+fn style_patch(patch: &Value) -> Result<Value> {
+    let mut patch = patch.clone();
+    for (k, v) in patch.as_object_mut().unwrap() {
+        if v.is_null() {
+            *v = json!("Clear")
+        } else if v.get("Set").is_none() && *v != "Keep" && *v != "Clear" {
+            *v = json!({"Set":v})
+        }
+        if let (Some(c), "font_color" | "fill_color") = (v.get_mut("Set"), k.as_str()) {
+            *c = json!(argb(c)?)
+        }
+    }
+    Ok(patch)
+}
+
+/// The range in `a[key]`, on the sheet it names or else on `a["sheet"]`.
+fn place(wb: &XlsxWorkbook, a: &Value, key: &str) -> Result<(u32, CellRange)> {
+    let address = string(a, key)?;
+    let Some(name) = a["sheet"].as_str() else {
+        return locate(wb, address);
+    };
+    let t = SheetTarget::parse(address, Some(name))?;
+    if t.sheet != name {
+        return Err(bad(format!("{key} is not on sheet {name}")));
+    }
+    Ok((sheet(wb, name)?.sheet_id, t.range))
+}
+
+fn table(wb: &XlsxWorkbook, a: &Value) -> Result<TableEdit> {
+    let (op, name) = (string(a, "op")?, string(a, "name")?);
+    let mut fields = picked(
+        a,
+        "name new_name columns has_header auto_filter totals_row totals_functions style",
+    );
+    let mut a = a.clone();
+    if op != "add" {
+        let found = (wb.tables().into_iter())
+            .find(|t| t.name.to_lowercase() == name.to_lowercase())
+            .ok_or_else(|| bad(format!("no table is named {name}")))?;
+        if a["sheet"].as_str().is_some_and(|s| s != found.sheet) {
+            return Err(bad(format!("table {name} is on sheet {}", found.sheet)));
+        }
+        a["sheet"] = json!(found.sheet);
+    }
+    if matches!(op, "add" | "resize") {
+        let (sheet_id, range) = place(wb, &a, "range")?;
+        fields["range"] = json!(range);
+        if op == "add" {
+            fields["sheet_id"] = json!(sheet_id);
+        }
+    }
+    let kind = variant(op);
+    decode(&json!({ kind.as_str().unwrap(): fields }))
 }
 
 fn one_based(v: &Value) -> Result<u32> {
@@ -353,17 +470,7 @@ fn plan(
             kind: decode(&a["kind"])?,
         },
         "format" => {
-            let mut patch = a["patch"].clone();
-            for (k, v) in patch.as_object_mut().unwrap() {
-                if v.is_null() {
-                    *v = json!("Clear")
-                } else if v.get("Set").is_none() && *v != "Keep" && *v != "Clear" {
-                    *v = json!({"Set":v})
-                }
-                if let (Some(c), "font_color" | "fill_color") = (v.get_mut("Set"), k.as_str()) {
-                    *c = json!(argb(c)?)
-                }
-            }
+            let patch = style_patch(&a["patch"])?;
             result["patch"] = patch.clone();
             result["count"] = json!(range.cell_count());
             E::Format {
@@ -371,6 +478,50 @@ fn plan(
                 range,
                 patch: decode(&patch)?,
             }
+        }
+        "set-range" => {
+            let (sheet_id, range) = locate(wb, string(a, "start")?)?;
+            if !range.is_single() {
+                return Err(bad("start must be a single cell"));
+            }
+            E::SetRange {
+                sheet_id,
+                start: range.start,
+                rows: decode(&a["rows"])?,
+                parse_formulas: flag(a, "parse_formulas"),
+                style_patch: (a.get("style_patch"))
+                    .map(|p| decode(&style_patch(p)?))
+                    .transpose()?,
+            }
+        }
+        "shift-cells" => {
+            let (sheet_id, address) = place(wb, a, "address")?;
+            E::ShiftCells {
+                sheet_id,
+                address,
+                direction: decode(&a["direction"])?,
+            }
+        }
+        "table" => E::Table(table(wb, a)?),
+        "add-part" => {
+            let text = |k| string(a, k).map(str::to_owned);
+            E::AddPart(AddPart {
+                parent_part: text("parent_part")?,
+                part_path: text("part_path")?,
+                content_type: text("content_type")?,
+                rel_type: text("rel_type")?,
+                bytes: STANDARD
+                    .decode(string(a, "bytes_base64")?)
+                    .map_err(|e| bad(format!("bytes_base64 is not valid base64: {e}")))?,
+            })
+        }
+        "raw-set" => {
+            let mut set = picked(
+                a,
+                "part_path xpath xml_fragment attr_name attr_value attr_value_from_op",
+            );
+            set["action"] = json!(op);
+            E::RawSet(decode(&set)?)
         }
         "copy" | "fill" => return transfer(book, tab, range, name, a, result),
         "rows" | "columns" => return axis(book, sheet_id, range, name, a),
@@ -689,7 +840,7 @@ fn plan(
 }
 
 /// The listed keys `a` has, including explicit nulls.
-fn picked(a: &Value, keys: &str) -> Value {
+pub(super) fn picked(a: &Value, keys: &str) -> Value {
     let mut out = json!({});
     for k in keys.split_whitespace() {
         if let Some(v) = a.get(k) {

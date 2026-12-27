@@ -106,6 +106,65 @@ pub(crate) fn run_local_search(scope: &PathScope, a: &Value, max: usize) -> anyh
     Ok(result)
 }
 
+/// The inspect ops only the MCP catalog has, which also validates them.
+pub(crate) fn package(scope: &PathScope, op: &str, a: &Value, max: usize) -> Result<Value> {
+    let path = scope.resolve(string(a, "path")?)?;
+    if op == "validate" {
+        // Not opened as a workbook, so that a broken package is reported too.
+        return Ok(json!(bitefoundry_xlsx::validate(&std::fs::read(&path)?)));
+    }
+    let wb = open(&path)?;
+    let number = |k: &str| a[k].as_u64().map(|n| n as usize);
+    let offset = number("offset").unwrap_or_default();
+    if op == "raw" {
+        let part = string(a, "part_path")?;
+        let mut limit = number("limit").unwrap_or(max).min(max);
+        loop {
+            let raw = json!(wb.raw_xml(part, a["xpath"].as_str(), Some(offset), Some(limit))?);
+            let size = raw.to_string().chars().count();
+            if size <= max {
+                return Ok(raw);
+            }
+            // Escaped quotes and the other fields take room too.
+            limit = (limit * max / size).min(limit.saturating_sub(1));
+            if limit == 0 {
+                return Err(crate::api::minimum(size));
+            }
+        }
+    }
+    if op == "table" {
+        let tables = wb.tables();
+        let total = tables.len();
+        let items = tables.into_iter().skip(offset).map(|t| {
+            let range = super::range_a1(t.range);
+            let mut item = json!(t);
+            item["range"] = json!(range);
+            item
+        });
+        return page(json!({}), "tables", items, offset, total, max);
+    }
+    let found = wb.query_workbook(&decode(&super::write::picked(
+        a,
+        "query sheet header_row limit offset",
+    ))?)?;
+    let items = found.matches.into_iter().map(|m| {
+        let cells = m.cells.into_iter().map(|c| super::CellView {
+            coord: c.coord,
+            address: c.coord.to_a1(),
+            value: c.value,
+            display: c.display,
+            formula: c.formula,
+        });
+        json!({"sheet":m.sheet,"address":m.address,"cells":cells.collect::<Vec<_>>()})
+    });
+    let mut result = page(json!({}), "matches", items, offset, found.total, max)?;
+    if result["matches"] == json!([]) {
+        // The next page would be this one again.
+        result["next_offset"] = Value::Null;
+    }
+    Ok(result)
+}
+
 pub(crate) fn run(scope: &PathScope, name: &str, a: &Value, max: usize) -> Result<Value> {
     let offset = a["offset"].as_u64().unwrap_or_default() as usize;
     let list = |base, key, items: Vec<Value>| {
