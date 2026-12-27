@@ -8,14 +8,10 @@ use bitefoundry_serve::studio_bridge::{
 use bitefoundry_xlsx::SheetGridData;
 use kit::{ToastLevel, ToastQueue};
 use serde_json::json;
-use std::{
-    collections::{BTreeSet, VecDeque},
-    path::Path,
-    sync::PoisonError,
-};
+use std::{collections::VecDeque, path::Path, sync::PoisonError};
 
 // The keys come first: a narrow status line cuts the end.
-const CONFLICT: &str = "[R] Reload / [K] Keep my edits · File changed on disk";
+const CONFLICT: &str = "[Alt+R] Reload · [Alt+K] Keep · File changed on disk";
 
 #[derive(Default)]
 pub(in crate::studio) struct Live {
@@ -32,12 +28,30 @@ pub(in crate::studio) struct Live {
     pub(in crate::studio) check: bool,
     /// The file holds a version that is neither loaded nor dismissed.
     changed: bool,
-    /// That version did not load; [R] or another change tries again.
+    /// That version did not load; [Alt+R], a goto or another change tries again.
     failed: bool,
     pub(in crate::studio) gotos: VecDeque<GotoRequest>,
-    /// A goto that moved the view and waits for a frame that shows its target, and whether the
-    /// view was already scrolled a second time for it.
-    landing: Option<(GotoRequest, bool)>,
+    landing: Option<Landing>,
+}
+
+/// A goto that moved the view and waits for a frame that shows its target.
+struct Landing {
+    request: GotoRequest,
+    /// Where to return if no frame does.
+    before: Place,
+    /// The view was already scrolled a second time.
+    scrolled: bool,
+}
+
+/// All that a goto moves.
+struct Place {
+    position: SessionPosition,
+    view: SheetViewState,
+    sheets: BTreeMap<u32, SheetViewState>,
+    focus: FocusArea,
+    drawer: Option<DrawerState>,
+    chart: Option<String>,
+    fill: Option<(CellRange, CellRange)>,
 }
 
 impl Live {
@@ -293,10 +307,10 @@ impl StudioApp {
         Ok(())
     }
 
-    /// Runs a lone R or K while the conflict message shows. In a burst they are typed text.
+    /// Runs Alt+R or Alt+K while the conflict message shows. Plain letters are typed text.
     pub(super) fn conflict_key(&mut self, key: KeyEvent) -> bool {
         let offered = matches!(self.live.message(&self.toasts), Some((CONFLICT, _)));
-        if !offered || self.has_active_interaction() {
+        if key.modifiers != Mods::ALT || !offered || self.has_active_interaction() {
             return false;
         }
         match kit::normalize_ime_key(key).code {
@@ -381,16 +395,43 @@ impl StudioApp {
             // It may have expired while a new version of the file was loading.
             Ok(_) if !request.is_active() => {}
             Ok((sheet_id, range)) => {
-                let focus = self.ui.focus;
+                let before = self.place();
                 self.jump_to(sheet_id, vec![range]);
-                if focus == FocusArea::Drawer {
-                    self.ui.focus = focus;
+                if before.focus == FocusArea::Drawer {
+                    self.ui.focus = before.focus;
                 }
                 self.drawer_move(0);
-                self.live.landing = Some((request, false));
+                self.live.landing = Some(Landing {
+                    request,
+                    before,
+                    scrolled: false,
+                });
             }
             Err(reason) => request.reject(reason),
         }
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            position: self.session.position.clone(),
+            view: self.ui.view.clone(),
+            sheets: self.input.sheets.clone(),
+            focus: self.ui.focus,
+            drawer: self.ui.drawer,
+            chart: self.ui.selected_chart.clone(),
+            fill: self.input.fill,
+        }
+    }
+
+    fn return_to(&mut self, place: Place) {
+        self.ui.array_ranges = self.session.array_ranges(place.position.active_sheet_id);
+        self.session.position = place.position;
+        self.ui.view = place.view;
+        self.input.sheets = place.sheets;
+        self.ui.focus = place.focus;
+        self.ui.drawer = place.drawer;
+        self.ui.selected_chart = place.chart;
+        self.input.fill = place.fill;
     }
 
     /// Finds `address` in the current version of the file, or tells why the view cannot go there.
@@ -401,12 +442,13 @@ impl StudioApp {
         if self.has_active_interaction() {
             return Err("active_interaction");
         }
+        // The file may have been repaired since a version of it did not load.
         let tracker = self.live.tracker.as_mut();
-        if tracker.is_some_and(|t| t.has_external_change()) {
-            self.live.changed = true;
-            if !self.reload_idle() || self.live.changed {
-                return Err("reload_failed");
-            }
+        self.live.changed = tracker.is_some_and(|t| t.has_external_change());
+        self.live.failed = false;
+        self.reload_idle();
+        if self.live.changed {
+            return Err("reload_failed");
         }
         let SheetTarget { sheet, range } =
             SheetTarget::parse(address, Some(self.sheet_name())).map_err(|_| "invalid_target")?;
@@ -427,39 +469,73 @@ impl StudioApp {
     }
 
     /// Answers a goto once the last frame shows its target. `true` asks for one more frame: the
-    /// view was scrolled by an older frame's rows and columns and missed.
+    /// view was scrolled by an older frame's rows and columns and missed, or it went back.
     pub(in crate::studio) fn confirm_goto(&mut self) -> bool {
-        let Some((request, scrolled)) = self.live.landing.take() else {
+        let Some(landing) = self.live.landing.take() else {
             return false;
         };
-        let view = &mut self.ui.view;
-        let range = view.selection.range;
-        let first = |hidden: &BTreeSet<u32>, first: u32, last: u32| {
-            (first..=last)
-                .find(|i| !hidden.contains(i))
-                .unwrap_or(first)
-        };
-        let row = first(&view.hidden_rows, range.start.row, range.end.row);
-        let col = first(&view.hidden_cols, range.start.col, range.end.col);
-        let shows = |bands: &[AxisBand], at: u32| bands.iter().any(|b| b.0 == at);
-        let (row_shown, col_shown) = (shows(&self.geom.rows, row), shows(&self.geom.cols, col));
-        if row_shown && col_shown {
+        let active = landing.request.is_active();
+        let view = &self.ui.view;
+        let cell = merged(&view.merges, view.selection.active);
+        let row = first_visible(&view.hidden_rows, cell.start.row, cell.end.row);
+        let col = first_visible(&view.hidden_cols, cell.start.col, cell.end.col);
+        let covered = self.drawer_cover();
+        let row_shown = self.geom.rows.iter().any(|b| b.0 == row);
+        let col_shown = (self.geom.cols.iter()).any(|b| b.0 == col && b.1 >= covered);
+        if active && row_shown && col_shown {
+            let range = view.selection.range;
             self.publish_selection();
-            request.accept(json!({ "address": self.sheet_range(range) }));
+            let address = self.sheet_range(range);
+            landing.request.accept(json!({ "address": address }));
             return false;
         }
-        if scrolled {
-            request.reject("not_visible");
-            return false;
-        }
-        if !row_shown {
-            view.top_row = row;
+        if !active || landing.scrolled {
+            self.return_to(landing.before);
+            self.publish_selection();
+            landing.request.reject("not_visible");
+            return true;
         }
         if !col_shown {
-            view.left_col = col;
+            self.ui.view.left_col = self.left_col_beside(col, covered);
+        }
+        if !row_shown {
+            self.ui.view.top_row = row;
         }
         self.session.position = self.position();
-        self.live.landing = Some((request, true));
+        self.live.landing = Some(Landing {
+            scrolled: true,
+            ..landing
+        });
         true
+    }
+
+    /// How much of the grid's left side an open drawer covers, in the units of [`GridGeom::cols`].
+    fn drawer_cover(&self) -> u32 {
+        let layout = StudioLayout::compute(self.area, &self.ui);
+        let cells = layout
+            .drawer_overlay
+            .map_or(0, |d| d.right().saturating_sub(self.geom.area.x));
+        u32::from(cells) * u32::from(self.geom.cell.0)
+    }
+
+    /// The first scrolled column that puts `col` right of what a drawer covers, if one does.
+    fn left_col_beside(&self, col: u32, covered: u32) -> u32 {
+        let geom = &self.geom;
+        let first = self.ui.view.freeze.unwrap_or_default().cols + 1;
+        let frozen = geom.cols.iter().take_while(|b| b.0 < first).last();
+        let gap = covered.saturating_sub(frozen.map_or(geom.header_width, |b| b.2));
+        match &geom.axes {
+            Some((cols, _, scale)) if gap > 0 => {
+                // The axes are unscaled pixels, and a text cell is 7 of them wide.
+                let unit = if geom.cell == (1, 1) {
+                    7.
+                } else {
+                    1. / f64::from(*scale)
+                };
+                let start = cols.offset_of(col) - f64::from(gap) * unit;
+                cols.index_at(start).max(first)
+            }
+            _ => col,
+        }
     }
 }
