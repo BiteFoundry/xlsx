@@ -192,6 +192,56 @@ fn without_rules(wb: &XlsxWorkbook) -> Result<Vec<XlsxEdit>> {
     Ok(edits)
 }
 
+/// `wb` without sheet protection, which hides formulas. Only for planning.
+pub(super) fn unprotected(wb: &XlsxWorkbook) -> Result<XlsxWorkbook> {
+    let mut edits = vec![];
+    for s in &wb.info().sheets {
+        if wb.sheet_protection(&s.name)?.protected {
+            let sheet_id = s.sheet_id;
+            edits.push(XlsxEdit::Protection(ProtectionEdit::ClearSheet {
+                sheet_id,
+            }));
+        }
+    }
+    let opts = EditOptions {
+        strip_signatures: true,
+        force_unprotect: true,
+    };
+    Ok(wb.staged_view(&edits, false, opts)?)
+}
+
+/// Edits that enter each cell of `new` whose formula or value is not the one in `old`.
+fn differences(old: &XlsxWorkbook, new: &XlsxWorkbook) -> Result<Vec<XlsxEdit>> {
+    let mut edits = vec![];
+    for s in &new.info().sheets {
+        let mut before = old.read_sheet(&s.name)?.cells;
+        let mut set = |coord, value| {
+            edits.push(XlsxEdit::Set {
+                sheet_id: s.sheet_id,
+                coord,
+                value,
+            })
+        };
+        for (at, c) in new.read_sheet(&s.name)?.cells {
+            let old = before.remove(&at);
+            if old.is_some_and(|o| (&o.formula, &o.value) == (&c.formula, &c.value)) {
+                continue;
+            }
+            let value = match (c.formula, c.value) {
+                (Some(f), _) => EditValue::Formula(f),
+                (_, CellValue::Number(n)) => EditValue::Number(n),
+                (_, CellValue::Text(s)) => EditValue::Text(s),
+                (_, CellValue::Bool(b)) => EditValue::Bool(b),
+                (_, CellValue::Error(e)) => EditValue::Error(e),
+                (_, CellValue::Empty) => EditValue::Empty,
+            };
+            set(c.coord, value);
+        }
+        (before.into_values()).for_each(|c| set(c.coord, EditValue::Empty));
+    }
+    Ok(edits)
+}
+
 /// Whether the engine stages the batch and evaluates it itself, once on the final grid. A batch it
 /// refuses here fails the same way when applied, where the error can be traced.
 fn sequential(wb: &XlsxWorkbook, edits: &[XlsxEdit], opts: EditOptions) -> bool {
@@ -396,11 +446,24 @@ impl WorkbookSession {
         if self.apply_edits_deferred(&edits, opts, at).is_ok() {
             self.deferred_recalc = !known;
         } else {
-            // A sort by a formula needs its result, which only the view has. Entering the formulas
-            // without one again marks those that can spill.
+            // A sort by a formula needs its result, which only the view has. The view can also have
+            // results the sort put out of date, so what it moved is entered after the other edits,
+            // which empties those. Entering the formulas without a result again marks those that
+            // can spill.
+            let mut open = unprotected(&view)?;
+            let rest = edits.iter().filter(|e| !matches!(e, XlsxEdit::Sort(_)));
+            let rest: Vec<_> = rest.cloned().collect();
+            let at = self.position.clone();
+            let known = known && self.apply_edits_deferred(&rest, opts, at.clone()).is_ok() && {
+                let moved = differences(&unprotected(&self.wb)?, &open)?;
+                self.apply_edits_deferred(&moved, opts, at).is_ok()
+            };
+            if known {
+                open = unprotected(&self.wb)?;
+            }
             let mut again = vec![];
-            for s in &view.info().sheets {
-                let cells = view.read_sheet(&s.name)?.cells.into_values();
+            for s in &open.info().sheets {
+                let cells = open.read_sheet(&s.name)?.cells.into_values();
                 let cells = cells.filter(|c| c.value == CellValue::Empty);
                 again.extend(cells.filter_map(|c| {
                     Some(XlsxEdit::Set {
@@ -413,7 +476,7 @@ impl WorkbookSession {
             again.extend(without_rules(&view)?);
             *self = Self::load(view, None, None)?;
             self.apply_edits_deferred(&again, opts, self.position.clone())?;
-            self.deferred_recalc = true;
+            self.deferred_recalc = !known;
         }
         Ok(())
     }
