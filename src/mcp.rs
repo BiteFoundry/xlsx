@@ -1,6 +1,6 @@
 //! The seven workbook tools over stdio and HTTP MCP.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{
     api::{
@@ -17,6 +17,9 @@ use bitefoundry_mcp::{
     invalid_op_params_error, op_failed_error, run_stdio, BoxFuture, McpError, McpHandler,
     McpServerConfig, McpToolDef, OpCatalog, OpMode, OpSpec, ToolCallOutput, ToolCallResponse,
     DEFAULT_MAX_OUTPUT_CHARS,
+};
+use bitefoundry_serve::studio_bridge::{
+    fetch_selection, post_goto, trim_text_preview, StudioClientError,
 };
 use serde_json::{json, Value};
 
@@ -172,6 +175,13 @@ fn inspect(scope: &PathScope, args: &Value, max: usize) -> Reply<ToolCallRespons
     let (name, body) = (legacy_name(op), Value::Object(body));
     match op.as_str() {
         "page_preview" => return paged(scope, Method::Read, &name, &body, max),
+        "selection" => {
+            let path = studio_path(scope, op, args)?;
+            let snapshot = fetch_selection("xlsx", &path).map_err(|e| studio_failed(op, &e))?;
+            let mut v = json!(snapshot);
+            trim_text_preview(&mut v, max);
+            api::render(Method::Read, &name, v, max)
+        }
         "audit" => (audit::report(scope, &body, max))
             .and_then(|v| api::render(Method::Read, &name, v, max)),
         _ => api::execute(scope, &name, &body, max),
@@ -203,6 +213,13 @@ fn edit(scope: &PathScope, mut args: Value, max: usize) -> Reply {
     }
     if specs[0].mode == OpMode::StandaloneEdit {
         let op = &specs[0].op;
+        if op == "goto" {
+            let path = studio_path(scope, op, &args)?;
+            let shown =
+                post_goto("xlsx", &path, &ops[0]["params"]).map_err(|e| studio_failed(op, &e))?;
+            return api::render(Method::Read, op, shown, max)
+                .map_err(|e| failed(None, op, None, &e));
+        }
         root.extend(ops[0]["params"].as_object().cloned().unwrap_or_default());
         if op == "index" {
             return api::execute(scope, op, &args, max).map_err(|e| {
@@ -231,6 +248,28 @@ fn edit(scope: &PathScope, mut args: Value, max: usize) -> Reply {
     }
     root.insert("edits".into(), Value::Array(edits));
     save(scope, "edit", "edit", &specs, &args, max)
+}
+
+fn studio_path(scope: &PathScope, op: &str, args: &Value) -> Reply<PathBuf> {
+    scope
+        .resolve(args["path"].as_str().unwrap_or_default())
+        .map_err(|e| failed(None, op, None, &e))
+}
+
+fn studio_failed(op: &str, error: &StudioClientError) -> ToolCallOutput {
+    let hint = match error {
+        StudioClientError::NoActiveStudio { .. } => {
+            "The user has to open the workbook with xlsx, without --no-bridge."
+        }
+        StudioClientError::Rejected { code, .. } if code == "dirty" => {
+            "The user has unsaved edits. Retry after they save."
+        }
+        StudioClientError::Rejected { code, .. } if code == "active_interaction" => {
+            "The user is in the middle of an action. Retry shortly."
+        }
+        _ => "Nothing was moved or written.",
+    };
+    op_failed_error(None, op, None, error.to_string(), hint, None)
 }
 
 /// Runs a traced write. `whole` names a failure that no single op caused.

@@ -22,7 +22,7 @@ The npm package ships a prebuilt binary for Windows, macOS and Linux (x64 / arm6
 
 | Command | What it does |
 | :--- | :--- |
-| `xlsx [--protocol auto\|kitty\|sixel\|iterm2\|halfblock] [--text-ui] [--ko]` | Launch a blank `Untitled` workbook in the interactive studio |
+| `xlsx [--protocol auto\|kitty\|sixel\|iterm2\|halfblock] [--text-ui] [--ko] [--no-bridge]` | Launch a blank `Untitled` workbook in the interactive studio |
 | `xlsx <file>` / `xlsx open [file]` | Open a workbook (or blank + Files drawer when omitted) |
 | `xlsx new [file] [--no-open] [--json]` | Create a blank workbook without overwriting existing files |
 | `xlsx info <file> [--json]` | Sheets, dimensions, formula counts, date1904 and signature status |
@@ -87,6 +87,17 @@ Five-region, 8-tab HiDPI pixel studio (Title/Ribbon/Formula Bar, Left Rail & Fil
 
 Mouse: click/drag/Ctrl+click/Shift+click cells & headers, double-click borders to auto-fit, drag AutoFill handle & chart 8-handles, `+` & drag-reorder sheet tabs, click hyperlinks, filter funnels & status stats, right-click context menus.
 
+### Working with an agent on the same file
+
+When another program saves the open workbook, an idle studio shows the new version within a moment, on the
+same sheet and position. With unsaved edits the status line offers `[R]` Reload or `[K]` Keep my edits.
+In the middle of an action, such as typing, dragging or a pending cut, nothing is reloaded until it ends.
+
+An agent of the same OS user can read the current selection with `xlsx_inspect` op `selection` and show
+you a range with `xlsx_edit` op `goto`, which is refused while you have unsaved edits or are in the
+middle of an action. This runs over an authenticated loopback port that cannot write files. Start the studio
+with `--no-bridge` to turn it off; reloading still works.
+
 ## MCP
 
 ```json
@@ -103,9 +114,9 @@ Seven tools, with every other operation one `xlsx_help` call away:
 | :--- | :--- |
 | `xlsx_help` | List all ops, or get the schema and a callable example of one (`{"op":"sheet","action":"rename"}`) |
 | `xlsx_get` | Read a cell or range (`mode`: `"values"` \| `"formulas"`, `@Coord` resume pagination) |
-| `xlsx_inspect` | `info`, `list_sheets`, `list_names`, `list_comments`, `list_charts`, `list_rules`, `find`, `inspect`, `trace`, `errors`, `audit`, `functions`, `page_preview`, `search` |
+| `xlsx_inspect` | `info`, `list_sheets`, `list_names`, `list_comments`, `list_charts`, `list_rules`, `find`, `inspect`, `trace`, `errors`, `audit`, `functions`, `page_preview`, `selection`, `search` |
 | `xlsx_new` | Create a blank workbook |
-| `xlsx_edit` | One atomic batch of `set`, `clear`, `format`, `copy`, `fill`, `rows`, `columns`, `merge`, `freeze`, `sheet`, `name`, `sort`, `filter`, `replace`, `conditional_format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `protection`, `page_setup`; or `import_csv`, `recalc` or `index` on its own |
+| `xlsx_edit` | One atomic batch of `set`, `clear`, `format`, `copy`, `fill`, `rows`, `columns`, `merge`, `freeze`, `sheet`, `name`, `sort`, `filter`, `replace`, `conditional_format`, `validation`, `comment`, `hyperlink`, `chart`, `sparkline`, `protection`, `page_setup`; or `import_csv`, `recalc`, `goto` or `index` on its own |
 | `xlsx_export` | `pdf`, `png`, `csv`, `tsv` or `md` to a new file |
 | `xlsx_print` | Print (`confirm: true`) |
 

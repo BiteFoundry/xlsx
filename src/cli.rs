@@ -51,6 +51,9 @@ pub struct UiFlags {
     pub text_ui: bool,
     #[arg(long)]
     pub ko: bool,
+    /// Do not let local agents read the selection or navigate; the file still reloads
+    #[arg(long)]
+    pub no_bridge: bool,
 }
 
 #[derive(Debug, Parser)]

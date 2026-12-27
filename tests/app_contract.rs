@@ -2855,16 +2855,16 @@ fn mcp_workbook_safety_contract() {
         names.sort_unstable();
         names.clone()
     };
-    // `audit` has a CLI command but no `/api` route.
-    let mut reads = [&READS[..], &["audit"]].concat();
+    // `audit` has a CLI command but no `/api` route; the studio ops are only here.
+    let mut reads = [&READS[..], &["audit", "selection"]].concat();
     assert_eq!(ops(&[OpMode::ReadOnly]), sorted(&mut reads));
     assert_eq!(
         ops(&[OpMode::BatchEdit, OpMode::StandaloneEdit]),
-        sorted(&mut WRITES.split_whitespace().collect())
+        sorted(&mut WRITES.split_whitespace().chain(["goto"]).collect())
     );
     assert_eq!(
         ops(&[OpMode::StandaloneEdit]),
-        ["import_csv", "index", "recalc"]
+        ["goto", "import_csv", "index", "recalc"]
     );
     let all = json!(tools.iter().map(|t| &t.input_schema).collect::<Vec<_>>()).to_string()
         + &json!(mcp::catalog().specs()).to_string();
