@@ -274,7 +274,7 @@ dependencies = [
 [[package]]
 name = "bitefoundry-opc"
 version = "0.22.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#af7c17d6d943ab5e0e3d9579867a1344701e7e68"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#982d03ce79f448cbe8139dbc484b2573af9957bb"
 dependencies = [
  "quick-xml",
  "serde",
@@ -383,7 +383,7 @@ dependencies = [
 [[package]]
 name = "bitefoundry-xlsx"
 version = "0.22.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#af7c17d6d943ab5e0e3d9579867a1344701e7e68"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#982d03ce79f448cbe8139dbc484b2573af9957bb"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
