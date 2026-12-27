@@ -40,7 +40,7 @@ bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", t
 bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.16.2" }
 bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.16.2" }
 bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.16.2" }
-bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.21.2", features = ["calc", "serde", "tui"] }
+bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.22.0", features = ["calc", "serde", "tui"] }
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
 csv = "1.4"
