@@ -737,6 +737,63 @@ fn audit_skips_numbers_hidden_by_a_data_bar() {
 }
 
 #[test]
+fn audit_follows_a_rule_that_stops_a_data_bar() {
+    let rule = |address: &str, priority: u32, rule: Value| json!({"op":"conditional_format","action":"upsert","params":{"address":address,"rule":rule,"priority":priority}});
+    let stop = |bound: &str| json!({"kind":"CellIs","operator":"GreaterThan","formulas":[bound],"stop_if_true":true});
+    let bar = |low: Value| {
+        json!({"kind":"DataBar","thresholds":[low,{"kind":"Max"}],
+            "colors":[{"Rgb":"FF4A91DC"}],"show_value":false})
+    };
+    let cells = [
+        format("A1:B3", json!({"num_fmt":"0.00"})),
+        format("A4", json!({"num_fmt":"0.0000000"})),
+        json!({"op":"columns","action":"size","params":{"address":"A1:B1","width":6}}),
+        set("A1", 123456789012u64),
+        set("A2", -123456789012i64),
+        set("A3", 1.23456),
+        set("A4", 50),
+        set("B1", 123456789012u64),
+        set("B3", 1.23456),
+        set("D1", 100),
+    ];
+    let min = || json!({"kind":"Min"});
+    // Only A1 is over 100 in A, and B is under the bar alone. The last two books also hold rules
+    // that need the engine, which the audit leaves uncalculated: the bar still hides B1 there,
+    // though TRUE would stop it.
+    for rules in [
+        vec![rule("A1:A4", 1, stop("100")), rule("A1:B4", 2, bar(min()))],
+        vec![
+            rule("A1:A4", 1, stop("$D$1")),
+            rule("A1:B4", 2, bar(min())),
+            rule(
+                "B1:B3",
+                1,
+                json!({"kind":"Expression","formulas":["TRUE"],"stop_if_true":true}),
+            ),
+        ],
+        vec![
+            rule("A1:A4", 1, stop("100")),
+            rule(
+                "A1:B4",
+                2,
+                bar(json!({"kind":"Formula","value":"$D$1-100"})),
+            ),
+            json!({"op":"protection","action":"set","params":{"scope":"Sheet1"}}),
+        ],
+    ] {
+        let dir = book(json!([&cells[..], &rules[..]].concat()));
+        let before = fs::read(dir.path().join("book.xlsx")).unwrap();
+        let args = json!({"op":"audit","path":"book.xlsx"});
+        let reply = tool(dir.path(), "xlsx_inspect", args);
+        let findings = body(&reply)["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{rules:?} {findings:?}");
+        assert_eq!(findings[0]["check"], "numeric_overflow");
+        assert_eq!(findings[0]["address"], "A1");
+        assert!(fs::read(dir.path().join("book.xlsx")).unwrap() == before);
+    }
+}
+
+#[test]
 fn audit_reads_rounding_past_digits_of_the_format() {
     let dir = book(json!([
         set("A1", 2.4),
