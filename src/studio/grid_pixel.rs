@@ -2,6 +2,8 @@ use super::geom::{
     merged, AxisBand, AxisMetrics, EditMode, FocusArea, GridGeom, StudioFrameView, StudioHit,
 };
 use super::LabelCache;
+use crate::export::scene::{paint_chart_scene_pixmap, ChartDrawOp, ChartScene};
+use crate::fonts::FrameGlyphs;
 use crate::ops::{
     session::{fill_color, paints},
     StyleCache,
@@ -39,12 +41,13 @@ pub fn render_grid(
     #[rustfmt::skip]
     let cursor = render_grid_cached(
         ctx, labels, (&mut texts, font_gen), area, cell, safe_height, view, editor, geom,
-        scroll_state, hits,
+        scroll_state, &mut FrameGlyphs::default(), hits,
     );
     cursor
 }
 
-/// [`render_grid`] keeping shaped cell text in `texts`, apart from the chrome labels.
+/// [`render_grid`] keeping shaped cell text in `texts`, apart from the chrome labels, and
+/// adding what the cells are missing to `glyphs`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_grid_cached(
     ctx: &mut DrawCtx<'_>,
@@ -57,6 +60,7 @@ pub fn render_grid_cached(
     editor: &mut Editor,
     geom: &mut GridGeom,
     scroll_state: (ScrollbarAxisState, ScrollbarAxisState),
+    glyphs: &mut FrameGlyphs,
     hits: &mut HitMap<StudioHit>,
 ) -> Option<(u16, u16)> {
     if area.is_empty() || cell.0 == 0 || cell.1 == 0 || safe_height == 0 {
@@ -99,6 +103,7 @@ pub fn render_grid_cached(
     draw_cells(
         ctx,
         texts,
+        glyphs,
         geom,
         view,
         font,
@@ -391,11 +396,20 @@ pub(super) fn overlays(
     }
 }
 pub(super) enum Canvas<'a, 'b> {
-    Pixel(&'a mut DrawCtx<'b>),
+    /// The surface, and what the chart labels on it are missing.
+    Pixel(&'a mut DrawCtx<'b>, &'a mut FrameGlyphs),
     Text(&'a mut ratatui::buffer::Buffer),
 }
-fn blit(ctx: &mut DrawCtx<'_>, scene: &crate::export::scene::ChartScene, x: f32, y: f32) {
-    if let Ok(pix) = crate::export::scene::paint_chart_scene_pixmap(scene, 1.) {
+fn blit(ctx: &mut DrawCtx<'_>, glyphs: &mut FrameGlyphs, scene: &ChartScene, x: f32, y: f32) {
+    if let Ok(pix) = paint_chart_scene_pixmap(scene, 1.) {
+        for op in &scene.ops {
+            if let ChartDrawOp::TextLabel {
+                text, font_size_pt, ..
+            } = op
+            {
+                glyphs.add(ctx.fonts, text, *font_size_pt, &Attrs::new(), None);
+            }
+        }
         for (j, row) in pix.pixels().chunks(pix.width() as usize).enumerate() {
             for (i, px) in row.iter().enumerate().filter(|(_, p)| p.alpha() != 0) {
                 let c = px.demultiply();
@@ -465,7 +479,7 @@ pub(super) fn objects(
             }
         }) {
             match &mut canvas {
-                Canvas::Pixel(ctx) => ctx.surf.fill_rect(r, [85, 90, 105, 128]),
+                Canvas::Pixel(ctx, _) => ctx.surf.fill_rect(r, [85, 90, 105, 128]),
                 Canvas::Text(buf) => buf.set_style(
                     t,
                     Style::default()
@@ -477,7 +491,7 @@ pub(super) fn objects(
         if links.iter().any(|l| super::popovers::contains(l.range, c)) {
             hits.push(t, LinkCell(c));
             match &mut canvas {
-                Canvas::Pixel(ctx) => ctx.surf.fill_rect([x, y + h - 2., w, 1.], accent),
+                Canvas::Pixel(ctx, _) => ctx.surf.fill_rect([x, y + h - 2., w, 1.], accent),
                 Canvas::Text(buf) => buf.set_style(t, style.add_modifier(Modifier::UNDERLINED)),
             }
         }
@@ -497,7 +511,7 @@ pub(super) fn objects(
                 tip = Some(format!("{tag} {preview}"))
             }
             match &mut canvas {
-                Canvas::Pixel(ctx) => label(
+                Canvas::Pixel(ctx, _) => label(
                     ctx,
                     &tag,
                     [x + w - width as f32 * cw, y, width as f32 * cw, ch],
@@ -517,8 +531,9 @@ pub(super) fn objects(
                 continue;
             };
             match &mut canvas {
-                Canvas::Pixel(ctx) => blit(
+                Canvas::Pixel(ctx, glyphs) => blit(
                     ctx,
+                    glyphs,
                     &charts::build_sparkline_scene(book.workbook(), id, group, axes, i, w, h),
                     x,
                     y,
@@ -605,7 +620,7 @@ pub(super) fn objects(
                     hits.push(t, PageBreakLine { is_row, index })
                 }
                 match &mut canvas {
-                    Canvas::Pixel(ctx) => {
+                    Canvas::Pixel(ctx, _) => {
                         if solid {
                             ctx.surf.fill_rect(r, accent)
                         } else {
@@ -696,9 +711,9 @@ pub(super) fn objects(
         let t = rect(r);
         hits.push(t, ChartObject(chart));
         match &mut canvas {
-            Canvas::Pixel(ctx) => {
+            Canvas::Pixel(ctx, glyphs) => {
                 let scene = charts::build_chart_scene(book.workbook(), id, c, display, w, h);
-                blit(ctx, &scene, x, y);
+                blit(ctx, glyphs, &scene, x, y);
                 if let Some((mx, my)) = v.hover.filter(|pt| t.contains((*pt).into())) {
                     let hit = charts::hover_hit(
                         &scene,
@@ -755,7 +770,7 @@ pub(super) fn objects(
                     },
                 );
                 match &mut canvas {
-                    Canvas::Pixel(ctx) => ctx.surf.fill_rect([a, b, 6., 6.], accent),
+                    Canvas::Pixel(ctx, _) => ctx.surf.fill_rect([a, b, 6., 6.], accent),
                     Canvas::Text(buf) => {
                         buf[(handle.x, handle.y)].set_symbol("■").set_style(style);
                     }
@@ -766,7 +781,7 @@ pub(super) fn objects(
     if let Some(msg) = tip {
         let y = area.height.saturating_sub(2);
         match canvas {
-            Canvas::Pixel(ctx) => {
+            Canvas::Pixel(ctx, _) => {
                 let r = [
                     cw,
                     y as f32 * ch,
@@ -793,9 +808,10 @@ pub(super) fn pixel_overlays(
     ctx: &mut DrawCtx<'_>,
     v: &StudioFrameView<'_>,
     g: &GridGeom,
+    glyphs: &mut FrameGlyphs,
     hits: &mut HitMap<StudioHit>,
 ) {
-    objects(v, g, hits, Canvas::Pixel(ctx));
+    objects(v, g, hits, Canvas::Pixel(ctx, glyphs));
     overlays(v, g, hits, |r @ [x, y, w, h], c, t| match t {
         "" => outline(ctx, r, 2., c),
         "-" => {
@@ -1048,9 +1064,11 @@ fn paint_box(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_cells(
     ctx: &mut DrawCtx<'_>,
     (texts, font_gen): LabelCache<'_>,
+    glyphs: &mut FrameGlyphs,
     geom: &GridGeom,
     view: &StudioFrameView<'_>,
     font: f32,
@@ -1155,6 +1173,7 @@ fn draw_cells(
             let height = line.min(y + h - top);
             let rect = [left, top, width, height];
             ctx.draw_text_cached(texts, font_gen, t, rect, font, ink, attrs.clone());
+            glyphs.add(ctx.fonts, t, font, &attrs, Some(width));
             if f.underline {
                 ctx.surf.fill_rect([left, top + height - 2., size, 1.], ink);
             }

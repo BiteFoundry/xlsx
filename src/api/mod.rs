@@ -195,8 +195,17 @@ pub(crate) fn render(
         }
         return output(&summary, true);
     }
-    if v["pages"].is_array() {
-        v = json!({"page_count":v["page_count"],"truncated":true});
+    if name == "page-preview" {
+        // The images come beside this text, so a preview is cut down rather than refused.
+        let mut summary = json!({"page_count":v["page_count"],"truncated":true});
+        if let Some(page) = v.get("page") {
+            summary["page"] = page.clone();
+        }
+        let out = output(&summary, true)?;
+        if fits(&out) {
+            return Ok(out);
+        }
+        v = json!({"truncated":true});
     } else if let Some(sheets) = v["sheets"].as_array() {
         v = json!({"total":sheets.len(),"truncated":true});
     }

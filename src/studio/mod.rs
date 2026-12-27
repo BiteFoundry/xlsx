@@ -43,6 +43,8 @@ pub struct StudioFonts {
     pub font_gen: u64,
     /// Shaped cell text, kept apart so scrolling cells do not evict the labels.
     pub cell_text_cache: TextShapeCache,
+    /// What the text of the last grid frame is missing.
+    pub glyphs: crate::fonts::FrameGlyphs,
 }
 
 /// The fixed-label shaping cache with the font generation its entries belong to.
@@ -56,6 +58,7 @@ impl Default for StudioFonts {
             text_cache: TextShapeCache::default(),
             font_gen: 0,
             cell_text_cache: TextShapeCache::default(),
+            glyphs: Default::default(),
         }
     }
 }
@@ -74,7 +77,7 @@ use bitefoundry_media::{
 };
 use bitefoundry_pixel_ui::{
     paint_theme_picker_card_pixel, shadow_pad_rect, theme_picker_card_rect, DrawCtx,
-    PixelCompositor, RegionSpec, StudioPalette, TextShapeCache, ThemePickerLabels,
+    PixelCompositor, RegionSpec, StudioPalette, TextShapeCache, ThemePickerLabels, Toast,
     THEME_PICKER_SCRIM,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
@@ -194,8 +197,8 @@ pub struct StudioApp {
     area: Rect,
     protocol: ProtocolArg,
     overlay: geom::SheetOverlay,
-    /// The missing-glyph line of a workbook generation and sheet.
-    glyph_notice: (Option<(u64, u32)>, Option<String>),
+    /// Names the characters the last pixel frame could only draw as empty boxes.
+    glyph_notice: Option<String>,
 }
 
 impl StudioApp {
@@ -240,7 +243,7 @@ impl StudioApp {
             styles,
             area: Rect::ZERO,
             overlay: geom::SheetOverlay::default(),
-            glyph_notice: Default::default(),
+            glyph_notice: None,
         }
     }
 
@@ -255,19 +258,6 @@ impl StudioApp {
         if let Some(warning) = warning {
             self.toasts.warn(warning);
         }
-    }
-
-    /// Names the characters of the sheet that the pixel view can only draw as empty boxes.
-    fn prepare_glyph_notice(&mut self, id: u32) {
-        let key = Some((self.session.generation(), id));
-        if self.glyph_notice.0 == key {
-            return;
-        }
-        let fonts = &mut self.fonts.get_or_insert_with(StudioFonts::default).fonts;
-        let cells = self.session.active_grid(id).into_iter();
-        let texts = cells.flat_map(|g| g.cells.values().map(|c| c.display.as_str()));
-        let missing = crate::fonts::uncovered(fonts, texts);
-        self.glyph_notice = (key, missing.map(|w| w.notice()));
     }
 
     /// Repaints the whole studio in `styles`, as the theme picker previews and restores.
@@ -381,7 +371,6 @@ impl StudioApp {
             return None;
         }
         self.prepare_overlay_cache(self.session.position.active_sheet_id, self.ui.view_mode);
-        self.prepare_glyph_notice(self.session.position.active_sheet_id);
         let mut view = Self::view(
             &self.session,
             &self.ui,
@@ -392,12 +381,6 @@ impl StudioApp {
             &self.input,
             &self.overlay,
         );
-        // The notice shares the status line, below any toast and the totals of a selection.
-        let selection = &self.ui.view.selection;
-        if view.toast.is_none() && selection.range.is_single() && selection.additional.is_empty() {
-            let notice = self.glyph_notice.1.as_deref();
-            view.toast = notice.map(|text| (text, ToastLevel::Warning));
-        }
         let fonts = self.fonts.get_or_insert_with(StudioFonts::default);
         view.mdw = Some(popovers::measure_mdw(
             &mut fonts.fonts,
@@ -433,6 +416,7 @@ impl StudioApp {
                 }
                 SLOT_LEFT => chrome::render_left(&mut ctx, labels, area, cell, &view, hits),
                 SLOT_GRID => {
+                    fonts.glyphs.begin();
                     cursor = grid_pixel::render_grid_cached(
                         &mut ctx,
                         labels,
@@ -444,10 +428,21 @@ impl StudioApp {
                         &mut self.editor,
                         &mut self.geom,
                         self.input.scroll_state(),
+                        &mut fonts.glyphs,
                         hits,
                     )
                     .or(cursor);
-                    grid_pixel::pixel_overlays(&mut ctx, &view, &self.geom, hits);
+                    let glyphs = &mut fonts.glyphs;
+                    grid_pixel::pixel_overlays(&mut ctx, &view, &self.geom, glyphs, hits);
+                    self.glyph_notice = glyphs.warning().map(|w| w.notice());
+                    let clean = matches!(view.external_status, ops::ExternalChangeStatus::Clean);
+                    if let (Some(message), None, true) = (&self.glyph_notice, view.toast, clean) {
+                        // One line over the column headers. It takes no clicks from them.
+                        let covered = layout.drawer_overlay.map_or(0, |d| d.width);
+                        let row = Rect::new(area.x + covered, area.y, area.width - covered, 1);
+                        let level = ToastLevel::Warning;
+                        Toast { message, level }.render(&mut ctx, area, cell, row);
+                    }
                 }
                 SLOT_SHEET_TABS => {
                     chrome::render_sheet_tabs(&mut ctx, labels, area, cell, &view, hits)
@@ -902,32 +897,77 @@ mod tests {
     }
 
     #[test]
-    fn missing_glyph_notice_yields_to_toasts_and_follows_edits() -> Result<()> {
-        use bitefoundry_xlsx::{CellCoord, EditValue, XlsxEdit};
-        let mut a = StudioApp::blank()?;
-        let set = |a: &mut StudioApp, text: &str| {
-            let edit = XlsxEdit::Set {
-                sheet_id: 1,
-                coord: CellCoord { row: 1, col: 1 },
-                value: EditValue::Text(text.into()),
-            };
-            let at = a.session.position.clone();
-            a.session.apply_edits(&[edit], Default::default(), at)
+    fn missing_glyph_banner_names_what_the_grid_and_charts_draw() -> Result<()> {
+        use bitefoundry_xlsx::{CellCoord, CellRange};
+        use serde_json::json;
+        // Private use characters that no font draws.
+        let [seen, hidden, far, chart] = ['\u{10FFFD}', '\u{10FFFC}', '\u{10FFFA}', '\u{10FFFB}'];
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.xlsx");
+        let scope = ops::PathScope::default();
+        ops::new_workbook(&scope.write_target(&path)?)?;
+        let edit = |edits: serde_json::Value| {
+            let args = json!({"path":path,"edits":edits});
+            ops::write::run_ops(&scope, "edit", &args).unwrap();
         };
-        let paint = |a: &mut StudioApp| a.render_pixel_rgba(AREA, (8, 16)).unwrap().2;
-        // A private use character that no font draws.
-        set(&mut a, "x \u{10FFFD}")?;
-        let noticed = paint(&mut a);
-        let notice = a.glyph_notice.1.clone().unwrap();
-        assert!(notice.contains("Zyyy") && notice.contains("--font-dir"));
-        assert!(a.toasts.current().is_none());
+        let set = |address: &str, text: String| {
+            let value = json!({"type":"Text","value":text});
+            json!({"op":"set","address":address,"value":value})
+        };
+        edit(json!([
+            set("A1", format!("x {seen}")),
+            set("A2", format!("x {hidden}")),
+            set("A500", format!("x {far}")),
+            set("B1", "1".into()),
+            {"op":"rows","action":"hide","address":"A2"},
+            {"op":"chart","action":"add","sheet":"Sheet1","type":"col",
+             "options":{"title":format!("T {chart}")},
+             "series":[{"name":"S","values_formula":"Sheet1!$B$1:$B$3"}],
+             "anchor":{"from_col":2,"from_row":2,"to_col":7,"to_row":12}}
+        ]));
+        let open = || StudioApp::open(&path, SemanticStyles::new(editorial_dark()));
+        let mut a = open()?;
+        // The pixels of the first grid line and of the status line.
+        let paint = |a: &mut StudioApp| {
+            let pixels = a.render_pixel_rgba(AREA, (8, 16)).unwrap().2;
+            let layout = StudioLayout::compute(AREA, &a.ui);
+            let line = AREA.width as usize * 8 * 16 * 4;
+            let at = |y: u16| pixels[y as usize * line..][..line].to_vec();
+            (at(layout.grid.y), at(layout.status.y))
+        };
+        let (banner, status) = paint(&mut a);
+        let notice = a.glyph_notice.clone().unwrap();
+        assert!(notice.contains(seen) && notice.contains(chart), "{notice}");
+        assert!(!notice.contains(hidden) && !notice.contains(far));
+        let count = |a: &StudioApp| a.fonts.as_ref().unwrap().glyphs.warning().unwrap().count;
+        assert_eq!(count(&a), 2);
+
+        // It stays while several cells are selected, and a frame counts afresh.
+        let a1 = CellCoord { row: 1, col: 1 };
+        a.ui.view.selection.range = CellRange::new(a1, CellCoord { row: 4, col: 2 });
+        assert!(paint(&mut a).0 == banner);
+        assert_eq!(count(&a), 2);
+        a.ui.view.selection.range = CellRange::single(a1);
+
+        // A toast or a changed file comes first.
         a.toasts.warn("Changed on disk");
-        assert!(paint(&mut a) != noticed);
+        let (headers, toast) = paint(&mut a);
+        assert!(headers != banner && toast != status);
         a.toasts = ToastQueue::new();
-        assert!(paint(&mut a) == noticed);
-        set(&mut a, "x")?;
+        assert!(paint(&mut a) == (banner, status));
+        edit(json!([set("A1", "x".into())]));
+        a.session.check_external_change();
+        assert!(paint(&mut a).0 == headers);
+
+        // The chart alone still counts.
+        let mut a = open()?;
         paint(&mut a);
-        assert!(a.glyph_notice.1.is_none());
+        assert_eq!(count(&a), 1);
+        edit(
+            json!([{"op":"chart","action":"delete","sheet":"Sheet1","id":a.session.charts(1)?[0].id}]),
+        );
+        let mut a = open()?;
+        assert!(paint(&mut a).0 == headers && a.glyph_notice.is_none());
         Ok(())
     }
 

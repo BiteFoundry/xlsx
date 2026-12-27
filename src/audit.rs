@@ -101,7 +101,7 @@ fn layout(book: &mut WorkbookSession, findings: &mut Vec<Value>) -> anyhow::Resu
             fonts: &mut fonts,
             swash: &mut SwashCache::new(),
         };
-        numbers(book, grid, view, mdw, &mut ctx, findings);
+        numbers(book, grid, view, mdw, &mut ctx, findings)?;
 
         let plan = PagePlan::for_audit(book)?;
         let mut seen = BTreeSet::new();
@@ -156,7 +156,10 @@ fn numbers(
     mdw: f64,
     ctx: &mut DrawCtx<'_>,
     findings: &mut Vec<Value>,
-) {
+) -> anyhow::Result<()> {
+    let mut bars = book.conditional_formats(view.sheet_id)?;
+    bars.retain(|r| r.kind == CfRuleKind::DataBar);
+    bars.sort_by_key(|r| r.priority);
     let (rows, cols) = (
         axis_metrics(view, true, mdw),
         axis_metrics(view, false, mdw),
@@ -169,6 +172,13 @@ fn numbers(
             continue;
         };
         let at = CellRange::single(c.coord);
+        // The first data bar over a cell can hide its number. Its rule alone tells, uncalculated.
+        let bar = bars
+            .iter()
+            .find(|r| r.ranges.iter().any(|a| read::intersects(*a, at)));
+        if bar.is_some_and(|r| !r.show_value) {
+            continue;
+        }
         let merge = view.merges.iter().find(|m| read::intersects(**m, at));
         let r = merge.copied().unwrap_or(at);
         let px = |axis: &crate::studio::geom::AxisMetrics, a: u32, b: u32| {
@@ -200,12 +210,15 @@ fn numbers(
             add(findings, "numeric_display_rounding", found, message);
         }
     }
+    Ok(())
 }
 
 /// Whether `shown` has fewer digits than `n`, compared at the 15 digits a cell stores. Percent,
 /// scaling and exponents only move the decimal point, so the digits alone decide.
 fn loses_precision(n: f64, shown: &str, format: &str) -> bool {
     let (mut code, mut literal, mut chars) = (String::new(), String::new(), format.chars());
+    // The format without its literals, which show digits that are not the number's.
+    let mut bare = String::new();
     while let Some(c) = chars.next() {
         match c {
             '"' => literal.extend(chars.by_ref().take_while(|&c| c != '"')),
@@ -216,15 +229,35 @@ fn loses_precision(n: f64, shown: &str, format: &str) -> bool {
                 if tag.chars().all(|c| "hmsHMS".contains(c)) {
                     code.push_str(&tag);
                 }
+                // A currency or locale tag is a literal too; a condition picks the section.
+                if !tag.starts_with('$') {
+                    bare.extend(["[", &tag, "]"]);
+                }
             }
-            c => code.push(c),
+            c => {
+                code.push(c);
+                bare.push(c);
+            }
         }
     }
     let date = code.chars().any(|c| "ymdhsYMDHS".contains(c));
     let digit = |c: char| c.is_ascii_digit();
-    if date || literal.contains(digit) || !shown.contains(digit) {
+    if date || !shown.contains(digit) {
         return false;
     }
+    let number;
+    let shown = if literal.contains(digit) {
+        if !code.contains(['0', '#', '?']) && !code.to_ascii_lowercase().contains("general") {
+            return false;
+        }
+        number = format_cell_styled(&CellValue::Number(n), Some(&bare), false).text;
+        if !number.contains(digit) {
+            return false;
+        }
+        &number
+    } else {
+        shown
+    };
     if code.contains('/') && shown.contains('/') {
         let shown = shown.trim_start_matches(|c| !digit(c));
         let (whole, part) = shown.rsplit_once(' ').unwrap_or(("0", shown));
@@ -343,7 +376,16 @@ mod tests {
             (0.1 + 0.2, "0.3", "General", false),
             (45000.5, "2023-03-15", "yyyy-mm-dd", false),
             (0.51, "12", "[h]", false),
-            (2.4, "Q1 2", "\"Q1 \"0", false),
+            (2.4, "Q1 2", "\"Q1 \"0", true),
+            (2., "Q1 2", "\"Q1 \"0", false),
+            (2.4, "Q1 2.4", "\"Q1 \"0.0", false),
+            (12.4, "12 m2", "0 \"m2\"", true),
+            (12., "12 m2", "0 \"m2\"", false),
+            (2.4, "12", "\\10", true),
+            (2., "12", "\\10", false),
+            (2.4, "Q1", "\"Q1\"", false),
+            (-2.4, "N1", "0;\"N1\"", false),
+            (-2.4, "N1 2", "0.0;\"N1 \"0", true),
             (5., "5 EUR", "0 \"EUR\"", false),
         ] {
             assert_eq!(loses_precision(n, shown, format), lossy, "{n} {shown}");

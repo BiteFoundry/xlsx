@@ -338,12 +338,59 @@ fn grid_export_saves_one_new_file() {
     ] {
         assert!(failed(&export("bad.png", bad)));
     }
-    let mut csv = json!({"path":"book.xlsx","format":"csv","output_path":"bad.csv","grid":2});
-    assert!(message(&tool(dir.path(), "xlsx_export", csv.clone())).contains("png"));
-    csv["grid"].take();
+    let csv = json!({"path":"book.xlsx","format":"csv","output_path":"bad.csv","grid":2});
+    assert!(message(&tool(dir.path(), "xlsx_export", csv)).contains("png"));
     assert_eq!(files(dir.path()), names);
     assert!(fs::read(dir.path().join("grid.png")).unwrap() == saved);
     assert!(fs::read(dir.path().join("book.xlsx")).unwrap() == source);
+}
+
+#[test]
+fn grid_takes_only_auto_or_a_positive_whole_number() {
+    let dir = long_book();
+    for grid in [
+        json!(null),
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("2"),
+        json!(true),
+    ] {
+        let grid = json!({"grid":grid});
+        for (name, args) in [
+            ("xlsx_inspect", preview(grid.clone())),
+            ("xlsx_export", export("bad.png", grid.clone())),
+        ] {
+            for reply in [
+                tool(dir.path(), name, args.clone()),
+                http(dir.path(), false, name, args),
+            ] {
+                let error = &reply["result"]["structuredContent"]["error"];
+                assert_eq!(error["code"], "invalid_params", "{grid} {reply}");
+            }
+        }
+    }
+    assert_eq!(files(dir.path()), ["book.xlsx"]);
+}
+
+#[test]
+fn missing_glyphs_name_the_font_of_turned_cells() {
+    // A private use character that no font draws.
+    let dir = book(json!([
+        set("A1", "x \u{10FFFD}"),
+        format("A1", json!({"font_name":"Old Face","text_rotation":45})),
+    ]));
+    for kind in ["pdf", "png"] {
+        let args = json!({"format":kind});
+        let reply = tool(
+            dir.path(),
+            "xlsx_export",
+            export(&format!("a.{kind}"), args),
+        );
+        let warning = &body(&reply)["warnings"][0];
+        assert_eq!(warning["count"], 1, "{kind}");
+        assert_eq!(warning["requested_fonts"], json!(["Old Face"]), "{kind}");
+    }
 }
 
 /// A usable installed font file without Hangul.
@@ -400,6 +447,19 @@ fn font_dir_missing_glyphs_and_no_fonts() {
     let audit = json!({"op":"audit","path":"book.xlsx"});
     for (name, args) in [
         ("xlsx_inspect", preview(json!({"inline_image":true}))),
+        // An empty range draws no text, and fails all the same.
+        (
+            "xlsx_inspect",
+            preview(json!({"scope":"R500:T505","inline_image":true})),
+        ),
+        (
+            "xlsx_inspect",
+            preview(json!({"scope":"R500:T505","grid":"auto"})),
+        ),
+        (
+            "xlsx_export",
+            export("none.pdf", json!({"scope":"R500:T505","format":"pdf"})),
+        ),
         ("xlsx_inspect", audit.clone()),
         ("xlsx_export", export("none.png", json!({}))),
         ("xlsx_export", export("none.png", json!({"grid":2}))),
@@ -437,6 +497,26 @@ fn font_dir_missing_glyphs_and_no_fonts() {
     let findings = body(&reply)["findings"].as_array().unwrap();
     let missing = findings.iter().find(|f| f["check"] == "missing_glyphs");
     assert_eq!(missing.unwrap()["count"], seen[0][0]["count"]);
+
+    // A preview cut to fit keeps its image, its warning and the mark that it was cut.
+    let cut = [flag[0], flag[1], "--max-output-chars", "700"];
+    for (params, count) in [
+        (json!({"page":1,"inline_image":true}), 1),
+        (json!({"pages":[1,1],"inline_image":true}), 2),
+        (json!({"pages":[1,1],"grid":2}), 1),
+    ] {
+        let args = preview(params.clone());
+        let whole = stdio(dir.path(), &flag, &env, "xlsx_inspect", args.clone());
+        let reply = stdio(dir.path(), &cut, &env, "xlsx_inspect", args);
+        assert!(body(&whole).to_string().chars().count() > 700, "{params}");
+        assert!(body(&reply).to_string().chars().count() <= 700, "{params}");
+        assert_eq!(body(&reply)["truncated"], true);
+        assert_eq!(body(&reply)["page"], params["page"]);
+        assert_eq!(body(&reply)["warnings"], body(&whole)["warnings"]);
+        assert_eq!(body(&reply)["warnings"][0]["code"], "missing_glyphs");
+        assert_eq!(images(&reply).len(), count);
+        assert!(images(&reply) == images(&whole), "{params}");
+    }
 
     // A result cut to fit keeps the warning once, and a saved file is never reported as failed.
     let save = |max: usize, output: &str| {
@@ -615,6 +695,63 @@ fn audit_reports_what_readers_see_without_calculating() {
     let request = axum::http::Request::get("/api/audit?path=book.xlsx");
     let request = request.body(axum::body::Body::empty()).unwrap();
     assert_eq!(run(app.oneshot(request)).unwrap().status(), 404);
+}
+
+#[test]
+fn audit_skips_numbers_hidden_by_a_data_bar() {
+    let bar = |address: &str, show: bool, priority: u32| {
+        let rule = json!({"kind":"DataBar","thresholds":[{"kind":"Min"},{"kind":"Max"}],
+            "colors":[{"Rgb":"FF4A91DC"}],"show_value":show});
+        json!({"op":"conditional_format","action":"upsert","params":{"address":address,"rule":rule,"priority":priority}})
+    };
+    let mut ops = vec![
+        format("A1:C2", json!({"num_fmt":"0.00"})),
+        json!({"op":"columns","action":"size","params":{"address":"A1:C1","width":6}}),
+    ];
+    for column in ["A", "B", "C"] {
+        ops.push(set(&format!("{column}1"), 123456789012u64));
+        ops.push(set(&format!("{column}2"), 1.23456));
+    }
+    // The first rule over a cell decides.
+    ops.extend([
+        bar("A1:A2", false, 1),
+        bar("B1:B2", true, 2),
+        bar("A1:B2", false, 3),
+    ]);
+    let dir = book(json!(ops));
+    let args = json!({"op":"audit","path":"book.xlsx"});
+    let reply = tool(dir.path(), "xlsx_inspect", args);
+    let findings = body(&reply)["findings"].as_array().unwrap();
+    let mut found: Vec<_> = findings
+        .iter()
+        .map(|f| format!("{} {}", f["address"], f["check"]).replace('"', ""))
+        .collect();
+    found.sort();
+    let expected = [
+        "B1 numeric_overflow",
+        "B2 numeric_display_rounding",
+        "C1 numeric_overflow",
+        "C2 numeric_display_rounding",
+    ];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn audit_reads_rounding_past_digits_of_the_format() {
+    let dir = book(json!([
+        set("A1", 2.4),
+        set("A2", 2),
+        format("A1:A2", json!({"num_fmt":"\"Q1 \"0"})),
+    ]));
+    let args = json!({"op":"audit","path":"book.xlsx"});
+    let reply = tool(dir.path(), "xlsx_inspect", args);
+    let findings = body(&reply)["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["check"], "numeric_display_rounding");
+    assert_eq!(
+        (&findings[0]["address"], &findings[0]["shown"]),
+        (&json!("A1"), &json!("Q1 2"))
+    );
 }
 
 #[test]
